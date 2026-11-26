@@ -1,0 +1,22 @@
+[project]
+name = "m0-trl-openenv-spike"
+version = "0.0.0"
+description = "Throwaway M0 spike: drive a dummy OpenEnv env through TRL GRPO on CPU. Not imported by any package."
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "trl[peft]==1.19.0",
+    "openenv==0.15.0",
+    "transformers==5.24.1",
+    "torch==2.15.0",
+    "jmespath",
+]
+
+[dependency-groups]
+dev = ["ruff", "pytest"]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"

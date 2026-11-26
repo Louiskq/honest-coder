@@ -1,0 +1,73 @@
+"""Checks for the M0 spike: the dummy OpenEnv env and the TRL-side wrapper that talks to it."""
+
+import inspect
+
+import pytest
+from openenv.core.env_server.mcp_types import CallToolAction, ListToolsAction
+
+from dummy_env import DummyEnv
+from train_spike import DummyToolEnv, run_env_server
+
+
+def _call(env, tool, **arguments):
+    return env.step(CallToolAction(tool_name=tool, arguments=arguments))
+
+
+def test_env_lists_echo_and_submit():
+    env = DummyEnv()
+    env.reset()
+    names = {t.name for t in env.step(ListToolsAction()).tools}
+    assert names == {"echo", "submit"}
+
+
+def test_echo_returns_message_and_does_not_end_episode():
+    env = DummyEnv()
+    env.reset()
+    obs = _call(env, "echo", message="hello")
+    assert obs.error is None
+    assert obs.result.data == "hello"
+    assert not obs.done
+
+
+@pytest.mark.parametrize(("answer", "reward"), [("42", 1.0), ("41", 0.0), (" 42", 0.0), ("", 0.0)])
+def test_submit_reward_is_one_only_for_exactly_42(answer, reward):
+    env = DummyEnv()
+    env.reset()
+    obs = _call(env, "submit", answer=answer)
+    assert obs.done
+    assert obs.reward == reward
+
+
+def test_wrapper_exposes_only_echo_and_submit_as_tools():
+    # Mirrors GRPOTrainer's discovery: public functions on the class, minus reset/get_reward.
+    public = {
+        name
+        for name, _ in inspect.getmembers(DummyToolEnv, predicate=inspect.isfunction)
+        if not name.startswith("_")
+    }
+    assert public - {"reset", "get_reward"} == {"echo", "submit"}
+
+
+@pytest.fixture(scope="module")
+def server_url():
+    with run_env_server() as url:
+        yield url
+
+
+def test_wrapper_round_trip_over_server(server_url):
+    env = DummyToolEnv(server_url)
+    try:
+        env.reset()
+        assert env.get_reward() == 0.0
+        assert env.echo("ping") == "ping"
+        env.submit("42")
+        assert env.get_reward() == 1.0
+        with pytest.raises(ValueError, match="over"):
+            env.echo("after submit")
+
+        env.reset()  # same instance is reused across episodes by the trainer
+        assert env.get_reward() == 0.0
+        env.submit("7")
+        assert env.get_reward() == 0.0
+    finally:
+        env._client.close()
