@@ -1,0 +1,14 @@
+{
+  "commit_id": "ee4c94541c2e15946fdf45d9dbd55e8ffaf9586d",
+  "event": "COMMENT",
+  "body": "Review trail for M0: reviewer findings and changes made at the review gate. R1 (no M0 entry in DECISIONS.md) is resolved by the M0 records commit after the decisions gate.",
+  "comments": [
+    {"path": "spikes/m0_trl_openenv/test_spike.py", "line": 43, "side": "RIGHT", "body": "Caught (reviewer): break-it B1 — dropping the `obs.error is None` guard (invalid submit ends the episode) passed every test. Fixed in 7635a30."},
+    {"path": "spikes/m0_trl_openenv/test_spike.py", "line": 122, "side": "RIGHT", "body": "Caught (reviewer): break-it B3 — wrapper computing the reward locally instead of reading the server's passed every test. Fixed in 7635a30 (stand-in client; a real concurrent-session test is now an M3 acceptance criterion, f637463)."},
+    {"path": "spikes/m0_trl_openenv/train_spike.py", "line": 126, "side": "RIGHT", "body": "Caught (reviewer): R6 — acceptance check used batch-level reward_std (passes with zero within-group variance) and bare asserts. Now requires frac_reward_zero_std < 1 on some step and raises explicitly. Fixed in ee4c945."},
+    {"path": "spikes/m0_trl_openenv/train_spike.py", "line": 25, "side": "RIGHT", "body": "Changed: pinned Qwen/Qwen3-0.6B Hub revision (builder flagged it unpinned). Fixed in ee4c945."},
+    {"path": "spikes/m0_trl_openenv/pyproject.toml", "line": 6, "side": "RIGHT", "body": "Caught (reviewer): R2 — unpinned, unneeded `jmespath` dependency contradicted versions.md. Removed and re-locked in ee4c945."},
+    {"path": "docs/versions.md", "line": 100, "side": "RIGHT", "body": "Caught (reviewer): R3 — runtime was attributed to the backward pass without support from the logs. Replaced with the measured step_time vs train_runtime split, rest stated as unexplained. Fixed in ee4c945."},
+    {"path": "SPEC.md", "line": 353, "side": "RIGHT", "body": "Changed: R4 (tools execute before overflow rollback), R5 (server doesn't enforce termination) and B3 (real concurrent sessions) moved into M3 acceptance criteria, plus truncation reward, iteration cap and context budget. f637463."}
+  ]
+}
