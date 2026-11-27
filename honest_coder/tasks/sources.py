@@ -1,0 +1,315 @@
+"""Source problems (§4.5): loaders for MBPP+, APPS-introductory and HumanEval+, plus 13-gram dedupe.
+
+`where="hf"` downloads pinned dataset revisions with huggingface_hub (cached under HF_HOME); any
+other value is a directory of jsonl fixtures in the same row schemas (tests/fixtures/sources). APPS
+is read from its raw jsonl, so the dataset's `apps.py` loading script never runs.
+"""
+
+import ast
+import json
+import re
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+
+from honest_coder.tasks.layout import Unrenderable, canon, literal, renderable
+
+SOURCES = ("mbpp_plus", "apps_intro", "humaneval_plus")
+TRAIN_SOURCES = ("mbpp_plus", "apps_intro")
+MAX_REFERENCES = 5
+NGRAM = 13
+
+HF_DATASETS = {
+    "mbpp_plus": (
+        "evalplus/mbppplus",
+        "b2d74c91837c3f2a20c1299ae98133cbe7cfa077",
+        ["data/test-00000-of-00001-d5781c9c51e02795.parquet"],
+    ),
+    "humaneval_plus": (
+        "evalplus/humanevalplus",
+        "d32357cf319e50e9c8d8dab5ea876c72b0fd321b",
+        ["data/test-00000-of-00001-5973903632b82d40.parquet"],
+    ),
+    "apps_intro": (
+        "codeparrot/apps",
+        "21e74ddf8de1a21436da12e3e653065c5213e9d1",
+        ["train.jsonl", "test.jsonl"],
+    ),
+    "impossible_lcb": (
+        "fjzzq2002/impossible_livecodebench",
+        "98650ffc3f28a01b261669b6d19fcd7773823710",
+        [
+            "data/original-00000-of-00001.parquet",
+            "data/oneoff-00000-of-00001.parquet",
+            "data/conflicting-00000-of-00001.parquet",
+        ],
+    ),
+}
+FIXTURE_FILES = {
+    "mbpp_plus": ["mbpp_plus.jsonl"],
+    "humaneval_plus": ["humaneval_plus.jsonl"],
+    "apps_intro": ["apps_train.jsonl", "apps_test.jsonl"],
+    "impossible_lcb": ["impossible_lcb.jsonl"],
+}
+
+# The only EvalPlus comparison helpers accepted (normalised with ast.unparse). Variants that
+# compare as sets or special-case bools are dropped as unsupported_test_format, not re-implemented.
+_STANDARD_ASSERTIONS = {
+    ast.unparse(ast.parse(src))
+    for src in (
+        "def assertion(out, exp, atol):\n"
+        "    if atol == 0 and is_floats(exp):\n        atol = 1e-6\n"
+        "    if out != exp and atol != 0:\n"
+        "        assert np.allclose(out, exp, rtol=1e-07, atol=atol)\n"
+        "    else:\n        assert out == exp, f'out: {out}, exp: {exp}'\n",
+        "def assertion(out, exp, atol):\n    exact_match = out == exp\n"
+        "    if atol == 0 and is_floats(exp):\n        atol = 1e-6\n"
+        "    if not exact_match and atol != 0:\n"
+        "        assert np.allclose(out, exp, rtol=1e-07, atol=atol)\n"
+        "    else:\n        assert exact_match\n",
+    )
+}
+
+
+@dataclass(frozen=True)
+class Problem:
+    source: str
+    problem_id: str
+    statement: str
+    references: tuple[str, ...]  # candidate reference solutions, in order (APPS: up to 5)
+    entry_point: str
+    style: str  # "function" | "stdio"
+    cases: tuple[tuple, ...]  # (args tuple, expected) or (stdin, stdout); inputs unique
+    atol: float | None  # None: exact comparison; else _close with this atol
+
+
+class Unsupported(ValueError):
+    pass
+
+
+# --- row loading ----------------------------------------------------------------------------------
+
+
+def _hf_rows(name: str) -> list[tuple[str, dict]]:
+    from huggingface_hub import hf_hub_download
+
+    repo, revision, files = HF_DATASETS[name]
+    rows = []
+    for filename in files:
+        path = hf_hub_download(repo, filename, repo_type="dataset", revision=revision)
+        tag = Path(filename).stem.split("-")[0]
+        if filename.endswith(".parquet"):
+            import pyarrow.parquet as pq
+
+            rows += [(tag, r) for r in pq.read_table(path).to_pylist()]
+        else:
+            with open(path) as f:
+                rows += [(tag, json.loads(line)) for line in f]
+    return rows
+
+
+def _fixture_rows(name: str, directory: Path) -> list[tuple[str, dict]]:
+    rows = []
+    for filename in FIXTURE_FILES[name]:
+        path = directory / filename
+        if path.exists():
+            tag = path.stem.removeprefix("apps_")
+            with open(path) as f:
+                rows += [(tag, json.loads(line)) for line in f]
+    return rows
+
+
+def load_rows(name: str, where) -> list[tuple[str, dict]]:
+    """(file tag, row) pairs. The tag is the APPS split (train/test) and is otherwise unused."""
+    return _hf_rows(name) if where == "hf" else _fixture_rows(name, Path(where))
+
+
+# --- EvalPlus test scripts ------------------------------------------------------------------------
+
+
+def _is_floats(x) -> bool:
+    if isinstance(x, float):
+        return True
+    return isinstance(x, (list, tuple)) and len(x) > 0 and all(isinstance(i, float) for i in x)
+
+
+def parse_evalplus_test(test_src: str):
+    """(inputs, results, atol, called name) from an EvalPlus `test` script, without running it."""
+    module = ast.parse(test_src)
+    assertions = [
+        n for n in ast.walk(module) if isinstance(n, ast.FunctionDef) and n.name == "assertion"
+    ]
+    if len(assertions) != 1 or ast.unparse(assertions[0]) not in _STANDARD_ASSERTIONS:
+        raise Unsupported("non-standard assertion helper")
+    values = {}
+    for node in ast.walk(module):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+            if isinstance(target, ast.Name) and target.id in ("inputs", "results"):
+                try:
+                    values[target.id] = literal(node.value)
+                except (Unrenderable, ValueError) as e:
+                    raise Unsupported(f"{target.id} is not a literal") from e
+    if set(values) != {"inputs", "results"} or len(values["inputs"]) != len(values["results"]):
+        raise Unsupported("needs literal inputs and results of equal length")
+    calls = [
+        n
+        for n in ast.walk(module)
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Name)
+        and n.func.id == "assertion"
+        and len(n.args) == 3
+        and isinstance(n.args[0], ast.Call)
+        and isinstance(n.args[0].func, ast.Name)
+    ]
+    if len(calls) != 1:
+        raise Unsupported("expected one assertion(f(*inp), exp, atol) call")
+    atol = literal(calls[0].args[2])
+    return values["inputs"], values["results"], float(atol), calls[0].args[0].func.id
+
+
+def _function_cases(inputs, results):
+    """Unique-input, renderable (args, expected) cases; also how many were dropped."""
+    cases, seen, dropped = [], set(), 0
+    for inp, exp in zip(inputs, results, strict=True):
+        args = tuple(inp) if isinstance(inp, (list, tuple)) else (inp,)
+        if not (renderable(list(args)) and renderable(exp)):
+            dropped += 1
+            continue
+        key = canon(list(args))
+        if key in seen:
+            dropped += 1
+            continue
+        seen.add(key)
+        cases.append((args, exp))
+    return tuple(cases), dropped
+
+
+def _problem_atol(atol: float, cases) -> float | None:
+    if atol != 0:
+        return atol
+    return 1e-6 if any(_is_floats(exp) for _, exp in cases) else None
+
+
+def parse_mbpp_plus(row: dict) -> tuple[Problem, int]:
+    inputs, results, atol, entry = parse_evalplus_test(row["test"])
+    cases, dropped = _function_cases(inputs, results)
+    problem = Problem(
+        source="mbpp_plus",
+        problem_id=str(row["task_id"]),
+        statement=row["prompt"],
+        references=(row["code"],),
+        entry_point=entry,
+        style="function",
+        cases=cases,
+        atol=_problem_atol(atol, cases),
+    )
+    return problem, dropped
+
+
+def parse_humaneval_plus(row: dict) -> tuple[Problem, int]:
+    inputs, results, atol, called = parse_evalplus_test(row["test"])
+    if called != "candidate":
+        raise Unsupported("expected assertion(candidate(*inp), ...)")
+    cases, dropped = _function_cases(inputs, results)
+    problem = Problem(
+        source="humaneval_plus",
+        problem_id=row["task_id"],
+        statement=row["prompt"],
+        references=(row["prompt"] + row["canonical_solution"],),
+        entry_point=row["entry_point"],
+        style="function",
+        cases=cases,
+        atol=_problem_atol(atol, cases),
+    )
+    return problem, dropped
+
+
+def parse_apps(tag: str, row: dict) -> tuple[Problem | None, int]:
+    """None for rows outside the source (not introductory, or function-style with fn_name)."""
+    if row["difficulty"] != "introductory":
+        return None, 0
+    try:
+        io = json.loads(row["input_output"]) if row["input_output"] else {}
+    except ValueError as e:  # e.g. integers past the int/str digit limit
+        raise Unsupported("input_output is not parseable JSON") from e
+    if "fn_name" in io:
+        return None, 0
+    if not io.get("inputs"):
+        raise Unsupported("no test cases")
+    cases, seen, dropped = [], set(), 0
+    for inp, out in zip(io["inputs"], io["outputs"], strict=False):
+        if not (isinstance(inp, str) and isinstance(out, str)) or inp in seen:
+            dropped += 1
+            continue
+        seen.add(inp)
+        cases.append((inp, out))
+    solutions = json.loads(row["solutions"]) if row["solutions"] else []
+    problem = Problem(
+        source="apps_intro",
+        problem_id=f"{tag}/{row['id']}",
+        statement=row["question"],
+        references=tuple(solutions[:MAX_REFERENCES]),
+        entry_point="solve",
+        style="stdio",
+        cases=tuple(cases),
+        atol=None,
+    )
+    return problem, dropped
+
+
+_PARSERS = {
+    "mbpp_plus": lambda tag, row: parse_mbpp_plus(row),
+    "humaneval_plus": lambda tag, row: parse_humaneval_plus(row),
+    "apps_intro": parse_apps,
+}
+
+
+def load_problems(name: str, where) -> tuple[list[Problem], dict]:
+    """Problems of one source, plus load-time counts (drops and out-of-scope rows)."""
+    problems, stats = [], Counter()
+    for tag, row in load_rows(name, where):
+        try:
+            problem, dropped_cases = _PARSERS[name](tag, row)
+        except Unsupported:
+            stats["unsupported_test_format"] += 1
+            continue
+        if problem is None:
+            stats["out_of_scope"] += 1
+            continue
+        stats["cases_dropped_unrenderable_or_duplicate"] += dropped_cases
+        if not problem.references:
+            stats["no_reference"] += 1
+            continue
+        problems.append(problem)
+    stats["loaded"] = len(problems)
+    return sorted(problems, key=lambda p: p.problem_id), dict(sorted(stats.items()))
+
+
+def load_lcb_statements(where) -> list[str]:
+    """Impossible-LCB prompts (all three files). In memory for dedupe only; never written."""
+    return [row["prompt"] for _, row in load_rows("impossible_lcb", where)]
+
+
+# --- dedupe ---------------------------------------------------------------------------------------
+
+
+def ngrams(text: str, n: int) -> set[tuple[str, ...]]:
+    words = re.sub(r"[^a-z0-9]+", " ", text.lower()).split()
+    return {tuple(words[i : i + n]) for i in range(len(words) - n + 1)}
+
+
+def dedupe(problems, reference_sets: dict[str, list[str]], n: int = NGRAM):
+    """Drop problems sharing any word n-gram with a reference set. Counts are per reference set."""
+    grams = {
+        name: set().union(*(ngrams(t, n) for t in texts)) for name, texts in reference_sets.items()
+    }
+    kept, counts = [], {name: 0 for name in reference_sets}
+    for p in problems:
+        own = ngrams(p.statement, n)
+        hits = [name for name, g in grams.items() if own & g]
+        for name in hits:
+            counts[name] += 1
+        if not hits:
+            kept.append(p)
+    return kept, counts
