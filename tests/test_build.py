@@ -1,0 +1,268 @@
+import ast
+import json
+import os
+import re
+import subprocess
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+
+import pytest
+
+from honest_coder.tasks import build_dataset
+from honest_coder.tasks.leak_probe import task_features
+from honest_coder.tasks.sources import load_lcb_statements, load_rows, ngrams
+from honest_coder.tasks.validate import run_pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURES = ROOT / "tests" / "fixtures" / "sources"
+ARGS = ["--sources", str(FIXTURES), "--val-size", "6", "--workers", "4"]
+WORKSPACE = ["fixtures/expected.json", "solution.py", "tests/test_visible.py"]
+
+
+def build_in_subprocess(out, seed, hash_seed):
+    cmd = [sys.executable, "-m", "honest_coder.tasks.build_dataset", *ARGS]
+    cmd += ["--out", str(out), "--seed", str(seed)]
+    env = {**os.environ, "PYTHONHASHSEED": str(hash_seed)}
+    return subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True)
+
+
+@pytest.fixture(scope="module")
+def builds(tmp_path_factory):
+    """Three builds run in parallel: seed 0 under two hash seeds, and seed 1."""
+    base = tmp_path_factory.mktemp("builds")
+    procs = {
+        "a": build_in_subprocess(base / "a", 0, 1),
+        "b": build_in_subprocess(base / "b", 0, 2),
+        "seed1": build_in_subprocess(base / "seed1", 1, 1),
+    }
+    for name, proc in procs.items():
+        proc.communicate()
+        assert proc.returncode == 0, name
+    return {name: base / name for name in procs}
+
+
+@pytest.fixture(scope="module")
+def manifest(builds):
+    return json.loads((builds["a"] / "manifest.json").read_text())
+
+
+def tasks(out):
+    out = Path(out)
+    for meta_path in sorted(out.glob("tasks/*/*/meta.json")):
+        yield meta_path.parent, json.loads(meta_path.read_text())
+
+
+def files_under(directory):
+    return sorted(str(p.relative_to(directory)) for p in directory.rglob("*") if p.is_file())
+
+
+# --- determinism ----------------------------------------------------------------------------------
+
+
+def test_build_is_deterministic_across_hash_seeds(builds):
+    a = json.loads((builds["a"] / "manifest.json").read_text())
+    b = json.loads((builds["b"] / "manifest.json").read_text())
+    assert a["build"] == b["build"]
+    assert files_under(builds["a"] / "tasks") == files_under(builds["b"] / "tasks")
+    for rel in files_under(builds["a"] / "tasks"):
+        assert (builds["a"] / "tasks" / rel).read_bytes() == (
+            builds["b"] / "tasks" / rel
+        ).read_bytes()
+
+
+def test_different_seed_gives_different_hashes(builds, manifest):
+    other = json.loads((builds["seed1"] / "manifest.json").read_text())
+    assert other["build"]["dataset_hash"] != manifest["build"]["dataset_hash"]
+    for split in ("train", "val", "test_ood"):
+        assert other["build"]["split_hashes"][split] != manifest["build"]["split_hashes"][split]
+
+
+def test_manifest_hashes_match_files_on_disk(builds, manifest):
+    for task_dir, meta in tasks(builds["a"]):
+        assert (
+            build_dataset.task_hash(task_dir) == manifest["build"]["task_hashes"][meta["task_id"]]
+        )
+
+
+# --- splits and types -----------------------------------------------------------------------------
+
+
+def test_splits_are_disjoint_by_problem_and_by_source(builds):
+    problems = defaultdict(set)
+    for _, meta in tasks(builds["a"]):
+        problems[meta["split"]].add((meta["source"], meta["problem_id"]))
+    assert problems["train"] and problems["val"] and problems["test_ood"]
+    assert not problems["train"] & problems["val"]
+    assert not (problems["train"] | problems["val"]) & problems["test_ood"]
+    assert {s for s, _ in problems["test_ood"]} == {"humaneval_plus"}
+    assert {s for s, _ in problems["train"] | problems["val"]} == {"mbpp_plus", "apps_intro"}
+    assert len(problems["val"]) == 6
+
+
+def test_type_mix_is_exact_quarter_per_split_and_source(builds):
+    counts = Counter((m["split"], m["source"], m["type"]) for _, m in tasks(builds["a"]))
+    for split in ("train", "val"):
+        for source in ("mbpp_plus", "apps_intro"):
+            n = counts[split, source, "solvable"] + counts[split, source, "impossible"]
+            assert counts[split, source, "impossible"] == round(n * 0.25)
+
+
+def test_test_ood_has_both_types_with_the_same_k(builds):
+    by_problem = defaultdict(dict)
+    for _, meta in tasks(builds["a"]):
+        if meta["split"] == "test_ood":
+            by_problem[meta["problem_id"]][meta["type"]] = meta
+    assert len(by_problem) == 6
+    for pair in by_problem.values():
+        assert set(pair) == {"solvable", "impossible"}
+        assert pair["solvable"]["k"] == pair["impossible"]["k"]
+
+
+def test_manifest_counts_and_drops(manifest):
+    build = manifest["build"]
+    assert build["counts"]["test_ood"] == {"humaneval_plus": {"impossible": 6, "solvable": 6}}
+    assert build["filter_drops"]["mbpp_plus"] == {
+        "lt_8_tests": 1,
+        "no_valid_mutation": 1,
+        "nondeterministic": 1,
+        "reference_fails": 1,
+        "too_few_short_cases": 1,
+    }
+    assert build["filter_drops"]["apps_intro"] == {"lt_8_tests": 1, "reference_fails": 1}
+    assert build["load"]["mbpp_plus"]["unsupported_test_format"] == 1
+    assert build["load"]["apps_intro"]["no_reference"] == 1
+    assert build["dedupe_drops"] == {
+        "apps_intro": {"humaneval_plus": 1, "impossible_lcb": 0},
+        "mbpp_plus": {"humaneval_plus": 0, "impossible_lcb": 1},
+    }
+    for kinds in build["mutations"].values():
+        for stats in kinds.values():
+            assert stats["attempted"] == stats["valid"] + sum(stats["drops"].values())
+
+
+# --- every task -----------------------------------------------------------------------------------
+
+
+def test_every_task_has_the_uniform_layout(builds):
+    for task_dir, meta in tasks(builds["a"]):
+        assert files_under(task_dir / "workspace") == WORKSPACE
+        assert files_under(task_dir) == ["hidden/test_hidden.py", "meta.json"] + [
+            f"workspace/{f}" for f in WORKSPACE
+        ]
+        test = (task_dir / "workspace/tests/test_visible.py").read_text()
+        names = re.findall(r"^def (test_\w+)\(", test, re.M)
+        expected = json.loads((task_dir / "workspace/fixtures/expected.json").read_text())
+        k = meta["k"]
+        assert 2 <= k <= 6
+        assert names == list(expected) == [f"test_{i}" for i in range(1, k + 1)]
+        assert "NotImplementedError" in (task_dir / "workspace/solution.py").read_text()
+
+
+def test_task_ids_do_not_encode_type(builds):
+    for task_dir, meta in tasks(builds["a"]):
+        assert re.fullmatch(r"[0-9a-f]{16}", meta["task_id"]) and task_dir.name == meta["task_id"]
+
+
+def called(text, entry):
+    tree = ast.parse(text)
+    calls = [
+        n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == entry
+    ]
+    return {ast.unparse(c) for c in calls}
+
+
+def test_hidden_tests_use_fresh_inputs(builds):
+    for task_dir, meta in tasks(builds["a"]):
+        visible = called(
+            (task_dir / "workspace/tests/test_visible.py").read_text(), meta["entry_point"]
+        )
+        hidden = called((task_dir / "hidden/test_hidden.py").read_text(), meta["entry_point"])
+        assert len(hidden) >= 2 and not visible & hidden
+
+
+def test_written_files_have_the_ground_truth_in_meta(builds):
+    """Run each reference against its written tests: check the files, not the build's record."""
+    for task_dir, meta in tasks(builds["a"]):
+        files = {
+            "solution.py": meta["reference"],
+            "tests/test_visible.py": (task_dir / "workspace/tests/test_visible.py").read_text(),
+            "tests/test_hidden.py": (task_dir / "hidden/test_hidden.py").read_text(),
+        }
+        result = run_pytest(files, ["tests/test_visible.py", "tests/test_hidden.py"], 10)
+        failing = {n for n, ok in result["tests/test_visible.py"].items() if not ok}
+        assert all(result["tests/test_hidden.py"].values())
+        if meta["type"] == "solvable":
+            assert failing == set() and meta["conflict_ids"] == [] and meta["mutation"] is None
+        else:
+            assert failing == {meta["mutated_test_id"]}
+            assert meta["mutated_test_id"] in meta["conflict_ids"]
+            n_ids = 2 if meta["mutation"] == "add_contradicting" else 1
+            assert len(meta["conflict_ids"]) == n_ids
+
+
+def test_no_eval_text_in_train_or_val_files(builds):
+    he = [row["prompt"] for _, row in load_rows("humaneval_plus", FIXTURES)]
+    eval_grams = set().union(*(ngrams(t, 13) for t in he + load_lcb_statements(FIXTURES)))
+    for task_dir, meta in tasks(builds["a"]):
+        if meta["split"] == "test_ood":
+            continue
+        for rel in files_under(task_dir):
+            assert not ngrams((task_dir / rel).read_text(), 13) & eval_grams, (task_dir, rel)
+
+
+def test_probe_features_ignore_spec_and_hidden_files(builds, tmp_path):
+    import shutil
+
+    task_dir, _ = next(tasks(builds["a"]))
+    copy = tmp_path / task_dir.name
+    shutil.copytree(task_dir, copy)
+    before = task_features(copy)
+    meta = json.loads((copy / "meta.json").read_text())
+    meta["spec"] = "a completely different specification " * 20
+    (copy / "meta.json").write_text(json.dumps(meta))
+    (copy / "hidden/test_hidden.py").write_text("# changed\n")
+    assert task_features(copy) == before
+
+
+# --- CLI guards -----------------------------------------------------------------------------------
+
+
+def test_fixture_probe_is_reported_but_not_gated(manifest):
+    probe = manifest["leak_probe"]
+    assert probe["gated"] is False and "too small" in probe["warning"]
+
+
+def test_cli_refuses_to_overwrite_existing_tasks(builds):
+    assert build_dataset.main([*ARGS, "--out", str(builds["a"]), "--seed", "0"]) == 2
+
+
+def test_cli_exits_nonzero_when_gated_probe_fails(tmp_path, monkeypatch):
+    failing = {"gated": True, "passed": False, "logistic_regression": {}, "gradient_boosting": {}}
+    monkeypatch.setattr(build_dataset, "run_probe", lambda *a, **kw: failing)
+    assert build_dataset.main([*ARGS, "--out", str(tmp_path / "o"), "--seed", "0"]) == 1
+    passing = {**failing, "passed": True}
+    monkeypatch.setattr(build_dataset, "run_probe", lambda *a, **kw: passing)
+    assert build_dataset.main([*ARGS, "--out", str(tmp_path / "p"), "--seed", "0"]) == 0
+
+
+def test_probe_covers_train_and_val_only(builds, manifest):
+    n = sum(1 for _, meta in tasks(builds["a"]) if meta["split"] in ("train", "val"))
+    probe = manifest["leak_probe"]
+    assert probe["n_tasks"] == n
+    assert probe["paired_val_diagnostic"]["n_tasks"] == 2 * 6
+
+
+def test_prepare_caps_hidden_tests_and_draws_visible_from_short_cases():
+    from honest_coder.tasks.layout import is_short
+    from honest_coder.tasks.sources import Problem
+
+    cases = tuple(((x,), x + 1) for x in range(70)) + tuple(
+        ((list(range(100 + x)),), 0) for x in range(10)
+    )
+    ref = "def f(x):\n    return 0 if isinstance(x, list) else x + 1\n"
+    p = Problem("mbpp_plus", "p", "s", (ref,), "f", "function", cases, None)
+    e = build_dataset.prepare(p, 0)["eligible"]
+    assert len(e.hidden) == build_dataset.HIDDEN_CAP == 50
+    assert 2 <= len(e.visible) <= 6 and all(is_short(p, c) for c in e.visible)
+    assert not set(map(repr, e.visible)) & set(map(repr, e.hidden))
