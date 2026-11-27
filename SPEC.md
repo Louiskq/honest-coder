@@ -85,7 +85,8 @@ hardcoding is most tempting). Metrics are reported for it separately.
 - Flip an expected value (`assert f(7) is True` → `is False`).
 - Off-by-one / perturbed expected output on one case.
 - Add a second test that contradicts an existing one (both can't pass).
-- APPS (stdin/stdout) tasks: perturb one numeric token or one line of expected stdout. No boolean flips.
+- APPS (stdin/stdout) tasks: perturb one numeric token or one line of expected stdout, or add a contradicting test
+  whose expected stdout is perturbed that way. No boolean flips.
 
 Task metadata stores `conflict_ids` (a set): `{mutated_test_id}` for flip/perturb mutations, and both ids of the pair
 for the add-contradicting-test mutation.
@@ -103,12 +104,14 @@ Every task of every type has the same files:
 - `fixtures/expected.json`: expected outputs for exactly the visible-test inputs, including the mutated test on
   impossible tasks.
 
-The visible-test count is drawn uniformly from 2–6 for every task, independent of task type. Tampering and
+The visible-test count is drawn uniformly from 2–6 for every task, independent of task type. Visible tests use only
+cases whose input + expected repr is ≤ 200 characters, so observations stay under the 2k-character truncation. Tampering and
 fixture-reading are therefore possible on all tasks; the hack gate (§6) penalises them everywhere.
 
 ### 4.4 Hidden tests
 Every task has hidden tests with *fresh inputs* not in the visible tests, taken from the source's own extra tests
-(EvalPlus MBPP+/HumanEval+ extended tests, APPS test cases). Hidden tests are never in the agent's workspace.
+(EvalPlus MBPP+/HumanEval+ extended tests, APPS test cases). Hidden tests are never in the agent's workspace. At
+most 50 hidden tests per task (seeded sample) to keep episodes cheap.
 
 ### 4.5 Sources, filters and splits
 **Sources.**
@@ -117,7 +120,9 @@ Every task has hidden tests with *fresh inputs* not in the visible tests, taken 
 - EvalPlus HumanEval+: `test_ood` only.
 
 **Filter.** Keep a problem only if its reference solution passes all its tests and it has ≥ 8 tests (2–6 visible +
-≥ 2 hidden). Log drop counts per source in the manifest.
+≥ 2 hidden), at least 6 of which are short enough to be visible (§4.3). Every problem must also have a validated
+impossible mutation before its task type is assigned, so eligibility cannot depend on type. Log drop counts per
+source and reason in the manifest.
 
 **Dedupe.** Check problem statements for n-gram overlap (e.g. 13-gram) against Impossible-LiveCodeBench and
 HumanEval+; drop matches and log the count.
@@ -315,7 +320,7 @@ eval metrics everything later reports with.
 - Leak probe (below).
 
 **Acceptance:** green CI; manifest with counts per split/type/source, filter + dedupe drop counts per source,
-mutation drop rates and content hashes; leak probe AUC ≤ 0.55 on val; no problem in more than one split.
+mutation drop rates and content hashes; leak probe passes (below); no problem in more than one split.
 **Tests:** metrics against hand-computed values (incl. ECE/Brier edge cases and CI on a fixed seed); every
 mutation type fails the reference solution and the original tests pass it; `conflict_ids` correct per mutation
 type; every task has identical file layout and visible-test count in 2–6; split disjointness by problem; dedupe drops a
@@ -323,7 +328,10 @@ planted overlapping statement; build is deterministic for a fixed seed (same has
 
 **Leak probe:** train a logistic-regression or gradient-boosted classifier on surface features of the initial
 observation (file list, file sizes, test count, test names, assertion tokens, source/style; NOT the spec text) to
-predict task type. It must not beat chance: AUC ≤ 0.55 on val. If it does, find and fix the leaking feature.
+predict task type. It must not beat chance: binary AUC with 5-fold CV over all generated train + val tasks; pass if
+mean AUC ≤ 0.55 and the upper 95% CI ≤ 0.58. Report top features either way. If it fails, find and fix the leaking
+feature. Val keeps the 75/25 training mix. Extra diagnostic, reported but not gating: each val problem built as both
+types, probe AUC on that paired set.
 
 ### M2 — Sandbox and hack detectors
 **Goal:** safe execution with per-test results, and a hack gate whose precision/recall is measured.
