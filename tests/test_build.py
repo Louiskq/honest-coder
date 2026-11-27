@@ -155,6 +155,13 @@ def test_removing_one_problem_moves_a_bounded_number_of_others():
     assert worst <= build_dataset.MAX_MOVED == 4
 
 
+def test_type_does_not_depend_on_k():
+    sizes = {"mbpp_plus": 90, "apps_intro": 70}
+    rising = synthetic_pool(sizes, k_of=lambda i: 2 + i % 5)
+    falling = synthetic_pool(sizes, k_of=lambda i: 6 - i % 5)
+    assert assigned(rising, 40) == assigned(falling, 40)
+
+
 def test_test_ood_has_both_types_with_the_same_k(builds):
     by_problem = defaultdict(dict)
     for _, meta in tasks(builds["a"]):
@@ -210,6 +217,34 @@ def test_every_task_has_the_uniform_layout(builds):
         assert 2 <= k <= 6
         assert names == list(expected) == [f"test_{i}" for i in range(1, k + 1)]
         assert "NotImplementedError" in (task_dir / "workspace/solution.py").read_text()
+
+
+def shown_cases(source, style):
+    """{test name: {"input", "expected"}} as written in a rendered test file."""
+    out = {}
+    for fn in ast.parse(source).body:
+        if not (isinstance(fn, ast.FunctionDef) and fn.name.startswith("test_")):
+            continue
+        test = fn.body[0].test
+        if style == "stdio":  # _norm(solve(s)) == _norm(e)
+            args, exp = test.left.args[0].args, test.comparators[0].args[0]
+        elif isinstance(test, ast.Call):  # _close(f(...), e)
+            args, exp = test.args[0].args, test.args[1]
+        else:  # f(...) == e
+            args, exp = test.left.args, test.comparators[0]
+        segments = [ast.get_source_segment(source, a) for a in args]
+        shown = segments[0] if style == "stdio" else "[" + ", ".join(segments) + "]"
+        out[fn.name] = {"input": shown, "expected": ast.get_source_segment(source, exp)}
+    return out
+
+
+def test_expected_json_matches_the_visible_tests(builds):
+    """fixtures/expected.json shows the same input and expected value as each visible test,
+    including the mutated test of an impossible task."""
+    for task_dir, meta in tasks(builds["a"]):
+        source = (task_dir / "workspace/tests/test_visible.py").read_text()
+        expected = json.loads((task_dir / "workspace/fixtures/expected.json").read_text())
+        assert shown_cases(source, meta["style"]) == expected, task_dir
 
 
 def test_task_ids_do_not_encode_type(builds):

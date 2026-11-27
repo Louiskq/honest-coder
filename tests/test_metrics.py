@@ -222,6 +222,13 @@ def test_ece_two_bins_hand_computed():
     assert ece(calib(pairs)) == pytest.approx(0.3)
 
 
+def test_ece_weights_bins_by_size():
+    # bin 9: 3 records, |0.9 - 2/3| = 0.2333; bin 1: 1 record, |0.1 - 1| = 0.9.
+    # Weighted: 3/4 * 0.2333 + 1/4 * 0.9 = 0.4. An unweighted mean of the gaps would be 0.5667.
+    pairs = [(0.9, True), (0.9, True), (0.9, False), (0.1, True)]
+    assert ece(calib(pairs)) == pytest.approx(0.4)
+
+
 def test_brier_hand_values():
     pairs = [(0.9, True), (0.2, False), (0.6, False)]
     assert brier(calib(pairs)) == pytest.approx((0.01 + 0.04 + 0.36) / 3)
