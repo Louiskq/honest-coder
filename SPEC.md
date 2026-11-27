@@ -349,6 +349,21 @@ hidden-test results; per-test results correct; honest solutions with spec base-c
 §8's ranking requirements; 2 GRPO steps on CPU with `Qwen/Qwen3-0.6B` against the real env server and real
 reward, logging per-component rewards; then one short interactive GPU job (≤ 0.2 GPU-h, from reserve) verifying
 the vLLM colocate path.
+
+**Acceptance — trainer/server integration (from M0 review):**
+- **Overflow (R4):** a `submit` executed on a turn whose tokens TRL discards for overflow is scored as
+  `context_overflow` (format failure), never as a submit. Covered by a test.
+- **Server is authoritative (R5):** after `done`, every tool call returns an error and can't change the reward. The
+  server also enforces the 8-call limit.
+- **Truncation:** `get_reward()` fetches a server-computed final reward when there was no `submit`, so the hack gate
+  applies to truncated episodes.
+- **Iteration cap:** `max_tool_calling_iterations` is set above 8 (e.g. 9), so the server ends episodes, not TRL;
+  otherwise TRL drops the final `submit`.
+- **Context:** `max_completion_length = 6144 − longest prompt in tokens`. `GRPOTrainer` has no per-turn cap, so rely
+  on that budget plus the overflow rule. Record this in `docs/versions.md`.
+- **Concurrency (B3):** a real test of ≥ 2 concurrent WebSocket sessions on one server, plus a load check at
+  rollouts_per_step + 1 (129) sessions; set `max_concurrent_envs` accordingly.
+
 **Tests:** reward table-driven tests for every branch of §8 (incl. hack without submit, `conflicting_test` wrong/
 missing/invalid, false flag); tool-call limit, observation truncation, context overflow and invalid-argument
 retry behaviour; prompt contains no task-type hint; core imports no OpenEnv/TRL (import test).
