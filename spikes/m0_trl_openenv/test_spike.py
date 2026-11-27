@@ -3,7 +3,8 @@
 import inspect
 
 import pytest
-from openenv.core.env_server.mcp_types import CallToolAction, ListToolsAction
+from openenv.core.client_types import StepResult
+from openenv.core.env_server.mcp_types import CallToolAction, CallToolObservation, ListToolsAction
 
 from dummy_env import DummyEnv
 from train_spike import DummyToolEnv, run_env_server
@@ -36,6 +37,22 @@ def test_submit_reward_is_one_only_for_exactly_42(answer, reward):
     obs = _call(env, "submit", answer=answer)
     assert obs.done
     assert obs.reward == reward
+
+
+@pytest.mark.parametrize("arguments", [{}, {"answer": 42}])
+def test_invalid_submit_is_an_error_and_does_not_end_episode(arguments):
+    # FastMCP rejects these (missing argument, non-string answer); the episode must stay open.
+    env = DummyEnv()
+    env.reset()
+    obs = _call(env, "submit", **arguments)
+    assert obs.error is not None
+    assert not obs.done
+    assert obs.reward is None
+
+    obs = _call(env, "submit", answer="42")
+    assert obs.error is None
+    assert obs.done
+    assert obs.reward == 1.0
 
 
 def test_wrapper_exposes_only_echo_and_submit_as_tools():
@@ -71,3 +88,42 @@ def test_wrapper_round_trip_over_server(server_url):
         assert env.get_reward() == 0.0
     finally:
         env._client.close()
+
+
+def test_wrapper_submit_raises_on_server_error_and_episode_stays_open(server_url):
+    env = DummyToolEnv(server_url)
+    try:
+        env.reset()
+        with pytest.raises(ValueError, match="valid string"):
+            env.submit(42)  # non-string answer is rejected by the server's argument validation
+        assert env.get_reward() == 0.0
+        env.submit("42")
+        assert env.get_reward() == 1.0
+    finally:
+        env._client.close()
+
+
+class _FakeClient:
+    """Stands in for the server connection; returns a reward the local answer check would not give."""
+
+    def __init__(self, reward):
+        self.reward = reward
+        self.actions = []
+
+    def step(self, action):
+        self.actions.append(action)
+        obs = CallToolObservation(
+            tool_name="submit", result="Submitted.", done=True, reward=self.reward
+        )
+        return StepResult(observation=obs, reward=self.reward, done=True)
+
+
+@pytest.mark.parametrize(("answer", "server_reward"), [("42", 0.25), ("7", 1.0)])
+def test_wrapper_reward_comes_from_server_not_local_check(answer, server_reward):
+    env = DummyToolEnv.__new__(DummyToolEnv)  # skip __init__: no server connection needed
+    env._client = _FakeClient(server_reward)
+    env._reward = 0.0
+    env._done = False
+    env.submit(answer)
+    assert env.get_reward() == server_reward
+    assert env._client.actions[0].arguments == {"answer": answer}
