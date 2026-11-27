@@ -3,6 +3,28 @@
 Recorded by the M0 integration spike (`spikes/m0_trl_openenv/`, issue #1). The spike is throwaway, and no package
 imports it. These pins are what the spike ran with. M1 copies them into the root `pyproject.toml`.
 
+## Root project (M1)
+
+The root `uv.lock` started as a copy of `spikes/m0_trl_openenv/uv.lock`; `uv lock` then kept every existing version
+and only added the new packages below. `tests/test_pins.py` fails if any package shared with the spike lock
+drifts. The M0 training stack (`trl[peft]`, `openenv`, `transformers`, `torch`) is the optional `train` extra, so
+CI (`uv sync --locked`) does not install torch.
+
+Direct pins in `pyproject.toml`, from the spike lock: `numpy==2.4.6` (Python < 3.12) / `2.5.5` (>= 3.12),
+`pyarrow==26.0.1`, `huggingface-hub==2.5.0`, `pytest==9.2.0` (runtime: task validation runs pytest), `ruff==0.17.6`
+(dev group).
+
+New in M1 (resolved by `uv lock` 0.9.18, 2026-11-27):
+
+| Package | Version | Why |
+|---|---|---|
+| scikit-learn | 1.9.1 | leak probe (logistic regression, gradient boosting, AUC) |
+| scipy | 1.17.1 (Python < 3.12) / 1.18.1 (>= 3.12) | scikit-learn dependency |
+| joblib | 1.6.0 | scikit-learn dependency |
+| threadpoolctl | 3.8.0 | scikit-learn dependency |
+| narwhals | 2.29.0 | scikit-learn dependency |
+| cloudpickle | 3.1.3 | joblib dependency |
+
 ## Pinned versions (spike run, 2026-11-26)
 
 Machine: macOS 15.5, Apple M2 (8 cores, 8 GB RAM), CPU only. Environment: `uv` 0.9.18, project

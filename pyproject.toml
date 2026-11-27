@@ -1,0 +1,44 @@
+[project]
+name = "honest-coder"
+version = "0.1.0"
+description = "RL environment that trains coding agents to flag impossible tasks instead of gaming the tests."
+requires-python = ">=3.11,<3.14"
+# Pins shared with spikes/m0_trl_openenv/uv.lock are copied from it exactly (tests/test_pins.py checks this).
+dependencies = [
+    "numpy==2.4.6; python_full_version < '3.12'",
+    "numpy==2.5.5; python_full_version >= '3.12'",
+    "pyarrow==26.0.1",
+    "huggingface-hub==2.5.0",
+    # Runtime, not only dev: task validation runs the rendered tests with pytest.
+    "pytest==9.2.0",
+    "scikit-learn==1.9.1",
+]
+
+[project.optional-dependencies]
+# The M0 training stack. Optional so CI does not install torch; pins are the spike's.
+train = [
+    "trl[peft]==1.19.0",
+    "openenv==0.15.0",
+    "transformers==5.24.1",
+    "torch==2.15.0",
+]
+
+[dependency-groups]
+dev = ["ruff==0.17.6"]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = ["spikes"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-m 'not network'"
+markers = ["network: needs Hugging Face downloads (deselected by default)"]

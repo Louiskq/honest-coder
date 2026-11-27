@@ -17,6 +17,7 @@ htmlcov/
 # Secrets and local settings
 .env
 .env.*
+!.env.example
 .claude/settings.local.json
 
 # Experiment tracking
