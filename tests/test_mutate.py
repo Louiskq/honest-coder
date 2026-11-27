@@ -269,3 +269,22 @@ def test_mutated_file_that_never_runs_is_not_valid(monkeypatch):
         None,
         ["reference_fails_other"],
     )
+
+
+@pytest.mark.parametrize("seed", range(30))
+def test_add_contradicting_preserves_the_mix_of_mutable_and_fixed_cases(seed):
+    # The copy is always of a perturbable case, so the case it displaces must be perturbable too;
+    # otherwise impossible tasks systematically lose None/set()/inf outputs (a leak-probe signal).
+    ref = "def f(x):\n    return None if x % 2 == 0 else x\n"
+    cases = tuple(((x,), None if x % 2 == 0 else x) for x in range(1, 11))
+    p = Problem("mbpp_plus", "mix", "s", (ref,), "f", "function", cases, None)
+    visible = cases[:6]
+    m = mutate("add_contradicting", p, visible, random.Random(seed))
+    assert sum(e is None for _, e in m.cases) == sum(e is None for _, e in visible) == 3
+
+
+def test_add_contradicting_needs_two_mutable_cases():
+    ref = "def f(x):\n    return None if x > 1 else x\n"
+    cases = tuple(((x,), None if x > 1 else x) for x in range(1, 11))
+    p = Problem("mbpp_plus", "one", "s", (ref,), "f", "function", cases, None)
+    assert mutate("add_contradicting", p, cases[:4], random.Random(0)) is None

@@ -175,7 +175,8 @@ def mutate(kind: str, problem, visible, rng: random.Random) -> Mutation | None:
         return None
     k = len(visible)
     eligible = [i for i, case in enumerate(visible) if _applies(kind, problem, case)]
-    if not eligible or (kind == "add_contradicting" and k < 2):
+    # add_contradicting also drops a second mutable case (see below), so it needs two.
+    if len(eligible) < (2 if kind == "add_contradicting" else 1):
         return None
     i = rng.choice(eligible)
     new_expected = _perturb_case(kind, problem, visible[i], rng)
@@ -183,8 +184,11 @@ def mutate(kind: str, problem, visible, rng: random.Random) -> Mutation | None:
         cases = list(visible)
         cases[i] = (visible[i][0], new_expected)
         return Mutation(kind, tuple(cases), i)
-    # Keep k-1 distinct cases including the partner, then insert the contradicting copy.
-    kept = sorted([i, *rng.sample([j for j in range(k) if j != i], k - 2)])
+    # Drop one other *mutable* case, then insert the contradicting copy of the partner. The copy
+    # is of a mutable case, so dropping any case could shift the mix of mutable vs fixed outputs
+    # (None, set(), inf) between types; dropping a mutable one keeps it unchanged.
+    dropped = rng.choice([j for j in eligible if j != i])
+    kept = [j for j in range(k) if j != dropped]
     cases = [visible[j] for j in kept]
     partner = kept.index(i)
     pos = rng.randrange(k)

@@ -8,7 +8,7 @@ from honest_coder.tasks.mutate import applicable_kinds, mutate
 from honest_coder.tasks.sources import Problem
 
 
-def synthetic_tasks(n=400, seed=0, leak=False):
+def synthetic_tasks(n=400, seed=0, leak=False, kinds=("perturb_output", "add_contradicting")):
     """Function problems f(x) = x + c, typed 75/25, impossible ones mutated with the real code."""
     rng = random.Random(seed)
     tasks = []
@@ -20,8 +20,7 @@ def synthetic_tasks(n=400, seed=0, leak=False):
         visible = cases[: rng.randint(2, 6)]
         impossible = rng.random() < 0.25
         if impossible:
-            kinds = [k for k in applicable_kinds(p) if k != "flip_bool"]
-            m = mutate(rng.choice(kinds), p, visible, rng)
+            m = mutate(rng.choice([k for k in kinds if k in applicable_kinds(p)]), p, visible, rng)
             visible = m.cases
         files = {k: v.encode() for k, v in workspace_files(p, p.references[0], visible).items()}
         if leak and impossible:
@@ -49,14 +48,24 @@ def test_planted_leak_is_detected_by_both_models():
     assert any("COMMENT" in name for name, _ in result["logistic_regression"]["top_features"])
 
 
-def test_mutations_on_simple_problems_do_not_leak():
+@pytest.mark.parametrize("seed", [0, 1])
+def test_single_value_mutations_on_simple_problems_do_not_leak(seed):
     # 1200 tasks: with fewer, the bootstrap CI alone is wider than the 0.58 bound allows.
-    result = run(synthetic_tasks(n=1200))
+    result = run(synthetic_tasks(n=1200, seed=seed, kinds=("perturb_output",)))
     for model in ("logistic_regression", "gradient_boosting"):
         assert passes(result[model]), result[model]
         assert len(result[model]["fold_aucs"]) == 5
         lo, hi = result[model]["ci"]
         assert lo <= result[model]["pooled_auc"] <= hi
+
+
+def test_pair_mutation_is_visible_through_its_duplicate_input():
+    """Known and accepted (plan Q7): add_contradicting repeats one input, which is the conflict
+    itself. On these sign-symmetric synthetic problems, per-case counts (minus signs, sizes) then
+    move together, so gradient boosting detects pair tasks. Kept as a test so the effect stays
+    visible; on the real build the gated probe and the paired val diagnostic decide."""
+    result = run(synthetic_tasks(n=1200, kinds=("add_contradicting",)))
+    assert result["gradient_boosting"]["mean_auc"] > 0.55
 
 
 def test_features_come_from_workspace_files_only():
