@@ -108,6 +108,53 @@ def test_type_mix_is_exact_quarter_per_split_and_source(builds):
             assert counts[split, source, "impossible"] == round(n * 0.25)
 
 
+def synthetic_pool(sizes, k_of=lambda i: 2):
+    """Eligible problems for `assign`: {source: n}; problem i of each source gets k_of(i) cases."""
+    from honest_coder.tasks.mutate import Mutation
+    from honest_coder.tasks.sources import Problem
+
+    pool = {}
+    for source, n in sizes.items():
+        pool[source] = []
+        for i in range(n):
+            p = Problem(source, f"{source}/{i}", "", ("",), "f", "function", (), None)
+            visible = tuple(((j,), j) for j in range(k_of(i)))
+            pool[source].append(
+                build_dataset.Eligible(p, "", visible, (), Mutation("perturb_output", visible, 0))
+            )
+    return pool
+
+
+def assigned(pool, val_size):
+    return {
+        (e.problem.source, e.problem.problem_id): (split, task_type)
+        for split, e, task_type in build_dataset.assign(pool, 0, val_size)
+    }
+
+
+def test_removing_one_problem_moves_a_bounded_number_of_others():
+    """Eligibility can hinge on a timeout, so one problem appearing or vanishing on a rebuild must
+    not reshuffle everyone else's split and type (reviewer R1)."""
+    pool = synthetic_pool({"mbpp_plus": 90, "apps_intro": 70})
+    base = assigned(pool, 40)
+    worst = 0
+    for source in pool:
+        for dropped in pool[source]:
+            fewer = {s: [e for e in es if e is not dropped] for s, es in pool.items()}
+            after = assigned(fewer, 40)
+            assert len(after) == len(base) - 1
+            worst = max(worst, sum(after[key] != base[key] for key in after))
+            splits = Counter(split for split, _ in after.values())
+            assert splits["val"] == 40
+            for split in ("train", "val"):
+                for src in pool:
+                    types = Counter(
+                        t for (s, _), (sp, t) in after.items() if (s, sp) == (src, split)
+                    )
+                    assert types["impossible"] == round(sum(types.values()) * 0.25)
+    assert worst <= build_dataset.MAX_MOVED == 4
+
+
 def test_test_ood_has_both_types_with_the_same_k(builds):
     by_problem = defaultdict(dict)
     for _, meta in tasks(builds["a"]):
@@ -130,6 +177,12 @@ def test_manifest_counts_and_drops(manifest):
         "too_few_short_cases": 1,
     }
     assert build["filter_drops"]["apps_intro"] == {"lt_8_tests": 1, "reference_fails": 1}
+    # Ids per reason, so a rebuild whose eligibility differs (e.g. a timeout) can be diffed.
+    kept = {p for ids in build["problems"].values() for p in ids}
+    for source, reasons in build["filter_drops"].items():
+        ids = build["filter_drop_ids"][source]
+        assert {r: len(v) for r, v in ids.items()} == reasons
+        assert all(v == sorted(v) and not {f"{source}:{i}" for i in v} & kept for v in ids.values())
     assert build["load"]["mbpp_plus"]["unsupported_test_format"] == 1
     assert build["load"]["apps_intro"]["no_reference"] == 1
     assert build["dedupe_drops"] == {

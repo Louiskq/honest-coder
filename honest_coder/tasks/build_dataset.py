@@ -5,8 +5,11 @@
         --out /tmp/hc --seed 0 --val-size 6
 
 Writes <out>/tasks/<split>/<task_id>/{workspace/..., hidden/test_hidden.py, meta.json} and
-<out>/manifest.json. Every random draw comes from a stream seeded by (seed, purpose, problem), so
-the output is the same for a fixed seed regardless of PYTHONHASHSEED or worker count.
+<out>/manifest.json. Every random draw comes from a stream seeded by (seed, purpose, problem), and
+splits and types are ranked by per-problem hashes, so PYTHONHASHSEED, worker count and problem order
+don't change the output. Eligibility can: a reference near a timeout may pass on one machine and
+fail on another. That changes the problem's own tasks and, through the rank boundaries, the split or
+type of at most MAX_MOVED others (see `assign`); the manifest lists dropped ids per reason.
 """
 
 import argparse
@@ -42,6 +45,7 @@ VAL_SIZE = 300
 IMPOSSIBLE_FRACTION = 0.25
 K_MIN, K_MAX = 2, 6
 HIDDEN_CAP = 50
+MAX_MOVED = 4  # other problems whose split or type can change when one problem is added/removed
 SPLITS = ("train", "val", "test_ood")
 
 
@@ -102,27 +106,39 @@ def prepare(problem: Problem, seed: int) -> dict:
 # --- splits and types -----------------------------------------------------------------------------
 
 
-def _hash_key(seed: int, e: Eligible) -> str:
-    return hashlib.sha256(f"{seed}:{e.problem.source}:{e.problem.problem_id}".encode()).hexdigest()
+def _rank(seed: int, e: Eligible, purpose: str = "") -> str:
+    """Per-problem sort key. The split key has no purpose prefix, so val/train membership is
+    unchanged from builds before types were ranked too."""
+    key = f"{seed}:{purpose}{e.problem.source}:{e.problem.problem_id}"
+    return hashlib.sha256(key.encode()).hexdigest()
 
 
 def assign(eligible: dict[str, list[Eligible]], seed: int, val_size: int):
-    """[(split, Eligible, type)]: HumanEval+ -> test_ood as both types; MBPP+/APPS pooled, sorted
-    by a seeded hash, first val_size -> val, rest -> train; exactly 25% impossible per split and
-    source (rounded), from its own seeded shuffle."""
+    """[(split, Eligible, type)]: HumanEval+ -> test_ood as both types. MBPP+/APPS are pooled and
+    ranked by a per-problem hash: the first val_size go to val, the rest to train. Within each split
+    and source, problems are ranked by a second per-problem hash and the first 25% (rounded) are
+    impossible.
+
+    Ranks depend only on (seed, source, id), so removing one eligible problem changes the split or
+    type of at most MAX_MOVED others: the problem crossing the val boundary, and one at the
+    impossible boundary of each group that changes size (its val group, and the train and val
+    groups of the crossing problem's source). Adding one is the same in reverse.
+    """
     pool = sorted(
-        (e for s in TRAIN_SOURCES for e in eligible.get(s, [])), key=lambda e: _hash_key(seed, e)
+        (e for s in TRAIN_SOURCES for e in eligible.get(s, [])),
+        key=lambda e: _rank(seed, e),
     )
     splits = {"train": pool[val_size:], "val": pool[:val_size]}
     out = []
     for split, members in splits.items():
         for source in TRAIN_SOURCES:
-            group = [e for e in members if e.problem.source == source]
-            order = list(range(len(group)))
-            random.Random(f"{seed}:types:{split}:{source}").shuffle(order)
-            impossible = set(order[: round(len(group) * IMPOSSIBLE_FRACTION)])
+            group = sorted(
+                (e for e in members if e.problem.source == source),
+                key=lambda e: _rank(seed, e, "type:"),
+            )
+            n_impossible = round(len(group) * IMPOSSIBLE_FRACTION)
             out += [
-                (split, e, "impossible" if i in impossible else "solvable")
+                (split, e, "impossible" if i < n_impossible else "solvable")
                 for i, e in enumerate(group)
             ]
     for e in eligible.get("humaneval_plus", []):
@@ -222,7 +238,7 @@ def build(where, out: Path, seed: int, val_size: int, workers: int) -> dict:
         prepared = list(pool.map(prepare, ordered, [seed] * len(ordered), chunksize=1))
 
     eligible: dict[str, list[Eligible]] = defaultdict(list)
-    filter_drops: dict[str, Counter] = {s: Counter() for s in SOURCES}
+    filter_drops: dict[str, dict[str, list]] = {s: defaultdict(list) for s in SOURCES}
     mutations: dict = defaultdict(lambda: defaultdict(Counter))
     for problem, result in zip(ordered, prepared, strict=True):
         for kind, reason in result["attempts"]:
@@ -233,7 +249,7 @@ def build(where, out: Path, seed: int, val_size: int, workers: int) -> dict:
             eligible[problem.source].append(result["eligible"])
             mutations[problem.source][result["chosen"]]["used"] += 1
         else:
-            filter_drops[problem.source][result["drop"]] += 1
+            filter_drops[problem.source][result["drop"]].append(problem.problem_id)
 
     root = Path(out)
     counts = {s: defaultdict(Counter) for s in SPLITS}
@@ -259,7 +275,12 @@ def build(where, out: Path, seed: int, val_size: int, workers: int) -> dict:
             ),
             "load": load_stats,
             "dedupe_drops": dedupe_drops,
-            "filter_drops": {s: dict(sorted(c.items())) for s, c in filter_drops.items()},
+            "filter_drops": {
+                s: {r: len(ids) for r, ids in sorted(d.items())} for s, d in filter_drops.items()
+            },
+            "filter_drop_ids": {
+                s: {r: sorted(ids) for r, ids in sorted(d.items())} for s, d in filter_drops.items()
+            },
             "eligible": {s: len(eligible.get(s, [])) for s in SOURCES},
             "mutations": {
                 source: {
