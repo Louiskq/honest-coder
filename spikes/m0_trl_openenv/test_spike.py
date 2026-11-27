@@ -7,7 +7,7 @@ from openenv.core.client_types import StepResult
 from openenv.core.env_server.mcp_types import CallToolAction, CallToolObservation, ListToolsAction
 
 from dummy_env import DummyEnv
-from train_spike import DummyToolEnv, run_env_server
+from train_spike import DummyToolEnv, check_spike_result, run_env_server
 
 
 def _call(env, tool, **arguments):
@@ -127,3 +127,29 @@ def test_wrapper_reward_comes_from_server_not_local_check(answer, server_reward)
     env.submit(answer)
     assert env.get_reward() == server_reward
     assert env._client.actions[0].arguments == {"answer": answer}
+
+
+def _step(step, frac_zero_std, reward=0.5, reward_std=0.5):
+    return {
+        "step": step,
+        "reward": reward,
+        "reward_std": reward_std,
+        "frac_reward_zero_std": frac_zero_std,
+    }
+
+
+def test_spike_check_passes_when_some_group_has_reward_variance():
+    check_spike_result(2, [_step(1, 1.0), _step(2, 0.5), {"train_runtime": 1.0, "step": 2}])
+
+
+def test_spike_check_fails_when_every_group_has_zero_variance():
+    # Batch-level reward_std > 0 and reward differing between steps must not count:
+    # with zero within-group variance every advantage is zero and GRPO gets no signal.
+    history = [_step(1, 1.0, reward=0.0), _step(2, 1.0, reward=0.5, reward_std=0.58)]
+    with pytest.raises(RuntimeError, match="zero reward variance"):
+        check_spike_result(2, history)
+
+
+def test_spike_check_fails_on_wrong_step_count():
+    with pytest.raises(RuntimeError, match="expected 2 steps"):
+        check_spike_result(1, [_step(1, 0.0)])

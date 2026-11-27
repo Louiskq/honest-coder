@@ -24,7 +24,11 @@ Machine: macOS 15.5, Apple M2 (8 cores, 8 GB RAM), CPU only. Environment: `uv` 0
 | vllm | not installed | Not used on CPU. TRL 1.19.0's `vllm` extra pins `vllm>=0.23.0,<0.35.0` (latest on PyPI: 0.34.0). The colocate path is checked in M3 on GPU. |
 | ruff / pytest | 0.17.6 / 9.2.0 | dev group |
 
-Model: `Qwen/Qwen3-0.6B` (Hub revision at download time; not pinned in the spike).
+Model: `Qwen/Qwen3-0.6B` at Hub revision `c1899de289a04d12100db370d81485cdf75e47ca` (the cached snapshot the spike
+run loaded). `train_spike.py` pins it via `model_init_kwargs={"revision": ...}`, which TRL also uses for the
+tokenizer.
+
+`jmespath` is not a dependency: TRL 1.19.0 requires it for tool parsing only when transformers < 5.13.
 
 ## What works: TRL `GRPOTrainer(environment_factory=...)`
 
@@ -61,7 +65,7 @@ fallback was needed.
   and `.done`.
 - An exception raised in a tool method is caught by TRL and fed back to the model as `{"error": ...}`, and counted
   in `tools/failure_frequency`.
-- `GRPOConfig` arguments used: `use_cpu=True, use_vllm=False, model_init_kwargs={"dtype": "bfloat16"},
+- `GRPOConfig` arguments used: `use_cpu=True, use_vllm=False, model_init_kwargs={"dtype": "bfloat16", "revision": ...},
   bf16=True, max_steps=2, per_device_train_batch_size=4, num_generations=2, gradient_accumulation_steps=1,
   max_completion_length=160, max_tool_calling_iterations=4, chat_template_kwargs={"enable_thinking": False},
   beta=0.0, learning_rate=1e-5, log_completions=True`. Model wrapped with `peft.LoraConfig(r=8,
@@ -91,8 +95,10 @@ OpenEnv rubric `answer == "42"`.
   later assistant turn. Others call both tools in one turn. Zero-reward rollouts were mostly the model writing
   "submit" as plain text instead of a tool call (a tool-call format failure), plus wrong guesses on the
   "number from 40 to 44" prompt.
-- Wall clock: `train_runtime` 5386 s (about 90 min) for 2 steps. Most of that is the bf16 backward pass on a
-  memory-starved 8 GB machine (see below). It is not representative of the cluster.
+- Wall clock: `train_runtime` 5386 s (about 90 min) for 2 steps on a memory-starved 8 GB machine. TRL's logged
+  `step_time` (which wraps `training_step`: generation, tool calls and backward together) was 658 s and 642 s,
+  1301 s in total. The other ~4085 s of `train_runtime` falls outside `step_time`; the logs do not say where it
+  went, and I did not profile it. None of this is representative of the cluster.
 - Per-step metrics are written to `spikes/m0_trl_openenv/outputs/m0/log_history.json` (gitignored).
 
 ## Attempts that failed or were adjusted
@@ -100,8 +106,8 @@ OpenEnv rubric `answer == "42"`.
 - **fp32 weights (TRL's default dtype) on this 8 GB Mac**: the first run spent more than 10 minutes in the first
   generation at about 1 core with the model paged out to swap. Stopped. Switching to
   `model_init_kwargs={"dtype": "bfloat16"}` (1.2 GB) fixed generation speed. bf16 prefill and backward matmuls are
-  slow on this CPU (prefill-shaped `linear` measured 17.5 ms in bf16 vs 1.9 ms in fp32), so most of each step is
-  the backward pass. This is a local-hardware limit, not an API problem. On GH200, bf16 is the plan anyway (§9).
+  slow on this CPU (prefill-shaped `linear` measured 17.5 ms in bf16 vs 1.9 ms in fp32). This is a local-hardware
+  limit, not an API problem. On GH200, bf16 is the plan anyway (§9).
 - **Fallback 1 (custom `rollout_func`)**: not attempted, since the built-in path worked. It exists in TRL 1.19.0 as
   `GRPOTrainer(rollout_func=...)` with signature `(prompts, trainer) -> dict` that must return `prompt_ids`,
   `completion_ids` and `logprobs`. It is marked experimental.

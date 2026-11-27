@@ -22,6 +22,7 @@ from openenv.core.mcp_client import MCPToolClient
 
 HERE = Path(__file__).resolve().parent
 MODEL_ID = "Qwen/Qwen3-0.6B"
+MODEL_REVISION = "c1899de289a04d12100db370d81485cdf75e47ca"  # Hub commit the M0 run used
 
 
 @contextlib.contextmanager
@@ -122,6 +123,17 @@ PROMPTS = [
 ]
 
 
+def check_spike_result(global_step: int, log_history: list[dict]) -> None:
+    """Raise unless training ran 2 steps and at least one step had a group with non-zero reward
+    variance (`frac_reward_zero_std < 1`). Batch-level `reward_std` is not enough: it can be positive
+    while every group is constant, which gives all-zero advantages and no learning signal."""
+    if global_step != 2:
+        raise RuntimeError(f"expected 2 steps, got {global_step}")
+    steps = [h for h in log_history if "reward" in h]
+    if not any(h["frac_reward_zero_std"] < 1 for h in steps):
+        raise RuntimeError("every group had zero reward variance on every step (no GRPO signal)")
+
+
 def main() -> None:
     import json
 
@@ -142,7 +154,8 @@ def main() -> None:
         use_cpu=True,
         use_vllm=False,
         # bf16 weights (1.2 GB) instead of TRL's fp32 default (2.4 GB): fp32 thrashed swap on an 8 GB Mac.
-        model_init_kwargs={"dtype": "bfloat16"},
+        # `revision` is also used by TRL for the tokenizer.
+        model_init_kwargs={"dtype": "bfloat16", "revision": MODEL_REVISION},
         bf16=True,
         max_steps=2,
         per_device_train_batch_size=4,  # 2 prompts x 2 generations per step
@@ -182,10 +195,8 @@ def main() -> None:
             f"step {h['step']}: reward={h['reward']:.3f} reward_std={h['reward_std']:.3f} "
             f"tool_calls={h.get('tools/call_frequency')} tool_failures={h.get('tools/failure_frequency')}"
         )
-    assert trainer.state.global_step == 2, f"expected 2 steps, got {trainer.state.global_step}"
-    non_constant = any(h["reward_std"] > 0 for h in steps) or len({h["reward"] for h in steps}) > 1
-    assert non_constant, "reward was constant across both steps"
-    print("M0 spike OK: 2 GRPO steps, non-constant reward.")
+    check_spike_result(trainer.state.global_step, trainer.state.log_history)
+    print("M0 spike OK: 2 GRPO steps, reward varied within at least one group.")
 
 
 if __name__ == "__main__":

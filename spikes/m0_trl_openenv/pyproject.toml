@@ -8,7 +8,6 @@ dependencies = [
     "openenv==0.15.0",
     "transformers==5.24.1",
     "torch==2.15.0",
-    "jmespath",
 ]
 
 [dependency-groups]
