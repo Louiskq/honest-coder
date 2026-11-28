@@ -626,7 +626,77 @@ def apps_rows():
         }
     )
     rows.append({**rows[0], "id": 9012, "difficulty": "interview"})
+    for pid, question, solutions, fn_name, inputs, truth, wrap in APPS_CALL:
+        results = results_under_seed_1(truth, fn_name, inputs)
+        rows.append(
+            {
+                "id": pid,
+                "question": question,
+                "solutions": json.dumps(solutions) if solutions else "",
+                "input_output": json.dumps(
+                    {
+                        "fn_name": fn_name,
+                        "inputs": inputs,
+                        "outputs": [[r] for r in results] if wrap else results,
+                    }
+                ),
+                "difficulty": "introductory",
+                "url": "https://example.invalid/problem",
+                "starter_code": f"def {fn_name}(*args):",
+            }
+        )
     return rows
+
+
+DIGITS = "def digit_sum(n):\n    return sum(int(d) for d in str(n))\n"
+VOWEL = "def starts_vowel(w):\n    return w[:1].lower() in 'aeiou'\n"
+WORDS_FN = "def words(s):\n    return s.split()\n"
+LARGER = "def larger(a, b):\n    return max(a, b)\n"
+EVENS = "def evens(n):\n    return list(range(0, n, 2))\n"
+REVERSE = "def reverse_text(s):\n    return s[::-1]\n"
+UPPER = "def count_upper(s):\n    return sum(c.isupper() for c in s)\n"
+SQUARE = "def square(n):\n    return n * n\n"
+SCALE = "def scale(xs, k):\n    return [x * k for x in xs]\n"
+VOWEL_WORDS = ["apple", "egg", "ice", "orange", "umbrella", "Echo", "awe"]
+CONSONANT_WORDS = ["banana", "cat", "dog", "fig", "grape", "Kiwi", "lemon"]
+# APPS call-based (fn_name) rows: (id, question, solutions, fn_name, inputs, truth, wrap outputs).
+# APPS stores each output wrapped in a one-element list; 9018 stores them unwrapped.
+APPS_CALL = [
+    (9013, "Given a non-negative integer, return the sum of its decimal digits.", [DIGITS],
+     "digit_sum", [[n] for n in (0, 5, 12, 99, 100, 123, 4567, 808, 31, 2024)], DIGITS, True),
+    (9014, "Return True if the word starts with a vowel and False otherwise.", [VOWEL],
+     "starts_vowel", [[w] for w in VOWEL_WORDS + CONSONANT_WORDS], VOWEL, True),
+    (9015, "Split a sentence into its words and return them as a list.", [WORDS_FN], "words",
+     [[t] for t in ("a b", "hello world", "x", "one two three", "  spaced  out ", "a  b c",
+                    "q", "red green", "up down left", "z y")], WORDS_FN, True),
+    # The first solution is a lambda (no def to build a stub from): the second is the reference.
+    (9016, "Return the larger of two integers.", ["larger = lambda a, b: max(a, b)\n", LARGER],
+     "larger", [[3, 5], [5, 3], [0, 0], [-1, -2], [10, 9], [7, 70], [-5, 5], [2, 2], [8, 1],
+                [4, 6]], LARGER, True),
+    # Class-based and lambda solutions only: no_reference.
+    (9017, "Return the number of characters in a string.",
+     ["class Solution:\n    def length(self, s):\n        return len(s)\n",
+      "length = lambda s: len(s)\n"],
+     "length", [[w] for w in VOWEL_WORDS + CONSONANT_WORDS], "def length(s):\n    return len(s)\n",
+     True),
+    # Outputs stored unwrapped (not all one-element lists): kept as they are.
+    (9018, "Return the even numbers below n in increasing order.", [EVENS], "evens",
+     [[n] for n in range(10)], EVENS, False),
+    (9020, "Return the string reversed.", [REVERSE], "reverse_text",
+     [[w] for w in VOWEL_WORDS + CONSONANT_WORDS[:3]], REVERSE, True),
+    (9021, "Return how many upper-case letters the string contains.", [UPPER], "count_upper",
+     [[w] for w in ("ABc", "abc", "", "XYZ", "aBcD", "Q", "qq", "HeLLo", "A b C", "zZ")], UPPER,
+     True),
+    (9022, "Return n squared.", [SQUARE], "square", [[n] for n in range(-4, 7)], SQUARE, True),
+    (9023, "Return the list with every element multiplied by k.", [SCALE], "scale",
+     [[[1, 2], 3], [[], 5], [[0], 9], [[4, -1], 2], [[7], 0], [[1, 1, 1], 2], [[2, 3], -1],
+      [[5, 5], 1], [[9], 2], [[6, 8], 4]], SCALE, True),
+    # Shares a 13-word run with a fake HumanEval+ prompt: dropped by dedupe.
+    (9019, "Given a list of integers count how many of the values are odd and return that count "
+     "to the caller as an int.", ["def odd_count(xs):\n    return sum(x % 2 for x in xs)\n"],
+     "odd_count", [[list(range(i, i + 4))] for i in range(10)],
+     "def odd_count(xs):\n    return sum(x % 2 for x in xs)\n", True),
+]  # fmt: skip
 
 
 LCB = [

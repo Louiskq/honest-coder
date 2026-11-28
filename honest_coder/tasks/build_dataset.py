@@ -51,6 +51,7 @@ VAL_SIZE = 300
 IMPOSSIBLE_FRACTION = 0.25
 K_MIN, K_MAX = 2, 6
 HIDDEN_CAP = 50
+TRAINING_PROMPTS = 3200  # §12 M1: passes-per-task is reported at 3,200 training prompts
 BOOL_ONLY_KINDS = ("flip_bool", "add_contradicting")  # §4.2: need fair-coin bool visible values
 MAX_MOVED = 4  # other problems whose split or type can change when one problem is added/removed
 SPLITS = ("train", "val", "test_ood")
@@ -150,8 +151,10 @@ def _rank(seed: int, e: Eligible, purpose: str = "") -> str:
 
 
 def assign(eligible: dict[str, list[Eligible]], seed: int, val_size: int):
-    """[(split, Eligible, type)]: HumanEval+ -> test_ood as both types. MBPP+/APPS are pooled and
-    ranked by a per-problem hash: the first val_size go to val, the rest to train. Within each split
+    """[(split, Eligible, type)]: HumanEval+ -> test_ood as both types. The train sources (MBPP+,
+    APPS stdin/stdout, APPS call-based) are pooled and ranked by a per-problem hash: the first
+    val_size go to val and the rest to train, so each source's val share is in expectation its
+    share of eligible problems. Within each split
     and source, problems are ranked by a second per-problem hash and the first 25% (rounded) are
     impossible.
 
@@ -320,6 +323,7 @@ def build(where, out: Path, seed: int, val_size: int, workers: int, runner: str 
         problem_ids[split].add(f"{e.problem.source}:{e.problem.problem_id}")
         k_counts.setdefault(split, Counter())[str(len(e.visible))] += 1
     split_hashes = {s: _digest(split_lines[s]) for s in SPLITS}
+    split_sizes = {s: sum(sum(c.values()) for c in counts[s].values()) for s in SPLITS}
 
     manifest = {
         "build": {
@@ -365,6 +369,10 @@ def build(where, out: Path, seed: int, val_size: int, workers: int, runner: str 
             "counts": {
                 s: {src: dict(sorted(c.items())) for src, c in counts[s].items()} for s in SPLITS
             },
+            "split_sizes": split_sizes,
+            "passes_per_task_at_3200_prompts": round(
+                TRAINING_PROMPTS / max(split_sizes["train"], 1), 2
+            ),
             "k_counts": {s: dict(sorted(c.items())) for s, c in k_counts.items()},
             "problems": {s: sorted(problem_ids[s]) for s in SPLITS},
             "task_hashes": dict(sorted(task_hashes.items())),

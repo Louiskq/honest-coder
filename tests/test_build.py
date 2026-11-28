@@ -96,15 +96,18 @@ def test_splits_are_disjoint_by_problem_and_by_source(builds):
     assert not problems["train"] & problems["val"]
     assert not (problems["train"] | problems["val"]) & problems["test_ood"]
     assert {s for s, _ in problems["test_ood"]} == {"humaneval_plus"}
-    assert {s for s, _ in problems["train"] | problems["val"]} == {"mbpp_plus", "apps_intro"}
+    assert {s for s, _ in problems["train"] | problems["val"]} == {
+        "mbpp_plus", "apps_intro", "apps_call"
+    }  # fmt: skip
     assert len(problems["val"]) == 6
 
 
 def test_type_mix_is_exact_quarter_per_split_and_source(builds):
     counts = Counter((m["split"], m["source"], m["type"]) for _, m in tasks(builds["a"]))
     for split in ("train", "val"):
-        for source in ("mbpp_plus", "apps_intro"):
+        for source in ("mbpp_plus", "apps_intro", "apps_call"):
             n = counts[split, source, "solvable"] + counts[split, source, "impossible"]
+            assert n > 0, (split, source)
             assert counts[split, source, "impossible"] == round(n * 0.25)
 
 
@@ -192,7 +195,9 @@ def test_manifest_counts_and_drops(manifest):
         assert all(v == sorted(v) and not {f"{source}:{i}" for i in v} & kept for v in ids.values())
     assert build["load"]["mbpp_plus"]["unsupported_test_format"] == 1
     assert build["load"]["apps_intro"]["no_reference"] == 1
+    assert build["load"]["apps_call"]["no_reference"] == 1
     assert build["dedupe_drops"] == {
+        "apps_call": {"humaneval_plus": 1, "impossible_lcb": 0},
         "apps_intro": {"humaneval_plus": 1, "impossible_lcb": 0},
         "mbpp_plus": {"humaneval_plus": 0, "impossible_lcb": 1},
     }
@@ -201,10 +206,39 @@ def test_manifest_counts_and_drops(manifest):
             assert stats["attempted"] == stats["valid"] + sum(stats["drops"].values())
 
 
+def test_manifest_reports_split_sizes_and_passes_per_task(manifest):
+    build = manifest["build"]
+    sizes = {split: sum(sum(c.values()) for c in build["counts"][split].values())
+             for split in ("train", "val", "test_ood")}  # fmt: skip
+    assert build["split_sizes"] == sizes and sizes["val"] == 6
+    assert build["passes_per_task_at_3200_prompts"] == round(3200 / sizes["train"], 2)
+
+
+def test_apps_call_tasks_look_like_mbpp_function_tasks(builds):
+    """Unpacked arguments and unwrapped outputs: `assert words('a b') == ['a', 'b']`."""
+    seen = 0
+    for task_dir, meta in tasks(builds["a"]):
+        if meta["source"] != "apps_call":
+            continue
+        seen += 1
+        assert meta["style"] == "function"
+        test = (task_dir / "workspace/tests/test_visible.py").read_text()
+        assert test.startswith(f"from solution import {meta['entry_point']}\n")
+        stub = (task_dir / "workspace/solution.py").read_text()
+        assert stub.startswith(f"def {meta['entry_point']}(") and "NotImplementedError" in stub
+        if meta["problem_id"] == "test/9015" and meta["type"] == "solvable":
+            for _, case in shown_cases(test, "function").items():
+                assert case["expected"].startswith("[") and not case["expected"].startswith("[[")
+    assert seen >= 4
+
+
 def test_manifest_logs_bool_output_problems(manifest):
     bool_output = manifest["build"]["bool_output"]
     assert bool_output["mbpp_plus"] == {
         "problems": 2, "fair_coin": 1, "excluded": 1, "excluded_ids": ["917"]
+    }  # fmt: skip
+    assert bool_output["apps_call"] == {
+        "problems": 1, "fair_coin": 1, "excluded": 0, "excluded_ids": []
     }  # fmt: skip
     assert bool_output["humaneval_plus"] == {
         "problems": 1, "fair_coin": 1, "excluded": 0, "excluded_ids": []

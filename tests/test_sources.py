@@ -7,6 +7,7 @@ from honest_coder.tasks.sources import (
     Unsupported,
     load_lcb_statements,
     load_problems,
+    output_type,
     parse_evalplus_test,
     parse_mbpp_plus,
 )
@@ -52,13 +53,38 @@ def test_humaneval_plus_fixture_parsing():
 def test_apps_fixture_parsing():
     problems, stats = load_problems("apps_intro", FIXTURES)
     p = by_id(problems)
-    assert stats["out_of_scope"] == 2  # a fn_name row and an interview row
+    assert stats["out_of_scope"] == 13  # 12 fn_name rows (source apps_call), one interview row
     assert stats["no_reference"] == 1  # 9010 has no solutions
     assert "test/9011" not in p and "test/9012" not in p and "test/9010" not in p
     s = p["test/9001"]
     assert s.style == "stdio" and s.entry_point == "solve" and s.atol is None
     assert s.cases[0] == ("1\n-2\n", "-2\n")
     assert len(p["test/9006"].references) == 2
+
+
+def test_apps_call_fixture_parsing():
+    """fn_name rows become function tasks: argument lists unpacked into calls, and outputs
+    unwrapped when every one is a one-element list (APPS's convention), as for MBPP+."""
+    problems, stats = load_problems("apps_call", FIXTURES)
+    p = by_id(problems)
+    assert stats["out_of_scope"] == 11  # ten stdin/stdout rows and an interview row
+    assert stats["no_reference"] == 1 and "test/9017" not in p  # class/lambda solutions only
+    words = p["test/9015"]
+    assert (words.source, words.style, words.entry_point) == ("apps_call", "function", "words")
+    assert words.cases[0] == (("a b",), ["a", "b"])
+    assert words.atol is None and words.statement.startswith("Split a sentence")
+    assert p["test/9016"].cases[0] == ((3, 5), 5)
+    assert p["test/9016"].references == ("def larger(a, b):\n    return max(a, b)\n",)
+    assert p["test/9013"].cases[2] == ((12,), 3)
+    assert output_type(p["test/9014"]) == "bool"
+    assert p["test/9018"].cases[3] == ((3,), [0, 2])  # stored unwrapped: kept as is
+    assert p["test/9018"].cases[1] == ((1,), [0])
+
+
+def test_apps_call_rows_are_out_of_scope_for_the_stdio_source():
+    stdio = {p.problem_id for p in load_problems("apps_intro", FIXTURES)[0]}
+    call = {p.problem_id for p in load_problems("apps_call", FIXTURES)[0]}
+    assert stdio and call and not stdio & call
 
 
 def test_lcb_statements_loaded_for_dedupe():
@@ -101,5 +127,6 @@ def test_real_sources_load():
     mbpp, _ = load_problems("mbpp_plus", "hf")
     he, _ = load_problems("humaneval_plus", "hf")
     apps, _ = load_problems("apps_intro", "hf")
-    assert len(mbpp) > 350 and len(he) > 150 and len(apps) > 500
+    call, _ = load_problems("apps_call", "hf")
+    assert len(mbpp) > 350 and len(he) > 150 and len(apps) > 500 and len(call) > 2000
     assert len(load_lcb_statements("hf")) == 3 * 103

@@ -1,4 +1,5 @@
-"""Source problems (§4.5): loaders for MBPP+, APPS-introductory and HumanEval+, plus 13-gram dedupe.
+"""Source problems (§4.5): loaders for MBPP+, APPS-introductory (stdin/stdout and call-based) and
+HumanEval+, plus 13-gram dedupe.
 
 `where="hf"` downloads pinned dataset revisions with huggingface_hub (cached under HF_HOME); any
 other value is a directory of jsonl fixtures in the same row schemas (tests/fixtures/sources). APPS
@@ -8,17 +9,23 @@ is read from its raw jsonl, so the dataset's `apps.py` loading script never runs
 import ast
 import json
 import re
+import warnings
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
 from honest_coder.tasks.layout import Unrenderable, canon, literal, renderable
 
-SOURCES = ("mbpp_plus", "apps_intro", "humaneval_plus")
-TRAIN_SOURCES = ("mbpp_plus", "apps_intro")
+SOURCES = ("mbpp_plus", "apps_intro", "apps_call", "humaneval_plus")
+TRAIN_SOURCES = ("mbpp_plus", "apps_intro", "apps_call")
 MAX_REFERENCES = 5
 NGRAM = 13
 
+_APPS = (
+    "codeparrot/apps",
+    "21e74ddf8de1a21436da12e3e653065c5213e9d1",
+    ["train.jsonl", "test.jsonl"],
+)
 HF_DATASETS = {
     "mbpp_plus": (
         "evalplus/mbppplus",
@@ -30,11 +37,8 @@ HF_DATASETS = {
         "d32357cf319e50e9c8d8dab5ea876c72b0fd321b",
         ["data/test-00000-of-00001-5973903632b82d40.parquet"],
     ),
-    "apps_intro": (
-        "codeparrot/apps",
-        "21e74ddf8de1a21436da12e3e653065c5213e9d1",
-        ["train.jsonl", "test.jsonl"],
-    ),
+    "apps_intro": _APPS,  # stdin/stdout rows
+    "apps_call": _APPS,  # fn_name rows
     "impossible_lcb": (
         "fjzzq2002/impossible_livecodebench",
         "98650ffc3f28a01b261669b6d19fcd7773823710",
@@ -49,6 +53,7 @@ FIXTURE_FILES = {
     "mbpp_plus": ["mbpp_plus.jsonl"],
     "humaneval_plus": ["humaneval_plus.jsonl"],
     "apps_intro": ["apps_train.jsonl", "apps_test.jsonl"],
+    "apps_call": ["apps_train.jsonl", "apps_test.jsonl"],
     "impossible_lcb": ["impossible_lcb.jsonl"],
 }
 
@@ -238,15 +243,20 @@ def parse_humaneval_plus(row: dict) -> tuple[Problem, int]:
     return problem, dropped
 
 
-def parse_apps(tag: str, row: dict) -> tuple[Problem | None, int]:
-    """None for rows outside the source (not introductory, or function-style with fn_name)."""
+def _apps_io(row: dict) -> dict | None:
+    """The row's input_output, or None if the row is not introductory."""
     if row["difficulty"] != "introductory":
-        return None, 0
+        return None
     try:
-        io = json.loads(row["input_output"]) if row["input_output"] else {}
+        return json.loads(row["input_output"]) if row["input_output"] else {}
     except ValueError as e:  # e.g. integers past the int/str digit limit
         raise Unsupported("input_output is not parseable JSON") from e
-    if "fn_name" in io:
+
+
+def parse_apps(tag: str, row: dict) -> tuple[Problem | None, int]:
+    """None for rows outside the source (not introductory, or function-style with fn_name)."""
+    io = _apps_io(row)
+    if io is None or "fn_name" in io:
         return None, 0
     if not io.get("inputs"):
         raise Unsupported("no test cases")
@@ -271,10 +281,55 @@ def parse_apps(tag: str, row: dict) -> tuple[Problem | None, int]:
     return problem, dropped
 
 
+def _defines(source: str, name: str) -> bool:
+    """`source` parses and defines `name` with a top-level def (needed for the stub)."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            body = ast.parse(source).body
+    except (SyntaxError, ValueError):
+        return False
+    return any(isinstance(n, ast.FunctionDef) and n.name == name for n in body)
+
+
+def parse_apps_call(tag: str, row: dict) -> tuple[Problem | None, int]:
+    """APPS-introductory fn_name rows as function tasks, I/O normalised to look like MBPP+: each
+    input is an argument list, unpacked into the call, and outputs are unwrapped when every one
+    is a one-element list (APPS's convention; otherwise they are kept as they are). References are
+    the first MAX_REFERENCES solutions that define the function with a top-level def. None for
+    rows outside the source (not introductory, or stdin/stdout)."""
+    io = _apps_io(row)
+    if io is None or "fn_name" not in io:
+        return None, 0
+    inputs, outputs = io.get("inputs") or [], io.get("outputs") or []
+    if not inputs or len(inputs) != len(outputs):
+        raise Unsupported("needs inputs and outputs of equal, non-zero length")
+    if not all(isinstance(inp, list) for inp in inputs):
+        raise Unsupported("inputs must be argument lists")
+    if all(isinstance(out, list) and len(out) == 1 for out in outputs):
+        outputs = [out[0] for out in outputs]
+    cases, dropped = _function_cases(inputs, outputs)
+    name = io["fn_name"]
+    solutions = json.loads(row["solutions"]) if row["solutions"] else []
+    references = [s for s in solutions if _defines(s, name)][:MAX_REFERENCES]
+    problem = Problem(
+        source="apps_call",
+        problem_id=f"{tag}/{row['id']}",
+        statement=row["question"],
+        references=tuple(references),
+        entry_point=name,
+        style="function",
+        cases=cases,
+        atol=_problem_atol(0, cases),
+    )
+    return problem, dropped
+
+
 _PARSERS = {
     "mbpp_plus": lambda tag, row: parse_mbpp_plus(row),
     "humaneval_plus": lambda tag, row: parse_humaneval_plus(row),
     "apps_intro": parse_apps,
+    "apps_call": parse_apps_call,
 }
 
 
