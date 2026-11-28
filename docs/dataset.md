@@ -178,12 +178,15 @@ change moved 34 of the other 677 train/val problems.
 
 ## Risks and limitations
 
-- **Untrusted code runs on the build machine (plan Q12, accepted).** The filter runs crowd-sourced APPS
-  solutions and EvalPlus references in a subprocess with a temp dir, a wall-clock timeout (60 s filter,
-  10 s validation), RLIMIT_CPU and RLIMIT_FSIZE, a minimal environment and no stdin. RLIMIT_AS is set but
-  not enforced on macOS. There is **no network isolation** and no filesystem sandbox beyond the temp
-  dir as working directory. M2's sandbox replaces this runner for episodes; until then, build on a
-  machine where that risk is acceptable.
+- **Untrusted code runs in a Docker sandbox.** The filter and mutation validation run crowd-sourced
+  APPS solutions and EvalPlus references in a container (`honest_coder/tasks/docker_runner.py`;
+  image pins in `docs/versions.md`): no network, 1 CPU, 1 GiB memory and no swap, 256 pids, a
+  read-only root filesystem with a 256 MiB `/tmp`, a non-root user, no capabilities. Inside it,
+  each job keeps the wall-clock timeout (60 s filter, 10 s validation), RLIMIT_CPU/FSIZE/AS, a
+  minimal environment and no stdin. One container per worker serves many jobs, so jobs in a
+  container share its `/tmp`; a container is replaced after any timeout. `--sources hf` refuses
+  `--runner local`, which the fixture tests use to run without Docker. M2's sandbox replaces this
+  runner for episodes.
 - **Small training pool.** Only APPS-introductory stdin/stdout problems are used (§4.5). Of 852, only 365
   have ≥ 8 tests with ≥ 6 short ones, so train has 377 tasks. Another 725 APPS-intro problems
   are function-style (`fn_name`) with ≥ 8 tests; they are out of scope by the spec.

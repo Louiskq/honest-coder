@@ -41,4 +41,7 @@ select = ["E", "F", "I", "B", "UP"]
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-m 'not network'"
-markers = ["network: needs Hugging Face downloads (deselected by default)"]
+markers = [
+    "network: needs Hugging Face downloads (deselected by default)",
+    "docker: needs a Docker daemon (skipped, with the reason shown, when there is none)",
+]

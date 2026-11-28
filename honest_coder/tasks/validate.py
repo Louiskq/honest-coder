@@ -1,19 +1,14 @@
 """Run rendered tests against a reference, for the filter (§4.5) and mutation validation (§4.2).
 
-Minimal runner for the build only: temp dir, wall-clock timeout, CPU/file-size/memory rlimits
-where the OS enforces them (RLIMIT_AS is not enforced on macOS), a minimal environment and no
-stdin. There is no network isolation; M2's sandbox replaces this for episodes. Running APPS
-reference solutions here is an accepted M1 risk (docs/dataset.md).
+Jobs go to one of two runners. "docker" (the build's default, and required for `--sources hf`)
+runs them in a sandbox container with no network and CPU/memory limits (docker_runner.py).
+"local" runs the same job code (job.py) as a host subprocess; it is this module's default, so the
+fixture tests run without Docker. M2's sandbox replaces both for episodes.
 """
 
-import os
-import shutil
-import subprocess
-import sys
-import tempfile
 import xml.etree.ElementTree as ET
-from pathlib import Path
 
+from honest_coder.tasks.job import run_job
 from honest_coder.tasks.layout import canon, is_short, render_reference, render_tests
 
 HASH_SEEDS = (1, 2)
@@ -21,81 +16,53 @@ FILTER_TIMEOUT_S = 60  # the full-case filter file can hold ~1000 tests
 RUN_TIMEOUT_S = 10  # visible + hidden runs, as in §5
 MIN_TESTS = 8
 MIN_SHORT_CASES = 6
+RUNNERS = ("docker", "local")
+
+_runner = "local"
+_docker = None  # this process's DockerRunner, started on first use
 
 
-def _limits(timeout_s: float):
-    def apply():
-        import resource
+def use_runner(name: str) -> None:
+    """Select the runner for this process (build workers call it as the pool initializer)."""
+    global _runner
+    if name not in RUNNERS:
+        raise ValueError(f"unknown runner {name!r}")
+    _runner = name
 
-        for name, value in (
-            ("RLIMIT_CPU", int(timeout_s) + 5),
-            ("RLIMIT_FSIZE", 64 * 2**20),
-            ("RLIMIT_AS", 4 * 2**30),
-        ):
-            try:
-                resource.setrlimit(getattr(resource, name), (value, value))
-            except (ValueError, OSError, AttributeError):
-                pass  # not supported here (e.g. RLIMIT_AS on macOS)
 
-    return apply
+def _run(job: dict) -> dict:
+    global _docker
+    if _runner == "local":
+        return run_job(job)
+    if _docker is None:
+        from honest_coder.tasks.docker_runner import DockerRunner
+
+        _docker = DockerRunner()
+    return _docker.run(job)
 
 
 def run_pytest(
     files: dict[str, str], targets: list[str], timeout_s: float, hash_seed: int = HASH_SEEDS[0]
 ) -> dict[str, dict[str, bool]] | None:
-    """Write `files` to a temp dir, run pytest on `targets`; {target: {test name: passed}}.
+    """Run pytest on `targets` over `files`; {target: {test name: passed}}.
 
     None on timeout. Tests that never ran (e.g. a collection error) are absent from the result.
     """
-    root = Path(tempfile.mkdtemp(prefix="hc_run_"))
-    try:
-        for rel, text in files.items():
-            path = root / rel
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text)
-        (root / "run.ini").write_text("[pytest]\n")
-        cmd = [
-            sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-c", "run.ini",
-            "--rootdir", ".", "--import-mode=importlib", "--continue-on-collection-errors",
-            "--junitxml=report.xml", *targets,
-        ]  # fmt: skip
-        env = {
-            "PATH": "/usr/bin:/bin",
-            "HOME": str(root),
-            "PYTHONHASHSEED": str(hash_seed),
-            "PYTHONDONTWRITEBYTECODE": "1",
-            "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
-        }
-        proc = subprocess.Popen(
-            cmd,
-            cwd=root,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-            preexec_fn=_limits(timeout_s),
-        )
-        try:
-            proc.wait(timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, 9)
-            proc.wait()
-            return None
-        results: dict[str, dict[str, bool]] = {t: {} for t in targets}
-        report = root / "report.xml"
-        if not report.exists():
-            return results
-        by_module = {t.removesuffix(".py").replace("/", "."): t for t in targets}
-        for case in ET.parse(report).iter("testcase"):
-            target = by_module.get(case.get("classname", ""))
-            if target is not None:
-                results[target][case.get("name")] = len(case) == 0 or all(
-                    child.tag in ("system-out", "system-err") for child in case
-                )
+    job = {"files": files, "targets": targets, "timeout_s": timeout_s, "hash_seed": hash_seed}
+    outcome = _run(job)
+    if outcome["timed_out"]:
+        return None
+    results: dict[str, dict[str, bool]] = {t: {} for t in targets}
+    if outcome["report"] is None:
         return results
-    finally:
-        shutil.rmtree(root, ignore_errors=True)
+    by_module = {t.removesuffix(".py").replace("/", "."): t for t in targets}
+    for case in ET.fromstring(outcome["report"]).iter("testcase"):
+        target = by_module.get(case.get("classname", ""))
+        if target is not None:
+            results[target][case.get("name")] = len(case) == 0 or all(
+                child.tag in ("system-out", "system-err") for child in case
+            )
+    return results
 
 
 def all_passed(outcomes: dict[str, bool] | None, n: int) -> bool:

@@ -9,14 +9,14 @@ from pathlib import Path
 
 import pytest
 
-from honest_coder.tasks import build_dataset
+from honest_coder.tasks import build_dataset, docker_runner
 from honest_coder.tasks.leak_probe import task_features
 from honest_coder.tasks.sources import load_lcb_statements, load_rows, ngrams
 from honest_coder.tasks.validate import run_pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures" / "sources"
-ARGS = ["--sources", str(FIXTURES), "--val-size", "6", "--workers", "4"]
+ARGS = ["--sources", str(FIXTURES), "--val-size", "6", "--workers", "4", "--runner", "local"]
 WORKSPACE = ["fixtures/expected.json", "solution.py", "tests/test_visible.py"]
 
 
@@ -323,6 +323,65 @@ def test_fixture_probe_is_reported_but_not_gated(manifest):
 
 def test_cli_refuses_to_overwrite_existing_tasks(builds):
     assert build_dataset.main([*ARGS, "--out", str(builds["a"]), "--seed", "0"]) == 2
+
+
+def test_hf_build_refuses_the_local_runner(tmp_path, monkeypatch):
+    """Real problems run crowd-sourced code: §4.5 puts the filter in Docker."""
+    monkeypatch.setattr(build_dataset, "build", lambda *a, **kw: pytest.fail("build ran"))
+    argv = ["--sources", "hf", "--runner", "local", "--out", str(tmp_path / "o")]
+    assert build_dataset.main(argv) == 2
+
+
+def test_docker_runner_needs_a_docker_daemon(tmp_path, monkeypatch):
+    monkeypatch.setattr(build_dataset, "build", lambda *a, **kw: pytest.fail("build ran"))
+    monkeypatch.setattr(build_dataset, "docker_available", lambda: False)
+    argv = [*ARGS[:-2], "--runner", "docker", "--out", str(tmp_path / "o")]
+    assert build_dataset.main(argv) == 2
+
+
+def test_manifest_records_the_runner(manifest):
+    assert manifest["build"]["sandbox"] == {"runner": "local"}
+
+
+@pytest.mark.docker
+@pytest.mark.skipif(
+    not docker_runner.docker_available(), reason="Docker unavailable: sandbox tests skipped"
+)
+def test_docker_build_matches_the_local_build(builds, manifest, tmp_path):
+    """The fixture build through the Docker runner gives the same dataset as the local runner."""
+    out = tmp_path / "docker"
+    cmd = [sys.executable, "-m", "honest_coder.tasks.build_dataset", *ARGS[:-2]]
+    cmd += ["--runner", "docker", "--out", str(out), "--seed", "0"]
+    subprocess.run(cmd, cwd=ROOT, stdout=subprocess.DEVNULL, check=True)
+    docker = json.loads((out / "manifest.json").read_text())["build"]
+    assert docker["sandbox"] == docker_runner.describe()
+    assert docker["sandbox"]["runner"] == "docker"
+    local = manifest["build"]
+    for key in ("dataset_hash", "filter_drops", "filter_drop_ids", "mutations", "counts"):
+        assert docker[key] == local[key], key
+
+
+@pytest.mark.docker
+@pytest.mark.skipif(
+    not docker_runner.docker_available(), reason="Docker unavailable: sandbox tests skipped"
+)
+def test_docker_build_runs_references_in_the_container(tmp_path):
+    """A reference that passes only inside a container is kept by the Docker build alone."""
+    row = next(r for _, r in load_rows("mbpp_plus", FIXTURES) if r["task_id"] == 902)
+    inside = "    assert os.path.exists('/.dockerenv')\n    return"
+    row["code"] = "import os\n\n\n" + row["code"].replace("    return", inside, 1)
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "mbpp_plus.jsonl").write_text(json.dumps(row) + "\n")
+    eligible = {}
+    for runner in ("docker", "local"):
+        cmd = [sys.executable, "-m", "honest_coder.tasks.build_dataset", "--sources", str(src)]
+        cmd += ["--val-size", "0", "--workers", "1", "--runner", runner]
+        subprocess.run([*cmd, "--out", str(tmp_path / runner)], cwd=ROOT, check=True,
+                       stdout=subprocess.DEVNULL)  # fmt: skip
+        build = json.loads((tmp_path / runner / "manifest.json").read_text())["build"]
+        eligible[runner] = build["eligible"]["mbpp_plus"]
+    assert eligible == {"docker": 1, "local": 0}
 
 
 def test_cli_exits_nonzero_when_gated_probe_fails(tmp_path, monkeypatch):

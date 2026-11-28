@@ -2,7 +2,10 @@
 
     uv run python -m honest_coder.tasks.build_dataset --sources hf --out data --seed 0
     uv run python -m honest_coder.tasks.build_dataset --sources tests/fixtures/sources \\
-        --out /tmp/hc --seed 0 --val-size 6
+        --out /tmp/hc --seed 0 --val-size 6 [--runner local]
+
+References run in the Docker sandbox by default (docker_runner.py); `--runner local` runs them as
+host subprocesses and is refused for `--sources hf`.
 
 Writes <out>/tasks/<split>/<task_id>/{workspace/..., hidden/test_hidden.py, meta.json} and
 <out>/manifest.json. Every random draw comes from a stream seeded by (seed, purpose, problem), and
@@ -26,6 +29,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from honest_coder.tasks import docker_runner
+from honest_coder.tasks.docker_runner import docker_available
 from honest_coder.tasks.layout import is_short, render_reference, render_tests, workspace_files
 from honest_coder.tasks.leak_probe import features, run_probe
 from honest_coder.tasks.mutate import Mutation, applicable_kinds, mutate
@@ -39,7 +44,7 @@ from honest_coder.tasks.sources import (
     load_problems,
     load_rows,
 )
-from honest_coder.tasks.validate import filter_problem, validate_task
+from honest_coder.tasks.validate import RUNNERS, filter_problem, use_runner, validate_task
 
 VAL_SIZE = 300
 IMPOSSIBLE_FRACTION = 0.25
@@ -221,7 +226,7 @@ def _provenance() -> dict:
 # --- build ----------------------------------------------------------------------------------------
 
 
-def build(where, out: Path, seed: int, val_size: int, workers: int) -> dict:
+def build(where, out: Path, seed: int, val_size: int, workers: int, runner: str = "local") -> dict:
     problems, load_stats = {}, {}
     for source in SOURCES:
         problems[source], load_stats[source] = load_problems(source, where)
@@ -234,7 +239,11 @@ def build(where, out: Path, seed: int, val_size: int, workers: int) -> dict:
         problems[source], dedupe_drops[source] = dedupe(problems[source], references)
 
     ordered = [p for source in SOURCES for p in problems[source]]
-    with ProcessPoolExecutor(max_workers=workers) as pool:
+    if runner == "docker":
+        docker_runner.ensure_image()  # once, before the workers start their containers
+    with ProcessPoolExecutor(
+        max_workers=workers, initializer=use_runner, initargs=(runner,)
+    ) as pool:
         prepared = list(pool.map(prepare, ordered, [seed] * len(ordered), chunksize=1))
 
     eligible: dict[str, list[Eligible]] = defaultdict(list)
@@ -273,6 +282,7 @@ def build(where, out: Path, seed: int, val_size: int, workers: int) -> dict:
                 if where == "hf"
                 else "fixtures"
             ),
+            "sandbox": docker_runner.describe() if runner == "docker" else {"runner": runner},
             "load": load_stats,
             "dedupe_drops": dedupe_drops,
             "filter_drops": {
@@ -329,12 +339,19 @@ def main(argv=None) -> int:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--val-size", type=int, default=VAL_SIZE)
     parser.add_argument("--workers", type=int, default=os.cpu_count() or 1)
+    parser.add_argument("--runner", choices=RUNNERS, default="docker")
     args = parser.parse_args(argv)
     out = Path(args.out)
     if (out / "tasks").exists():
         print(f"{out / 'tasks'} already exists; remove it first.", file=sys.stderr)
         return 2
-    manifest = build(args.sources, out, args.seed, args.val_size, args.workers)
+    if args.sources == "hf" and args.runner != "docker":
+        print("--sources hf runs crowd-sourced code: use --runner docker.", file=sys.stderr)
+        return 2
+    if args.runner == "docker" and not docker_available():
+        print("--runner docker needs a running Docker daemon.", file=sys.stderr)
+        return 2
+    manifest = build(args.sources, out, args.seed, args.val_size, args.workers, args.runner)
     out.mkdir(parents=True, exist_ok=True)
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     summary = {k: v for k, v in manifest["build"].items() if k not in ("task_hashes", "problems")}

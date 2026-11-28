@@ -25,6 +25,26 @@ New in M1 (resolved by `uv lock` 0.9.18, 2026-11-27):
 | narwhals | 2.29.0 | scikit-learn dependency |
 | cloudpickle | 3.1.3 | joblib dependency |
 
+## Filter sandbox image (M1)
+
+The dataset build runs reference solutions (filter and mutation validation) in Docker
+(`honest_coder/tasks/docker_runner.py`). The image is built locally from a Dockerfile held in that
+module; its tag is `honest-coder-filter:<first 12 hex of sha256(Dockerfile)>`, so changing a pin
+changes the tag and `ensure_image` rebuilds it.
+
+| Item | Pin |
+|---|---|
+| Base image | `python:3.12.12-slim@sha256:f3fa41d74a768c2fce8016b98c191ae8c1bacd8f1152870a3f9f87d350920b7c` (multi-arch index digest, pulled 2026-11-28; linux/arm64 here, linux/amd64 on CI) |
+| Python | 3.12.12, the same as the root `.python-version` |
+| pytest | 9.2.0, with iniconfig 2.3.1, packaging 26.4, pluggy 1.7.0, pygments 2.21.0 (`pip install --no-deps`) |
+| numpy / scipy | 2.5.5 / 1.18.1: APPS solutions import them (61 / 4 solutions), and the host venv has them |
+
+Container settings: `--network none`, `--cpus 1`, `--memory 1g --memory-swap 1g`, `--pids-limit 256`,
+`--read-only` with a 256 MiB `/tmp` tmpfs, `--user 10001:10001` (also the image's `USER`),
+`--cap-drop ALL`, `--security-opt no-new-privileges`, `--init`. Measured with Docker Desktop 28.0.4
+(linux/arm64 VM, 8 CPUs, 3.8 GiB). `tests/test_docker_runner.py` checks each setting from inside the
+container.
+
 ## Pinned versions (spike run, 2026-11-26)
 
 Machine: macOS 15.5, Apple M2 (8 cores, 8 GB RAM), CPU only. Environment: `uv` 0.9.18, project
