@@ -53,7 +53,7 @@ def test_humaneval_plus_fixture_parsing():
 def test_apps_fixture_parsing():
     problems, stats = load_problems("apps_intro", FIXTURES)
     p = by_id(problems)
-    assert stats["out_of_scope"] == 13  # 12 fn_name rows (source apps_call), one interview row
+    assert stats["out_of_scope"] == 14  # 13 fn_name rows (source apps_call), one interview row
     assert stats["no_reference"] == 1  # 9010 has no solutions
     assert "test/9011" not in p and "test/9012" not in p and "test/9010" not in p
     s = p["test/9001"]

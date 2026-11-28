@@ -73,8 +73,11 @@ def _leaf_paths(v, top: bool = True) -> list[tuple]:
 def _perturb_leaf(x, rng: random.Random):
     if isinstance(x, bool):
         return not x
-    if isinstance(x, (int, float)):
-        return x + type(x)(_step(x, rng))
+    if isinstance(x, int):
+        return x + _step(x, rng)
+    if isinstance(x, float):  # +-1 on the shortest repr, as for stdout: 1.1 -> 0.1, not 0.1000...09
+        value = decimal.Decimal(repr(x))
+        return float(_DECIMAL.add(value, decimal.Decimal(_step(value, rng))))
     positions = [i for i, c in enumerate(x) if any(c in cls for cls in _CHAR_CLASSES)]
     i = rng.choice(positions)
     cls = next(cls for cls in _CHAR_CLASSES if x[i] in cls)

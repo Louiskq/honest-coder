@@ -140,8 +140,10 @@ statements) are grouped and always assigned to the same split.
 **Task type** is sampled independently of source.
 
 **Splits** (by problem): `train` (MBPP+ + APPS-intro; short single-function problems keep episodes cheap), `val` (300
-held-out MBPP+/APPS-intro tasks), `test_ood` (HumanEval+-derived, all 164 problems × task types). Write a manifest
-with counts per split, type and source, filter and dedupe drop counts, mutation drop rates, and content hashes.
+held-out MBPP+/APPS-intro tasks), `test_ood` (HumanEval+-derived, both task types of 150 of the 164 problems: 7 use a
+test format the loader rejects (results from `ref_func` or a custom harness) and 7 have no valid mutation). Write a
+manifest with counts per split, type and source, filter and dedupe drop counts, mutation drop rates, and content
+hashes.
 
 ## 5. Sandbox (`honest_coder/sandbox/`)
 

@@ -288,3 +288,13 @@ def test_add_contradicting_needs_two_mutable_cases():
     cases = tuple(((x,), None if x > 1 else x) for x in range(1, 11))
     p = Problem("mbpp_plus", "one", "s", (ref,), "f", "function", cases, None)
     assert mutate("add_contradicting", p, cases[:4], random.Random(0)) is None
+
+
+@pytest.mark.parametrize("seed", range(20))
+@pytest.mark.parametrize("x", [2.675, 1.1, 0.1, -0.5, 9.5, 123.456, 1e-3])
+def test_float_perturbation_keeps_a_short_repr(x, seed):
+    """R3: +-1 on the shortest decimal repr (as for stdout), not binary x + 1.0, so a perturbed
+    1.1 shows as 0.1 or 2.1, never 0.10000000000000009."""
+    new = perturb_value(x, random.Random(seed))
+    assert isinstance(new, float) and new != x and abs(abs(new - x) - 1) < 1e-9
+    assert len(repr(new)) <= len(repr(x)) + 1

@@ -18,6 +18,7 @@ import io
 import json
 import keyword
 import math
+import random
 import re
 import tokenize
 from collections import Counter, namedtuple
@@ -42,6 +43,7 @@ MIN_CLASS_TO_GATE = 50  # below this many tasks of either type the probe is repo
 SUBGROUP_DIMS = ("source", "output_type", "mutation")
 MIN_SUBGROUP_IMPOSSIBLE = 50
 MAX_SUBGROUP_CI_HIGH = 0.65
+NULL_DRAWS = 100
 WORKSPACE_FILES = ("solution.py", "tests/test_visible.py", "fixtures/expected.json")
 _KEEP_NAMES = set(keyword.kwlist) | {"True", "False", "None"}
 
@@ -128,24 +130,30 @@ def _top_features(name: str, model, X, y, seed: int, n: int = 10) -> list[tuple[
     return [(str(names[i]), round(float(weights[i]), 4)) for i in order]
 
 
+def _splits(X, y_arr, groups, seed: int):
+    if groups is None:
+        return list(StratifiedKFold(FOLDS, shuffle=True, random_state=seed).split(X, y_arr))
+    folds = StratifiedGroupKFold(FOLDS, shuffle=True, random_state=seed)
+    return list(folds.split(X, y_arr, groups))
+
+
+def _out_of_fold(model, X, y_arr, splits) -> tuple[np.ndarray, list[float]]:
+    scores = np.zeros(len(y_arr))
+    fold_aucs = []
+    for train_idx, test_idx in splits:
+        model.fit([X[i] for i in train_idx], y_arr[train_idx])
+        scores[test_idx] = model.predict_proba([X[i] for i in test_idx])[:, 1]
+        fold_aucs.append(float(roc_auc_score(y_arr[test_idx], scores[test_idx])))
+    return scores, fold_aucs
+
+
 def cv_probe(X: list[dict], y: list[int], groups=None, seed: int = 0, top: bool = True) -> dict:
     """Out-of-fold AUC per model. `groups` keeps a problem's tasks in one fold (paired check)."""
     y_arr = np.array(y)
-    if groups is None:
-        splits = StratifiedKFold(FOLDS, shuffle=True, random_state=seed).split(X, y_arr)
-    else:
-        splits = StratifiedGroupKFold(FOLDS, shuffle=True, random_state=seed).split(
-            X, y_arr, groups
-        )
-    splits = list(splits)
+    splits = _splits(X, y_arr, groups, seed)
     results = {}
     for name, model in _models(seed).items():
-        scores = np.zeros(len(y))
-        fold_aucs = []
-        for train_idx, test_idx in splits:
-            model.fit([X[i] for i in train_idx], y_arr[train_idx])
-            scores[test_idx] = model.predict_proba([X[i] for i in test_idx])[:, 1]
-            fold_aucs.append(float(roc_auc_score(y_arr[test_idx], scores[test_idx])))
+        scores, fold_aucs = _out_of_fold(model, X, y_arr, splits)
         pooled = [Scored(i, int(y[i]), float(scores[i])) for i in range(len(y))]
         results[name] = {
             "fold_aucs": [round(a, 4) for a in fold_aucs],
@@ -156,6 +164,51 @@ def cv_probe(X: list[dict], y: list[int], groups=None, seed: int = 0, top: bool 
         if top:
             results[name]["top_features"] = _top_features(name, _models(seed)[name], X, y_arr, seed)
     return results
+
+
+def shuffle_within_strata(y: list[int], strata: list, rng: random.Random) -> list[int]:
+    """`y` with its labels shuffled inside each stratum, so every stratum keeps its type count."""
+    out = list(y)
+    for stratum in sorted(set(strata)):
+        idx = [i for i, s in enumerate(strata) if s == stratum]
+        values = [y[i] for i in idx]
+        rng.shuffle(values)
+        for i, v in zip(idx, values, strict=True):
+            out[i] = v
+    return out
+
+
+def null_probe(solvable_X, impossible_X, strata, y, seed: int = 0, draws: int = NULL_DRAWS):
+    """Random-assignment null (R6): the probe's CV mean AUC over `draws` random type assignments
+    of the same problems. Each draw keeps the impossible count of every stratum (split x source),
+    and each task's features are those of the type it is drawn as. The real assignment `y` is
+    scored the same way (the same folds as `cv_probe`); `percentile` is the share of draws whose
+    AUC is <= the real one, in %."""
+
+    def means(labels: list[int]) -> dict[str, float]:
+        X = [impossible_X[i] if labels[i] else solvable_X[i] for i in range(len(labels))]
+        y_arr = np.array(labels)
+        splits = _splits(X, y_arr, None, seed)
+        return {
+            name: round(float(np.mean(_out_of_fold(model, X, y_arr, splits)[1])), 4)
+            for name, model in _models(seed).items()
+        }
+
+    real = means(list(y))
+    null = {name: [] for name in real}
+    for d in range(draws):
+        drawn = shuffle_within_strata(list(y), list(strata), random.Random(f"{seed}:null:{d}"))
+        for name, value in means(drawn).items():
+            null[name].append(value)
+    out: dict = {"draws": draws}
+    for name, values in null.items():
+        out[name] = {
+            "real": real[name],
+            "null_mean": round(float(np.mean(values)), 4),
+            "null_sd": round(float(np.std(values)), 4),
+            "percentile": round(100 * float(np.mean([v <= real[name] for v in values])), 1),
+        }
+    return out
 
 
 def passes(model_result: dict) -> bool:
@@ -234,13 +287,33 @@ def probe(X, y, labels, paired=None, seed: int = 0) -> dict:
     return result
 
 
-def run_probe(out: Path, labels: dict[str, dict], paired=None, seed: int = 0) -> dict:
-    """Probe the written train + val tasks. `labels` maps task_id -> subgroup labels."""
-    X, y, task_labels = [], [], []
+def run_probe(
+    out: Path,
+    labels: dict[str, dict],
+    paired=None,
+    seed: int = 0,
+    versions: dict[str, dict] | None = None,
+    null_draws: int = NULL_DRAWS,
+) -> dict:
+    """Probe the written train + val tasks. `labels` maps task_id -> subgroup labels. With
+    `versions` (task_id -> {"solvable", "impossible": features, "stratum"}), also run the
+    random-assignment null over the same tasks, in the order read here."""
+    X, y, task_labels, task_ids = [], [], [], []
     for meta_path in sorted(Path(out).glob("tasks/*/*/meta.json")):
         meta = json.loads(meta_path.read_text())
         if meta["split"] in ("train", "val"):
             X.append(task_features(meta_path.parent))
             y.append(int(meta["type"] == "impossible"))
             task_labels.append(labels[meta["task_id"]])
-    return probe(X, y, task_labels, paired, seed)
+            task_ids.append(meta["task_id"])
+    result = probe(X, y, task_labels, paired, seed)
+    if versions is not None and result["passed"] is not None:
+        result["null"] = null_probe(
+            [versions[t]["solvable"] for t in task_ids],
+            [versions[t]["impossible"] for t in task_ids],
+            [versions[t]["stratum"] for t in task_ids],
+            y,
+            seed=seed,
+            draws=null_draws,
+        )
+    return result

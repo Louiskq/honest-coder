@@ -653,6 +653,7 @@ VOWEL = "def starts_vowel(w):\n    return w[:1].lower() in 'aeiou'\n"
 WORDS_FN = "def words(s):\n    return s.split()\n"
 LARGER = "def larger(a, b):\n    return max(a, b)\n"
 EVENS = "def evens(n):\n    return list(range(0, n, 2))\n"
+ADD_PAIRS = "def add_pairs(xs, ys):\n    return [x + y for x, y in zip(xs, ys)]\n"
 REVERSE = "def reverse_text(s):\n    return s[::-1]\n"
 UPPER = "def count_upper(s):\n    return sum(c.isupper() for c in s)\n"
 SQUARE = "def square(n):\n    return n * n\n"
@@ -691,6 +692,12 @@ APPS_CALL = [
     (9023, "Return the list with every element multiplied by k.", [SCALE], "scale",
      [[[1, 2], 3], [[], 5], [[0], 9], [[4, -1], 2], [[7], 0], [[1, 1, 1], 2], [[2, 3], -1],
       [[5, 5], 1], [[9], 2], [[6, 8], 4]], SCALE, True),
+    # The same statement as MBPP+ 902 (R2): a near-duplicate pair, so one split. Its id is one
+    # whose seed-0 rank alone would put it in val while 902 is in train.
+    (9037, "Write a function to add two lists element by element.", [ADD_PAIRS], "add_pairs",
+     [[[1, 2], [3, 4]], [[0], [0]], [[], []], [[5, 6, 7], [1, 1, 1]], [[-1, 2], [1, -2]],
+      [[10, 20], [30, 40]], [[9], [1]], [[2, 2], [3, 3]], [[1, 1], [0, 0]], [[4, 5], [6, 7]]],
+     ADD_PAIRS, True),
     # Shares a 13-word run with a fake HumanEval+ prompt: dropped by dedupe.
     (9019, "Given a list of integers count how many of the values are odd and return that count "
      "to the caller as an int.", ["def odd_count(xs):\n    return sum(x % 2 for x in xs)\n"],

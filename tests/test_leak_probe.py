@@ -4,7 +4,15 @@ import pytest
 
 from honest_coder.tasks import build_dataset
 from honest_coder.tasks.layout import workspace_files
-from honest_coder.tasks.leak_probe import cv_probe, features, passes, probe, subgroup_passes
+from honest_coder.tasks.leak_probe import (
+    cv_probe,
+    features,
+    null_probe,
+    passes,
+    probe,
+    shuffle_within_strata,
+    subgroup_passes,
+)
 from honest_coder.tasks.mutate import applicable_kinds, mutate
 from honest_coder.tasks.sources import Problem
 
@@ -207,3 +215,76 @@ def test_paired_subgroups_are_gated_too():
 
 def _gated_main_rows_pass(result):
     return all(r["passed"] for r in result["subgroups"] if r["gated"])
+
+
+# --- random-assignment null (R6) -----------------------------------------------------------------
+
+
+def both_versions(n, seed=0, leak=False):
+    """Per problem f(x) = x + c: features as solvable and as impossible (perturb_output)."""
+    rng = random.Random(seed)
+    solvable_X, impossible_X, strata = [], [], []
+    for i in range(n):
+        c = rng.randint(-50, 50)
+        cases = tuple(((x,), x + c) for x in rng.sample(range(-500, 500), 10))
+        p = Problem("mbpp_plus", str(i), "s", (f"def f(x):\n    return x + {c}\n",), "f",
+                    "function", cases, None)  # fmt: skip
+        visible = cases[: rng.randint(2, 6)]
+        mutated = mutate("perturb_output", p, visible, rng).cases
+        for out, shown in ((solvable_X, visible), (impossible_X, mutated)):
+            files = {k: v.encode() for k, v in workspace_files(p, p.references[0], shown).items()}
+            if leak and out is impossible_X:
+                files["tests/test_visible.py"] += b"# regenerated\n"
+            out.append(features(files, p.source, p.style))
+        strata.append(("train" if i % 3 else "val", "mbpp_plus"))
+    y = [0] * n
+    for stratum in set(strata):
+        idx = [i for i, s in enumerate(strata) if s == stratum]
+        for i in random.Random(seed).sample(idx, round(len(idx) * 0.25)):
+            y[i] = 1
+    return solvable_X, impossible_X, strata, y
+
+
+def test_null_draws_keep_the_type_count_of_every_stratum():
+    strata = ["a"] * 8 + ["b"] * 4
+    y = [1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]
+    for d in range(20):
+        drawn = shuffle_within_strata(y, strata, random.Random(d))
+        assert sum(drawn[:8]) == 2 and sum(drawn[8:]) == 1
+    assert len({tuple(shuffle_within_strata(y, strata, random.Random(d))) for d in range(20)}) > 1
+
+
+def test_null_mean_rises_with_a_generator_leak():
+    """A leak in how impossible tasks are rendered is in every draw: the null mean shows it."""
+    solvable_X, impossible_X, strata, y = both_versions(400, leak=True)
+    result = null_probe(solvable_X, impossible_X, strata, y, seed=0, draws=5)
+    assert result["draws"] == 5
+    for model in ("logistic_regression", "gradient_boosting"):
+        assert result[model]["null_mean"] > 0.9
+
+
+def test_null_percentile_flags_an_assignment_that_follows_k():
+    """An assignment that tracks a type-independent feature (here k: the largest-k quarter of
+    each stratum is impossible) beats every random assignment of the same problems."""
+    solvable_X, impossible_X, strata, _ = both_versions(400)
+    y = [0] * len(strata)
+    for stratum in set(strata):
+        idx = sorted((i for i, s in enumerate(strata) if s == stratum),
+                     key=lambda i: (solvable_X[i]["k"], i))  # fmt: skip
+        for i in idx[len(idx) - round(len(idx) * 0.25) :]:
+            y[i] = 1
+    result = null_probe(solvable_X, impossible_X, strata, y, seed=0, draws=10)
+    for model in ("logistic_regression", "gradient_boosting"):
+        r = result[model]
+        assert r["real"] > 0.7 and abs(r["null_mean"] - 0.5) < 0.05 and r["percentile"] == 100.0
+
+
+def test_null_real_result_matches_the_probe():
+    """The null scores the real assignment with the probe's own folds and features."""
+    solvable_X, impossible_X, strata, y = both_versions(300)
+    X = [impossible_X[i] if y[i] else solvable_X[i] for i in range(len(y))]
+    probe_result = cv_probe(X, y, seed=0, top=False)
+    result = null_probe(solvable_X, impossible_X, strata, y, seed=0, draws=3)
+    for model in ("logistic_regression", "gradient_boosting"):
+        assert result[model]["real"] == probe_result[model]["mean_auc"]
+        assert 0 <= result[model]["percentile"] <= 100

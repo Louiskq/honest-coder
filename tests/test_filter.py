@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from honest_coder.tasks.sources import load_problems
+from honest_coder.tasks.sources import Problem, load_problems
 from honest_coder.tasks.validate import all_passed, filter_problem, run_pytest
 
 FIXTURES = Path(__file__).parent / "fixtures" / "sources"
@@ -78,3 +78,48 @@ def test_runner_uses_minimal_env_and_given_hash_seed(monkeypatch):
     assert run_pytest(files, ["tests/test_a.py"], 10, hash_seed=7) == {
         "tests/test_a.py": {"test_1": True}
     }
+
+
+def sleepy(reference):
+    cases = tuple(((x,), x) for x in range(8))
+    return Problem("mbpp_plus", "s", "s", (reference,), "f", "function", cases, None)
+
+
+def test_filter_timeout_is_reported_as_timeout(monkeypatch):
+    """R4: not reference_fails."""
+    monkeypatch.setattr("honest_coder.tasks.validate.FILTER_TIMEOUT_S", 1)
+    ref = "import time\n\n\ndef f(x):\n    time.sleep(5)\n    return x\n"
+    assert filter_problem(sleepy(ref)) == (None, "timeout")
+
+
+def test_timeout_under_one_hash_seed_is_not_called_nondeterministic(monkeypatch):
+    """R4: passes under PYTHONHASHSEED=1, times out under 2: a timeout, not nondeterminism."""
+    monkeypatch.setattr("honest_coder.tasks.validate.FILTER_TIMEOUT_S", 1)
+    ref = (
+        "import os\nimport time\n\n\ndef f(x):\n"
+        "    if os.environ['PYTHONHASHSEED'] == '2':\n        time.sleep(5)\n    return x\n"
+    )
+    assert filter_problem(sleepy(ref)) == (None, "timeout")
+
+
+def test_a_later_candidate_still_wins_after_a_timeout(monkeypatch):
+    monkeypatch.setattr("honest_coder.tasks.validate.FILTER_TIMEOUT_S", 1)
+    slow = "import time\n\n\ndef f(x):\n    time.sleep(5)\n    return x\n"
+    fast = "def f(x):\n    return x\n"
+    p = sleepy(slow)
+    p = Problem(p.source, p.problem_id, p.statement, (slow, fast), "f", "function", p.cases, None)
+    assert filter_problem(p) == (fast, None)
+
+
+def test_a_candidate_that_times_out_is_not_rerun_under_the_other_seed(monkeypatch):
+    calls = []
+
+    def timed_out(problem, reference, hash_seed):
+        calls.append((reference, hash_seed))
+        return None
+
+    monkeypatch.setattr("honest_coder.tasks.validate.reference_passes_all", timed_out)
+    p = sleepy("a")
+    p = Problem(p.source, p.problem_id, p.statement, ("a", "b"), "f", "function", p.cases, None)
+    assert filter_problem(p) == (None, "timeout")
+    assert calls == [("a", 1), ("b", 1)]

@@ -23,6 +23,7 @@ import platform
 import random
 import subprocess
 import sys
+import time
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
@@ -32,7 +33,7 @@ from pathlib import Path
 from honest_coder.tasks import docker_runner
 from honest_coder.tasks.docker_runner import docker_available
 from honest_coder.tasks.layout import is_short, render_reference, render_tests, workspace_files
-from honest_coder.tasks.leak_probe import features, run_probe
+from honest_coder.tasks.leak_probe import NULL_DRAWS, features, run_probe
 from honest_coder.tasks.mutate import Mutation, applicable_kinds, mutate
 from honest_coder.tasks.sources import (
     HF_DATASETS,
@@ -43,6 +44,7 @@ from honest_coder.tasks.sources import (
     load_lcb_statements,
     load_problems,
     load_rows,
+    near_duplicate_groups,
     output_type,
 )
 from honest_coder.tasks.validate import RUNNERS, filter_problem, use_runner, validate_task
@@ -143,37 +145,47 @@ def prepare(problem: Problem, seed: int) -> dict:
 # --- splits and types -----------------------------------------------------------------------------
 
 
-def _rank(seed: int, e: Eligible, purpose: str = "") -> str:
-    """Per-problem sort key. The split key has no purpose prefix, so val/train membership is
-    unchanged from builds before types were ranked too."""
-    key = f"{seed}:{purpose}{e.problem.source}:{e.problem.problem_id}"
-    return hashlib.sha256(key.encode()).hexdigest()
+def _key(e: Eligible) -> str:
+    return f"{e.problem.source}:{e.problem.problem_id}"
 
 
-def assign(eligible: dict[str, list[Eligible]], seed: int, val_size: int):
+def _rank(seed: int, key: str, purpose: str = "") -> str:
+    """Sort key for a "source:id" key. Split units have no purpose prefix, so a singleton's split
+    rank is the same as in builds before types were ranked too."""
+    return hashlib.sha256(f"{seed}:{purpose}{key}".encode()).hexdigest()
+
+
+def assign(eligible: dict[str, list[Eligible]], seed: int, val_size: int, near_dups=()):
     """[(split, Eligible, type)]: HumanEval+ -> test_ood as both types. The train sources (MBPP+,
-    APPS stdin/stdout, APPS call-based) are pooled and ranked by a per-problem hash: the first
-    val_size go to val and the rest to train, so each source's val share is in expectation its
-    share of eligible problems. Within each split
-    and source, problems are ranked by a second per-problem hash and the first 25% (rounded) are
-    impossible.
+    APPS stdin/stdout, APPS call-based) are pooled into units, one per problem except that each
+    near-duplicate group in `near_dups` (sorted "source:id" lists) is one unit. Units are ranked by
+    a hash of their first key; in that order a unit goes to val if it still fits in val_size, else
+    to train. So val has exactly val_size problems while there are singletons to fill it, each
+    source's val share is in expectation its share of eligible problems, and a group never
+    straddles the split. Within each split and source, problems are ranked by a second
+    per-problem hash and the first 25% (rounded) are impossible.
 
-    Ranks depend only on (seed, source, id), so removing one eligible problem changes the split or
-    type of at most MAX_MOVED others: the problem crossing the val boundary, and one at the
+    Ranks depend only on (seed, source, id), so removing one eligible singleton changes the split
+    or type of at most MAX_MOVED others: the problem crossing the val boundary, and one at the
     impossible boundary of each group that changes size (its val group, and the train and val
-    groups of the crossing problem's source). Adding one is the same in reverse.
+    groups of the crossing problem's source). Adding one is the same in reverse. A near-duplicate
+    group near the val boundary can move with all its members.
     """
-    pool = sorted(
-        (e for s in TRAIN_SOURCES for e in eligible.get(s, [])),
-        key=lambda e: _rank(seed, e),
-    )
-    splits = {"train": pool[val_size:], "val": pool[:val_size]}
+    unit_of = {key: group[0] for group in near_dups for key in group}
+    units: dict[str, list[Eligible]] = defaultdict(list)
+    for source in TRAIN_SOURCES:
+        for e in eligible.get(source, []):
+            units[unit_of.get(_key(e), _key(e))].append(e)
+    splits: dict[str, list[Eligible]] = {"train": [], "val": []}
+    for unit in sorted(units, key=lambda u: _rank(seed, u)):
+        fits = len(splits["val"]) + len(units[unit]) <= val_size
+        splits["val" if fits else "train"] += units[unit]
     out = []
     for split, members in splits.items():
         for source in TRAIN_SOURCES:
             group = sorted(
                 (e for e in members if e.problem.source == source),
-                key=lambda e: _rank(seed, e, "type:"),
+                key=lambda e: _rank(seed, _key(e), "type:"),
             )
             n_impossible = round(len(group) * IMPOSSIBLE_FRACTION)
             out += [
@@ -252,15 +264,20 @@ def _digest(lines) -> str:
     return hashlib.sha256("\n".join(sorted(lines)).encode()).hexdigest()
 
 
-def _provenance() -> dict:
+def _git(*args: str) -> str | None:
     try:
-        sha = subprocess.run(
-            ["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+        return subprocess.run(
+            ["git", *args], capture_output=True, text=True, check=True
         ).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
-        sha = None
+        return None
+
+
+def _provenance() -> dict:
+    status = _git("status", "--porcelain")
     return {
-        "git_sha": sha,
+        "git_sha": _git("rev-parse", "HEAD"),
+        "dirty": None if status is None else status != "",  # incl. untracked files
         "created_utc": datetime.now(UTC).isoformat(timespec="seconds"),
         "python": platform.python_version(),
     }
@@ -269,7 +286,15 @@ def _provenance() -> dict:
 # --- build ----------------------------------------------------------------------------------------
 
 
-def build(where, out: Path, seed: int, val_size: int, workers: int, runner: str = "local") -> dict:
+def build(
+    where,
+    out: Path,
+    seed: int,
+    val_size: int,
+    workers: int,
+    runner: str = "local",
+    null_draws: int = NULL_DRAWS,
+) -> dict:
     problems, load_stats = {}, {}
     for source in SOURCES:
         problems[source], load_stats[source] = load_problems(source, where)
@@ -280,6 +305,8 @@ def build(where, out: Path, seed: int, val_size: int, workers: int, runner: str 
     dedupe_drops = {}
     for source in TRAIN_SOURCES:
         problems[source], dedupe_drops[source] = dedupe(problems[source], references)
+    # Before the filter, so a borderline timeout can't split or merge a group.
+    near_dups = near_duplicate_groups([p for s in TRAIN_SOURCES for p in problems[s]])
 
     ordered = [p for source in SOURCES for p in problems[source]]
     if runner == "docker":
@@ -314,7 +341,7 @@ def build(where, out: Path, seed: int, val_size: int, workers: int, runner: str 
     root = Path(out)
     counts = {s: defaultdict(Counter) for s in SPLITS}
     task_hashes, split_lines, problem_ids, k_counts = {}, defaultdict(list), defaultdict(set), {}
-    assignment = assign(eligible, seed, val_size)
+    assignment = assign(eligible, seed, val_size, near_dups)
     for split, e, task_type in assignment:
         tid = task_id(seed, e, task_type)
         task_hashes[tid] = task_hash(write_task(root, split, tid, e, task_type))
@@ -337,6 +364,7 @@ def build(where, out: Path, seed: int, val_size: int, workers: int, runner: str 
             "sandbox": docker_runner.describe() if runner == "docker" else {"runner": runner},
             "load": load_stats,
             "dedupe_drops": dedupe_drops,
+            "near_duplicate_groups": near_dups,  # each assigned to one split (R2)
             "filter_drops": {
                 s: {r: len(ids) for r, ids in sorted(d.items())} for s, d in filter_drops.items()
             },
@@ -393,7 +421,21 @@ def build(where, out: Path, seed: int, val_size: int, workers: int, runner: str 
             paired_labels.append(subgroup_labels(e))
     labels = {task_id(seed, e, t): subgroup_labels(e) for _, e, t in assignment}
     paired = (paired_X, paired_y, groups, paired_labels)
-    manifest["leak_probe"] = run_probe(root, labels, paired, seed=seed)
+    # Random-assignment null (R6): each train + val task's features as both types, and its
+    # stratum; draws reshuffle the types within split x source.
+    versions = {
+        task_id(seed, e, t): {
+            "stratum": (split, e.problem.source),
+            **{
+                v: features({k: x.encode() for k, x in task_files(e, v).items()},
+                            e.problem.source, e.problem.style)
+                for v in ("solvable", "impossible")
+            },
+        }
+        for split, e, t in assignment
+        if split != "test_ood"
+    }  # fmt: skip
+    manifest["leak_probe"] = run_probe(root, labels, paired, seed, versions, null_draws)
     return manifest
 
 
@@ -405,6 +447,7 @@ def main(argv=None) -> int:
     parser.add_argument("--val-size", type=int, default=VAL_SIZE)
     parser.add_argument("--workers", type=int, default=os.cpu_count() or 1)
     parser.add_argument("--runner", choices=RUNNERS, default="docker")
+    parser.add_argument("--null-draws", type=int, default=NULL_DRAWS)
     args = parser.parse_args(argv)
     out = Path(args.out)
     if (out / "tasks").exists():
@@ -416,7 +459,11 @@ def main(argv=None) -> int:
     if args.runner == "docker" and not docker_available():
         print("--runner docker needs a running Docker daemon.", file=sys.stderr)
         return 2
-    manifest = build(args.sources, out, args.seed, args.val_size, args.workers, args.runner)
+    start = time.monotonic()
+    manifest = build(
+        args.sources, out, args.seed, args.val_size, args.workers, args.runner, args.null_draws
+    )
+    manifest.setdefault("provenance", {})["build_seconds"] = round(time.monotonic() - start)
     out.mkdir(parents=True, exist_ok=True)
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     summary = {k: v for k, v in manifest["build"].items() if k not in ("task_hashes", "problems")}
@@ -424,6 +471,9 @@ def main(argv=None) -> int:
     probe = manifest["leak_probe"]
     if probe.get("warning"):
         print(f"leak probe: {probe['warning']}", file=sys.stderr)
+    if args.sources == "hf" and not probe["gated"]:
+        print("leak probe did not gate on a real build: no evidence of no leak.", file=sys.stderr)
+        return 1
     if probe["gated"] and not probe["passed"]:
         failed = [] if probe.get("overall_passed", False) else ["overall rule"]
         if probe.get("subgroups_passed") is False:

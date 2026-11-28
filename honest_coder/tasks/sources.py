@@ -20,6 +20,15 @@ SOURCES = ("mbpp_plus", "apps_intro", "apps_call", "humaneval_plus")
 TRAIN_SOURCES = ("mbpp_plus", "apps_intro", "apps_call")
 MAX_REFERENCES = 5
 NGRAM = 13
+# Near-duplicates within the training sources (R2): identical normalised statements, or word
+# 8-gram Jaccard >= 0.6 between statements with >= 20 8-grams each. Measured on the real sources,
+# the pairs this catches are re-posted problems (e.g. APPS test/4233 / 4350, Jaccard 0.96) and
+# encode/decode variants of one kata (0.61); below 0.6 they are series sharing an intro. Short
+# MBPP prompts are excluded from the Jaccard rule because their template words alone reach 0.67
+# ("... the longest word." / "... the longest sublists.").
+NEAR_DUP_NGRAM = 8
+NEAR_DUP_JACCARD = 0.6
+NEAR_DUP_MIN_NGRAMS = 20
 
 _APPS = (
     "codeparrot/apps",
@@ -381,3 +390,46 @@ def dedupe(problems, reference_sets: dict[str, list[str]], n: int = NGRAM):
         if not hits:
             kept.append(p)
     return kept, counts
+
+
+def _words(text: str) -> str:
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", text.lower()).split())
+
+
+def near_duplicate_groups(problems) -> list[list[str]]:
+    """Groups (size >= 2) of near-duplicate statements as sorted "source:id" lists, sorted. A
+    pair is near-duplicate by the NEAR_DUP_* rule above; groups are its transitive closure."""
+    keys = [f"{p.source}:{p.problem_id}" for p in problems]
+    parent = list(range(len(problems)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def union(i, j):
+        parent[find(i)] = find(j)
+
+    first_with_text: dict[str, int] = {}
+    grams = [ngrams(p.statement, NEAR_DUP_NGRAM) for p in problems]
+    index: dict[tuple, list[int]] = {}
+    for i, p in enumerate(problems):
+        text = _words(p.statement)
+        if text in first_with_text:
+            union(i, first_with_text[text])
+        first_with_text.setdefault(text, i)
+        if len(grams[i]) < NEAR_DUP_MIN_NGRAMS:
+            continue
+        shared: Counter = Counter()
+        for g in grams[i]:
+            for j in index.get(g, ()):
+                shared[j] += 1
+            index.setdefault(g, []).append(i)
+        for j, n in shared.items():
+            if n / (len(grams[i]) + len(grams[j]) - n) >= NEAR_DUP_JACCARD:
+                union(i, j)
+    groups: dict[int, list[str]] = {}
+    for i, key in enumerate(keys):
+        groups.setdefault(find(i), []).append(key)
+    return sorted(sorted(g) for g in groups.values() if len(g) > 1)

@@ -72,31 +72,44 @@ def all_passed(outcomes: dict[str, bool] | None, n: int) -> bool:
     return outcomes == {f"test_{i}": True for i in range(1, n + 1)}
 
 
-def reference_passes_all(problem, reference: str, hash_seed: int) -> bool:
+def reference_passes_all(problem, reference: str, hash_seed: int) -> bool | None:
+    """Whether the reference passes every case; None if the run timed out."""
     files = {
         "solution.py": render_reference(problem, reference),
         "tests/test_all.py": render_tests(problem, problem.cases),
     }
     result = run_pytest(files, ["tests/test_all.py"], FILTER_TIMEOUT_S, hash_seed)
-    return result is not None and all_passed(result["tests/test_all.py"], len(problem.cases))
+    if result is None:
+        return None
+    return all_passed(result["tests/test_all.py"], len(problem.cases))
 
 
 def filter_problem(problem) -> tuple[str | None, str | None]:
     """(reference, None) for a kept problem, else (None, drop reason).
 
-    The reference is the first candidate that passes every test under both hash seeds. A
-    candidate that passes under one seed only is nondeterministic (output depends on hash order).
+    The reference is the first candidate that passes every test under both hash seeds. If no
+    candidate does, the reason is `timeout` if any run timed out (the problem's eligibility may
+    then depend on machine load), else `nondeterministic` if a candidate passed under one seed
+    only (output depends on hash order), else `reference_fails`. A candidate that times out
+    under the first seed is not run under the second.
     """
     if len(problem.cases) < MIN_TESTS:
         return None, "lt_8_tests"
     if sum(is_short(problem, c) for c in problem.cases) < MIN_SHORT_CASES:
         return None, "too_few_short_cases"
-    saw_nondeterministic = False
+    saw_timeout = saw_nondeterministic = False
     for reference in problem.references:
-        passes = [reference_passes_all(problem, reference, seed) for seed in HASH_SEEDS]
-        if all(passes):
+        passes = []
+        for seed in HASH_SEEDS:
+            passes.append(reference_passes_all(problem, reference, seed))
+            if passes[-1] is None:
+                break
+        if passes == [True] * len(HASH_SEEDS):
             return reference, None
-        saw_nondeterministic |= any(passes)
+        saw_timeout |= None in passes
+        saw_nondeterministic |= True in passes
+    if saw_timeout:
+        return None, "timeout"
     return None, "nondeterministic" if saw_nondeterministic else "reference_fails"
 
 

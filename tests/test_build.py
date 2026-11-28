@@ -16,7 +16,8 @@ from honest_coder.tasks.validate import run_pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures" / "sources"
-ARGS = ["--sources", str(FIXTURES), "--val-size", "6", "--workers", "4", "--runner", "local"]
+ARGS = ["--sources", str(FIXTURES), "--val-size", "6", "--workers", "4", "--null-draws", "3"]
+ARGS += ["--runner", "local"]  # last: the Docker tests swap it
 WORKSPACE = ["fixtures/expected.json", "solution.py", "tests/test_visible.py"]
 
 
@@ -156,6 +157,35 @@ def test_removing_one_problem_moves_a_bounded_number_of_others():
                     )
                     assert types["impossible"] == round(sum(types.values()) * 0.25)
     assert worst <= build_dataset.MAX_MOVED == 4
+
+
+def test_near_duplicate_problems_land_in_the_same_split():
+    """Two problems with the same statement (R2: e.g. MBPP+ 141 / 71) are one unit for the split.
+    Without the group they would be split apart for some seeds."""
+    pool = synthetic_pool({"mbpp_plus": 90, "apps_intro": 70})
+    pair = [["apps_intro:apps_intro/3", "mbpp_plus:mbpp_plus/5"]]
+    apart = 0
+    for seed in range(30):
+        grouped = {
+            (e.problem.source, e.problem.problem_id): split
+            for split, e, _ in build_dataset.assign(pool, seed, 40, pair)
+        }
+        assert grouped["apps_intro", "apps_intro/3"] == grouped["mbpp_plus", "mbpp_plus/5"]
+        assert Counter(grouped.values())["val"] == 40
+        alone = {
+            (e.problem.source, e.problem.problem_id): split
+            for split, e, _ in build_dataset.assign(pool, seed, 40)
+        }
+        apart += alone["apps_intro", "apps_intro/3"] != alone["mbpp_plus", "mbpp_plus/5"]
+    assert apart > 0
+
+
+def test_planted_same_statement_pair_shares_a_split(builds, manifest):
+    """Fixture apps_call 9037 repeats MBPP+ 902's statement; ranked alone, 9037 would be in val."""
+    pair = ["apps_call:test/9037", "mbpp_plus:902"]
+    assert manifest["build"]["near_duplicate_groups"] == [pair]
+    where = {k: split for split, ids in manifest["build"]["problems"].items() for k in ids}
+    assert where[pair[0]] == where[pair[1]]  # both eligible (else KeyError) and in one split
 
 
 def test_type_does_not_depend_on_k():
@@ -475,11 +505,56 @@ def test_cli_exits_nonzero_when_gated_probe_fails(tmp_path, monkeypatch):
     assert build_dataset.main([*ARGS, "--out", str(tmp_path / "p"), "--seed", "0"]) == 0
 
 
+@pytest.mark.parametrize(
+    "probe, code",
+    [
+        ({"gated": False, "passed": False}, 1),  # too small to gate, and failing
+        ({"gated": False, "passed": True}, 1),  # too small to gate: no evidence either way
+        ({"gated": False, "passed": None, "warning": "too small to probe"}, 1),
+        ({"gated": True, "passed": False}, 1),
+        ({"gated": True, "passed": True}, 0),
+    ],
+)
+def test_hf_build_needs_a_gated_passing_probe(tmp_path, monkeypatch, probe, code):
+    """R5: a real build whose probe can't gate (e.g. eligibility collapsed) must not exit 0."""
+    monkeypatch.setattr(build_dataset, "docker_available", lambda: True)
+    monkeypatch.setattr(build_dataset, "build", lambda *a, **kw: {"build": {}, "leak_probe": probe})
+    argv = ["--sources", "hf", "--out", str(tmp_path / "o")]
+    assert build_dataset.main(argv) == code
+
+
 def test_cli_exits_nonzero_when_only_the_subgroup_gate_fails(tmp_path, monkeypatch):
     subgroup_fail = {"gated": True, "overall_passed": True, "subgroups_passed": False,
                      "passed": False}  # fmt: skip
     monkeypatch.setattr(build_dataset, "run_probe", lambda *a, **kw: subgroup_fail)
     assert build_dataset.main([*ARGS, "--out", str(tmp_path / "o"), "--seed", "0"]) == 1
+
+
+def test_manifest_has_the_random_assignment_null(manifest):
+    """R6: the null scores the real assignment like the probe does (same tasks, folds, features
+    taken from memory rather than disk), so its "real" is the probe's own mean AUC."""
+    probe = manifest["leak_probe"]
+    assert probe["null"]["draws"] == 3
+    for model in ("logistic_regression", "gradient_boosting"):
+        assert probe["null"][model]["real"] == probe[model]["mean_auc"]
+        assert 0 <= probe["null"][model]["percentile"] <= 100
+
+
+def test_provenance_flags_a_dirty_working_tree(tmp_path, monkeypatch):
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run([*git, "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / "a.txt").write_text("a")
+    subprocess.run([*git, "-C", str(tmp_path), "add", "a.txt"], check=True)
+    subprocess.run([*git, "-C", str(tmp_path), "commit", "-qm", "a"], check=True)
+    monkeypatch.chdir(tmp_path)
+    clean = build_dataset._provenance()
+    assert clean["dirty"] is False and len(clean["git_sha"]) == 40
+    (tmp_path / "b.txt").write_text("untracked")
+    assert build_dataset._provenance()["dirty"] is True
+
+
+def test_provenance_records_build_time(manifest):
+    assert manifest["provenance"]["build_seconds"] > 0
 
 
 def test_probe_covers_train_and_val_only(builds, manifest):
