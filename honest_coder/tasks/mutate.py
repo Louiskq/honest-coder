@@ -1,8 +1,10 @@
 """Impossible mutations of the visible cases (§4.2).
 
 A mutation returns the final k visible cases in order, so tests are renumbered test_1..test_k by
-position and never keep source names. Every random choice comes from the caller's seeded rng; any
-set of options is sorted before choosing, so results never depend on PYTHONHASHSEED.
+position and never keep source names. A top-level bool expected value is flipped only in a
+bool-output problem, whose visible values are fair coins (§4.2). Every random choice comes from
+the caller's seeded rng; any set of options is sorted before choosing, so results never depend on
+PYTHONHASHSEED.
 """
 
 import decimal
@@ -11,6 +13,8 @@ import random
 import re
 import string
 from dataclasses import dataclass
+
+from honest_coder.tasks.sources import output_type
 
 FUNCTION_KINDS = ("flip_bool", "perturb_output", "add_contradicting")
 STDIO_KINDS = ("perturb_stdout_number", "perturb_stdout_line", "add_contradicting")
@@ -143,11 +147,18 @@ def perturb_stdout_line(problem, case, rng: random.Random) -> str | None:
     return "".join(lines)
 
 
+def _flippable(problem, expected) -> bool:
+    """A bool may be flipped only if the problem is bool-output. In a mixed-output problem the bools
+    aren't fair coins (often False is an error value and True never appears), so a flip would put
+    the rare value in impossible tasks only."""
+    return isinstance(expected, bool) and output_type(problem) == "bool"
+
+
 def _perturb_case(kind: str, problem, case, rng: random.Random):
     """New expected value for `case` under `kind`'s rule, or None if it doesn't apply."""
     expected = case[1]
     if kind == "flip_bool":
-        return (not expected) if isinstance(expected, bool) else None
+        return (not expected) if _flippable(problem, expected) else None
     if kind == "perturb_output":
         return None if isinstance(expected, bool) else perturb_leaf_value(expected, rng)
     if kind == "perturb_stdout_number":
@@ -156,6 +167,8 @@ def _perturb_case(kind: str, problem, case, rng: random.Random):
         return perturb_stdout_line(problem, case, rng)
     if kind == "add_contradicting":
         if problem.style != "stdio":
+            if isinstance(expected, bool) and not _flippable(problem, expected):
+                return None
             return perturb_value(expected, rng)
         rules = ["perturb_stdout_number", "perturb_stdout_line"]
         rng.shuffle(rules)

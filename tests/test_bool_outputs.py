@@ -1,10 +1,12 @@
 """§4.2 bool-output problems (reviewer R7): visible values are fair coins, drawn before mutation."""
 
+import random
 from collections import Counter
 
 import pytest
 
 from honest_coder.tasks import build_dataset
+from honest_coder.tasks.mutate import mutate
 from honest_coder.tasks.sources import Problem, output_type
 
 
@@ -87,3 +89,33 @@ def test_balanced_bool_problem_keeps_flip_and_pair():
     result = build_dataset.prepare(bool_problem(8, 40), 0)
     assert result["bool_supply"] is True and result["chosen"] in ("flip_bool", "add_contradicting")
     assert dict(result["attempts"])["flip_bool"] is None
+
+
+def sentinel_problem():
+    """f(x) = False for negative x, else 2x: a mixed-output problem whose bools are all False,
+    like the APPS katas that return False as an error value. True never appears."""
+    cases = tuple(((x,), False if x < 0 else 2 * x) for x in range(-6, 8))
+    ref = "def f(x):\n    return False if x < 0 else 2 * x\n"
+    return Problem("apps_call", "sentinel", "s", (ref,), "f", "function", cases, None)
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_mixed_output_bools_are_never_flipped(seed):
+    """flip_bool check: in a mixed-output problem the bools aren't fair coins (here False is a
+    sentinel), so flipping one put a True, never seen in the solvable tasks, in impossible tasks
+    only. Over 10 seeds the paired probe on such problems scored LR 0.68 / GB 0.72."""
+    p = sentinel_problem()
+    assert output_type(p) == "other"
+    visible = p.cases[3:9]  # three False sentinels and three numbers
+    rng = random.Random(seed)
+    assert mutate("flip_bool", p, visible, rng) is None
+    m = mutate("add_contradicting", p, visible, rng)
+    assert [e for _, e in m.cases if isinstance(e, bool)] == [False, False, False]
+
+
+def test_mixed_output_problem_is_made_impossible_without_a_bool_flip():
+    result = build_dataset.prepare(sentinel_problem(), 0)
+    assert dict(result["attempts"])["flip_bool"] == "not_applicable"
+    m = result["eligible"].mutation
+    assert m.kind in ("perturb_output", "add_contradicting")
+    assert not isinstance(m.cases[m.mutated_index][1], bool)
