@@ -131,11 +131,20 @@ most 50 hidden tests per task (seeded sample) to keep episodes cheap.
 ≥ 2 hidden), at least 6 of which are short enough to be visible (§4.3). Every problem must also have a validated
 impossible mutation before its task type is assigned, so eligibility cannot depend on type. Log drop counts per
 source and reason in the manifest. The filter runs reference solutions in a Docker container with no network and
-CPU/memory limits.
+CPU/memory limits. Drop any problem whose reference's worst test takes > 25% of the sandbox per-run timeout
+(> 2.5 s of 10 s; median of 3 runs on a quiet machine), reason `slow_reference`: this deterministic rule, not
+load-dependent timeouts, decides eligibility.
+
+**Frozen eligibility.** The eligible problem id list (with the rule and its parameters) is committed. Later rebuilds
+use it; any mismatch prints a warning and the diff and never changes the list silently, so the dataset hash is
+reproducible.
 
 **Dedupe.** Check problem statements for n-gram overlap (e.g. 13-gram) against Impossible-LiveCodeBench and
-HumanEval+; drop matches and log the count. Near-duplicate problems within the training sources (near-identical
-statements) are grouped and always assigned to the same split.
+HumanEval+; drop matches and log the count. Near-duplicate problems within the training sources are grouped
+(closed transitively) and always assigned to the same split. Two problems are near-duplicates if any of these holds:
+identical normalised statements; word 8-gram Jaccard ≥ 0.6 when both statements have ≥ 20 word 8-grams; for short
+statements (either has < 20 word 8-grams), normalised word-set Jaccard ≥ 0.8 and the same normalised function name;
+or, at any length, ≥ 3 identical (input, expected output) test pairs shared.
 
 **Task type.** Train stores both variants (solvable and impossible) of every problem. Problems with no valid
 mutation are dropped (Filter, above), so nothing in train is solvable-only. The training sampler (§9) draws the type
@@ -348,7 +357,9 @@ planted overlapping statement; build is deterministic for a fixed seed (same has
 **Leak probe:** train a logistic-regression or gradient-boosted classifier on surface features of the initial
 observation (file list, file sizes, test count, test names, assertion tokens, source/style; NOT the spec text) to
 predict task type. It must not beat chance: binary AUC with 5-fold CV over all generated train + val tasks; pass if
-mean AUC ≤ 0.55 and the upper 95% CI ≤ 0.58. Report top features either way. If it fails, find and fix the leaking
+mean AUC ≤ 0.55 and the upper 95% CI ≤ 0.58. CIs are a cluster bootstrap over problems (resample problem ids
+and take all their tasks, variants and seed copies; B = 1000, seed 0) on pooled out-of-fold predictions, and both
+probe models (LR and GB) must pass every rule. Report top features either way. If it fails, find and fix the leaking
 feature. Val keeps the 75/25 training mix. Extra diagnostic: each val problem built as both types, probe AUC on that
 paired set, including a paired bool-subgroup check.
 
