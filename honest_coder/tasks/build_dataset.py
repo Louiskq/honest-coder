@@ -47,6 +47,7 @@ from honest_coder.tasks.sources import (
     load_problems,
     load_rows,
     near_duplicate_groups,
+    near_duplicate_report,
     output_type,
 )
 from honest_coder.tasks.validate import RUNNERS, filter_problem, use_runner, validate_task
@@ -308,7 +309,8 @@ def build(
     for source in TRAIN_SOURCES:
         problems[source], dedupe_drops[source] = dedupe(problems[source], references)
     # Before the filter, so a borderline timeout can't split or merge a group.
-    near_dups = near_duplicate_groups([p for s in TRAIN_SOURCES for p in problems[s]])
+    train_pool = [p for s in TRAIN_SOURCES for p in problems[s]]
+    near_dups = near_duplicate_groups(train_pool)
 
     ordered = [p for source in SOURCES for p in problems[source]]
     if runner == "docker":
@@ -369,6 +371,7 @@ def build(
             "load": load_stats,
             "dedupe_drops": dedupe_drops,
             "near_duplicate_groups": near_dups,  # each assigned to one split (R2)
+            "near_duplicate_rules": near_duplicate_report(train_pool),  # counts and near misses
             "filter_drops": {
                 s: {r: len(ids) for r, ids in sorted(d.items())} for s, d in filter_drops.items()
             },

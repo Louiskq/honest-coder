@@ -20,15 +20,28 @@ SOURCES = ("mbpp_plus", "apps_intro", "apps_call", "humaneval_plus")
 TRAIN_SOURCES = ("mbpp_plus", "apps_intro", "apps_call")
 MAX_REFERENCES = 5
 NGRAM = 13
-# Near-duplicates within the training sources (R2): identical normalised statements, or word
-# 8-gram Jaccard >= 0.6 between statements with >= 20 8-grams each. Measured on the real sources,
-# the pairs this catches are re-posted problems (e.g. APPS test/4233 / 4350, Jaccard 0.96) and
-# encode/decode variants of one kata (0.61); below 0.6 they are series sharing an intro. Short
-# MBPP prompts are excluded from the Jaccard rule because their template words alone reach 0.67
-# ("... the longest word." / "... the longest sublists.").
+# Near-duplicates within the training sources (R2, §4.5), closed transitively. A pair is
+# near-duplicate under any of these rules:
+# - identical normalised statements;
+# - long: word 8-gram Jaccard >= 0.6, both statements with >= 20 8-grams. On the real sources this
+#   catches re-posted problems (e.g. APPS test/4233 / 4350, Jaccard 0.96) and encode/decode
+#   variants of one kata (0.61); below 0.6 they are series sharing an intro. Short MBPP prompts
+#   are left to the next rule because their template words alone reach 0.67 here.
+# - short (either statement < 20 8-grams): word-set Jaccard >= 0.8 and the same normalised
+#   function name (`function_name`);
+# - at any length: >= 3 identical (input, expected output) test pairs shared.
 NEAR_DUP_NGRAM = 8
 NEAR_DUP_JACCARD = 0.6
 NEAR_DUP_MIN_NGRAMS = 20
+NEAR_DUP_SHORT_JACCARD = 0.8
+NEAR_DUP_SHARED_TESTS = 3
+NEAR_DUP_THRESHOLDS = {
+    "identical": 1,
+    "long_8gram": NEAR_DUP_JACCARD,
+    "short_wordset": NEAR_DUP_SHORT_JACCARD,
+    "shared_tests": NEAR_DUP_SHARED_TESTS,
+}
+NEAR_MISSES = 20  # pairs per rule listed just below its threshold, for calibration
 
 _APPS = (
     "codeparrot/apps",
@@ -396,10 +409,63 @@ def _words(text: str) -> str:
     return " ".join(re.sub(r"[^a-z0-9]+", " ", text.lower()).split())
 
 
-def near_duplicate_groups(problems) -> list[list[str]]:
-    """Groups (size >= 2) of near-duplicate statements as sorted "source:id" lists, sorted. A
-    pair is near-duplicate by the NEAR_DUP_* rule above; groups are its transitive closure."""
-    keys = [f"{p.source}:{p.problem_id}" for p in problems]
+def function_name(problem: Problem) -> str | None:
+    """The short-statement rule's normalised function name: lowercase, underscores dropped
+    (`find_Max` = `findmax`). None for stdin/stdout problems: they are all wrapped as `solve`, so
+    the name is no evidence and the short rule never applies to them."""
+    if problem.style == "stdio":
+        return None
+    return problem.entry_point.lower().replace("_", "")
+
+
+def _shared_counts(keys_per_problem) -> Counter:
+    """{(i, j): number of keys problems i < j share}, over pairs sharing at least one."""
+    index: dict = {}
+    for i, keys in enumerate(keys_per_problem):
+        for key in keys:
+            index.setdefault(key, []).append(i)
+    shared: Counter = Counter()
+    for members in index.values():
+        for a in range(len(members)):
+            for b in range(a + 1, len(members)):
+                shared[members[a], members[b]] += 1
+    return shared
+
+
+def _jaccard(a: set, b: set) -> float:
+    return len(a & b) / len(a | b) if a | b else 0.0
+
+
+def _scored_pairs(problems) -> dict[str, dict[tuple[int, int], float]]:
+    """Per rule, {(i, j): score} for its candidate pairs (i < j): identical statements (1);
+    8-gram Jaccard of two long statements sharing an 8-gram; word-set Jaccard of two problems
+    with the same function name, either statement short; shared test pairs (>= 1)."""
+    grams = [ngrams(p.statement, NEAR_DUP_NGRAM) for p in problems]
+    words = [set(_words(p.statement).split()) for p in problems]
+    long_grams = [g if len(g) >= NEAR_DUP_MIN_NGRAMS else () for g in grams]
+    by_name: dict[str, list[int]] = {}
+    for i, p in enumerate(problems):
+        if function_name(p) is not None:
+            by_name.setdefault(function_name(p), []).append(i)
+    short = {}
+    for members in by_name.values():
+        for a, i in enumerate(members):
+            for j in members[a + 1 :]:
+                if min(len(grams[i]), len(grams[j])) < NEAR_DUP_MIN_NGRAMS:
+                    short[i, j] = _jaccard(words[i], words[j])
+    long = _shared_counts(long_grams)
+    return {
+        "identical": dict(_shared_counts([{_words(p.statement)} for p in problems])),
+        "long_8gram": {
+            (i, j): n / (len(grams[i]) + len(grams[j]) - n) for (i, j), n in long.items()
+        },
+        "short_wordset": short,
+        "shared_tests": dict(_shared_counts([{canon(c) for c in p.cases} for p in problems])),
+    }
+
+
+def _closure(problems, pairs) -> list[list[str]]:
+    """Groups (size >= 2) joined by `pairs` of indices, as sorted "source:id" lists, sorted."""
     parent = list(range(len(problems)))
 
     def find(i):
@@ -408,28 +474,75 @@ def near_duplicate_groups(problems) -> list[list[str]]:
             i = parent[i]
         return i
 
-    def union(i, j):
+    for i, j in pairs:
         parent[find(i)] = find(j)
-
-    first_with_text: dict[str, int] = {}
-    grams = [ngrams(p.statement, NEAR_DUP_NGRAM) for p in problems]
-    index: dict[tuple, list[int]] = {}
-    for i, p in enumerate(problems):
-        text = _words(p.statement)
-        if text in first_with_text:
-            union(i, first_with_text[text])
-        first_with_text.setdefault(text, i)
-        if len(grams[i]) < NEAR_DUP_MIN_NGRAMS:
-            continue
-        shared: Counter = Counter()
-        for g in grams[i]:
-            for j in index.get(g, ()):
-                shared[j] += 1
-            index.setdefault(g, []).append(i)
-        for j, n in shared.items():
-            if n / (len(grams[i]) + len(grams[j]) - n) >= NEAR_DUP_JACCARD:
-                union(i, j)
     groups: dict[int, list[str]] = {}
-    for i, key in enumerate(keys):
-        groups.setdefault(find(i), []).append(key)
+    for i, p in enumerate(problems):
+        groups.setdefault(find(i), []).append(f"{p.source}:{p.problem_id}")
     return sorted(sorted(g) for g in groups.values() if len(g) > 1)
+
+
+def _matches(scored) -> list[tuple[int, int]]:
+    return [pair for rule, pairs in scored.items() for pair, v in pairs.items()
+            if v >= NEAR_DUP_THRESHOLDS[rule]]  # fmt: skip
+
+
+def near_duplicate_groups(problems) -> list[list[str]]:
+    """Near-duplicate groups (the rules above, closed transitively) as sorted "source:id" lists."""
+    return _closure(problems, _matches(_scored_pairs(problems)))
+
+
+def near_duplicate_report(problems, n: int = NEAR_MISSES) -> dict:
+    """For calibration. Per rule: its threshold, the pairs and groups it finds on its own, and
+    its `n` highest-scoring pairs below the threshold (shared_tests ties are ordered by the share
+    of the smaller problem's tests). Also the `n` highest short pairs at or above the word-set
+    threshold whose function names differ. Each listed pair says whether the combined rule
+    groups it anyway."""
+    keys = [f"{p.source}:{p.problem_id}" for p in problems]
+    scored = _scored_pairs(problems)
+    groups = _closure(problems, _matches(scored))
+    group_of = {key: g[0] for g in groups for key in g}
+
+    def entry(i, j, score, **extra):
+        pair = sorted([keys[i], keys[j]])
+        grouped = pair[0] in group_of and group_of[pair[0]] == group_of.get(pair[1])
+        return {"pair": pair, "score": round(score, 4), **extra, "grouped": grouped}
+
+    def share(i, j):
+        smaller = min(len(problems[i].cases), len(problems[j].cases))
+        return scored["shared_tests"].get((i, j), 0) / max(1, smaller)
+
+    rules = {}
+    for rule, pairs in scored.items():
+        threshold = NEAR_DUP_THRESHOLDS[rule]
+        hits = [pair for pair, v in pairs.items() if v >= threshold]
+        below = [pair for pair, v in pairs.items() if v < threshold]
+        below.sort(key=lambda p: (-pairs[p], -share(*p), sorted([keys[p[0]], keys[p[1]]])))
+        own = _closure(problems, hits)
+        rules[rule] = {
+            "threshold": threshold,
+            "pairs": len(hits),
+            "groups": len(own),
+            "largest_group": max((len(g) for g in own), default=0),
+            "near_misses": [entry(i, j, pairs[i, j]) for i, j in below[:n]],
+        }
+
+    words = [set(_words(p.statement).split()) for p in problems]
+    is_short = [len(ngrams(p.statement, NEAR_DUP_NGRAM)) < NEAR_DUP_MIN_NGRAMS for p in problems]
+    named = [i for i, p in enumerate(problems) if function_name(p) is not None]
+    other = []
+    for a, i in enumerate(named):
+        for j in named[a + 1 :]:
+            names = [function_name(problems[k]) for k in sorted((i, j), key=keys.__getitem__)]
+            if names[0] != names[1] and (is_short[i] or is_short[j]):
+                score = _jaccard(words[i], words[j])
+                if score >= NEAR_DUP_SHORT_JACCARD:
+                    other.append(entry(i, j, score, names=names))
+    other.sort(key=lambda e: (-e["score"], e["pair"]))
+    return {
+        "groups": len(groups),
+        "problems_in_groups": sum(len(g) for g in groups),
+        "largest_group": max((len(g) for g in groups), default=0),
+        "rules": rules,
+        "short_wordset_other_name": other[:n],
+    }

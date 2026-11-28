@@ -508,9 +508,14 @@ MAXV = (
 )
 
 
-def nums_inputs(count):
+def nums_inputs(count, shift=0):
+    """`shift` gives each problem its own values: on a one-number input, sum, sort, max and
+    product all print that number, and >= 3 such shared cases would make the problems
+    near-duplicates (§4.5)."""
     return [
-        f"{i % 4 + 1}\n" + " ".join(str((i * 7 + j * 3) % 11 - 2) for j in range(i % 4 + 1)) + "\n"
+        f"{i % 4 + 1}\n"
+        + " ".join(str((i * 7 + j * 3 + shift) % 11 - 2) for j in range(i % 4 + 1))
+        + "\n"
         for i in range(count)
     ]
 
@@ -530,14 +535,14 @@ APPS = [
         9003,
         "You are given n integers. Print them in non-decreasing order separated by spaces.",
         [SORT],
-        nums_inputs(10),
+        nums_inputs(10, 1),
         SORT,
     ),
     (
         9004,
         "You are given n integers. Print the n prefix sums, one per line.",
         [PREFIX],
-        nums_inputs(10),
+        nums_inputs(10, 2),
         PREFIX,
     ),
     (
@@ -553,7 +558,7 @@ APPS = [
         9006,
         "You are given n integers. Print the largest one.",
         ["print(undefined_name)\n", MAXV],
-        nums_inputs(10),
+        nums_inputs(10, 3),
         MAXV,
     ),
     # Every solution is wrong: reference_fails.
@@ -561,7 +566,7 @@ APPS = [
         9007,
         "You are given n integers. Print their product.",
         [SUM, SORT],
-        nums_inputs(10),
+        nums_inputs(10, 4),
         "n = int(input())\np = 1\nfor x in map(int, input().split()):\n    p *= x\nprint(p)\n",
     ),
     # Only 4 tests: lt_8_tests.
@@ -586,7 +591,7 @@ APPS = [
         9010,
         "Print the number of distinct integers in the input.",
         [],
-        nums_inputs(10),
+        nums_inputs(10, 5),
         "input()\nprint(len(set(input().split())))\n",
     ),
 ]

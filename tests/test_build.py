@@ -201,11 +201,23 @@ def test_near_duplicate_problems_land_in_the_same_split():
 
 
 def test_planted_same_statement_pair_shares_a_split(builds, manifest):
-    """Fixture apps_call 9037 repeats MBPP+ 902's statement; ranked alone, 9037 would be in val."""
+    """Fixture apps_call 9037 repeats MBPP+ 902's statement; ranked alone, 9037 would be in val.
+    (apps_call 9011 and MBPP+ 910 are both f(x) = 2x and share 5 test pairs; 910 has too few
+    tests to be eligible.)"""
     pair = ["apps_call:test/9037", "mbpp_plus:902"]
-    assert manifest["build"]["near_duplicate_groups"] == [pair]
+    doubles = ["apps_call:test/9011", "mbpp_plus:910"]
+    assert manifest["build"]["near_duplicate_groups"] == [doubles, pair]
     where = {k: split for split, ids in manifest["build"]["problems"].items() for k in ids}
     assert where[pair[0]] == where[pair[1]]  # both eligible (else KeyError) and in one split
+
+
+def test_manifest_reports_near_duplicates_per_rule(manifest):
+    report = manifest["build"]["near_duplicate_rules"]
+    assert set(report["rules"]) == {"identical", "long_8gram", "short_wordset", "shared_tests"}
+    assert report["groups"] == len(manifest["build"]["near_duplicate_groups"])
+    assert report["rules"]["identical"]["groups"] >= 1  # the planted pair above
+    for rule in report["rules"].values():
+        assert all(m["score"] < rule["threshold"] for m in rule["near_misses"])
 
 
 def test_type_does_not_depend_on_k():
