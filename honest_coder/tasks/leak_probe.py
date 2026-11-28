@@ -3,8 +3,10 @@
 Features come from the three workspace files only (plus source and style), never the spec, ids or
 hidden tests. Overall rule: binary AUC with 5-fold CV over all written train + val tasks, folds
 grouped by problem (train stores both variants of every problem, so both stay in one fold); pass if
-the mean fold AUC <= 0.55 and the upper end of a 95% bootstrap CI <= 0.58. The CI resamples tasks
-(fixed seed) on the pooled out-of-fold predictions.
+the mean fold AUC <= 0.55 and the upper end of a 95% CI <= 0.58. Every CI is a cluster bootstrap
+over problems (B = 1000, seed 0) on the pooled out-of-fold predictions: it resamples problem ids
+and takes all their tasks, since a problem's tasks (both variants, or seed copies) are not
+independent. Both models (LR and GB) must pass every rule.
 
 Subgroup gate: the paired construction, every train + val problem built as both types, is probed
 within each subgroup by source, output type and mutation type (folds grouped by problem). A
@@ -46,10 +48,12 @@ SUBGROUP_DIMS = ("source", "output_type", "mutation")
 MIN_SUBGROUP_PAIRS = 50
 MAX_SUBGROUP_CI_HIGH = 0.65
 NULL_DRAWS = 100
+BOOTSTRAP_B = 1000
+BOOTSTRAP_SEED = 0
 WORKSPACE_FILES = ("solution.py", "tests/test_visible.py", "fixtures/expected.json")
 _KEEP_NAMES = set(keyword.kwlist) | {"True", "False", "None"}
 
-Scored = namedtuple("Scored", "task_id label score")
+Scored = namedtuple("Scored", "task_id label score")  # task_id: the bootstrap cluster
 
 
 def features(files: dict[str, bytes], source: str, style: str) -> dict[str, float]:
@@ -116,6 +120,12 @@ def _auc(sample) -> float:
     return float(roc_auc_score(labels, [s.score for s in sample]))
 
 
+def auc_ci(y, scores, clusters) -> tuple[float, float]:
+    """95% CI of the pooled AUC by a bootstrap that resamples clusters (`clusters[i]`: task i's)."""
+    pooled = [Scored(c, int(t), float(s)) for c, t, s in zip(clusters, y, scores, strict=True)]
+    return bootstrap_ci(pooled, _auc, B=BOOTSTRAP_B, seed=BOOTSTRAP_SEED)
+
+
 def _top_features(name: str, model, X, y, seed: int, n: int = 10) -> list[tuple[str, float]]:
     model.fit(X, y)
     vec = model.steps[0][1]
@@ -150,9 +160,11 @@ def _out_of_fold(model, X, y_arr, splits) -> tuple[np.ndarray, list[float]]:
 
 
 def cv_probe(X: list[dict], y: list[int], groups=None, seed: int = 0, top: bool = True) -> dict:
-    """Out-of-fold AUC per model. `groups` keeps a problem's tasks in one fold (paired check)."""
+    """Out-of-fold AUC per model. `groups[i]` is task i's problem: it keeps a problem's tasks in
+    one fold and is the CI's bootstrap cluster. Without groups each task is its own."""
     y_arr = np.array(y)
     splits = _splits(X, y_arr, groups, seed)
+    clusters = list(range(len(y))) if groups is None else groups
     results = {}
     for name, model in _models(seed).items():
         scores, fold_aucs = _out_of_fold(model, X, y_arr, splits)
@@ -161,7 +173,7 @@ def cv_probe(X: list[dict], y: list[int], groups=None, seed: int = 0, top: bool 
             "fold_aucs": [round(a, 4) for a in fold_aucs],
             "mean_auc": round(float(np.mean(fold_aucs)), 4),
             "pooled_auc": round(_auc(pooled), 4),
-            "ci": tuple(round(v, 4) for v in bootstrap_ci(pooled, _auc, B=1000, seed=seed)),
+            "ci": tuple(round(v, 4) for v in auc_ci(y, scores, clusters)),
         }
         if top:
             results[name]["top_features"] = _top_features(name, _models(seed)[name], X, y_arr, seed)

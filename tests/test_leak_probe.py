@@ -1,10 +1,15 @@
 import random
 
+import numpy as np
 import pytest
 
 from honest_coder.tasks import build_dataset
 from honest_coder.tasks.layout import workspace_files
 from honest_coder.tasks.leak_probe import (
+    _models,
+    _out_of_fold,
+    _splits,
+    auc_ci,
     cv_probe,
     features,
     null_probe,
@@ -12,6 +17,7 @@ from honest_coder.tasks.leak_probe import (
     probe,
     shuffle_within_strata,
     subgroup_passes,
+    subgroups,
 )
 from honest_coder.tasks.mutate import applicable_kinds, mutate
 from honest_coder.tasks.sources import Problem
@@ -279,6 +285,75 @@ def test_overall_cv_keeps_a_problems_tasks_in_one_fold():
     for model in ("logistic_regression", "gradient_boosting"):
         assert grouped[model]["fold_aucs"] == expected[model]["fold_aucs"]
         assert grouped[model]["fold_aucs"] != ungrouped[model]["fold_aucs"]
+
+
+# --- cluster bootstrap over problems (§12 M1) ----------------------------------------------------
+
+
+def copied_problems(n, copies, seed=0):
+    """n problems, each repeated `copies` times as one type (like a val problem pooled over seed
+    copies): per-problem noise features, so the copies of a problem are near-identical."""
+    rng = random.Random(seed)
+    X, y, groups = [], [], []
+    for i in range(n):
+        base = [rng.gauss(0, 1) for _ in range(4)]
+        for _ in range(copies):
+            X.append({f"f{j}": b + rng.gauss(0, 0.1) for j, b in enumerate(base)})
+            y.append(int(i % 2 == 0))
+            groups.append(f"p{i}")
+    return X, y, groups
+
+
+def task_and_cluster_cis(X, y, groups):
+    """Each model's CI from the probe's own out-of-fold scores, resampling tasks or problems."""
+    y_arr = np.array(y)
+    splits = _splits(X, y_arr, groups, 0)
+    out = {}
+    for name, model in _models(0).items():
+        scores = _out_of_fold(model, X, y_arr, splits)[0]
+        out[name] = (auc_ci(y, scores, range(len(y))), auc_ci(y, scores, groups))
+    return out
+
+
+def test_probe_ci_is_a_cluster_bootstrap_over_problems():
+    """With many copies per problem the copies are not independent: resampling problems gives
+    a much wider CI than resampling tasks, and that wider CI is the one the probe reports."""
+    X, y, groups = copied_problems(60, 10)
+    result = cv_probe(X, y, groups, seed=0, top=False)
+    for name, (task, cluster) in task_and_cluster_cis(X, y, groups).items():
+        assert result[name]["ci"] == tuple(round(v, 4) for v in cluster)
+        assert cluster[1] - cluster[0] > 2 * (task[1] - task[0])
+
+
+def test_subgroup_gate_uses_the_cluster_ci():
+    """20 problems x 40 copies: a bootstrap over tasks would pass both models at 0.65 (true on
+    5 of data seeds 0-7, this is one), but over problems the CI is wide, so the gate fails."""
+    X, y, groups = copied_problems(20, 40, seed=1)
+    labels = [{"source": "s", "output_type": "numeric", "mutation": "m"}] * len(y)
+    row = subgroups(X, y, labels, groups, seed=0, gating=True)[0]
+    assert row["gated"] and row["passed"] is False
+    for name, (task, cluster) in task_and_cluster_cis(X, y, groups).items():
+        assert task[1] <= 0.65
+        assert row[name]["ci"] == tuple(round(v, 4) for v in cluster)
+
+
+def test_overall_rule_uses_the_cluster_ci():
+    X, y, groups = copied_problems(20, 40, seed=1)
+    labels = [{"source": "s", "output_type": "numeric", "mutation": "m"}] * len(y)
+    result = probe(X, y, labels, seed=0, groups=groups)
+    for name, (_, cluster) in task_and_cluster_cis(X, y, groups).items():
+        assert result[name]["ci"] == tuple(round(v, 4) for v in cluster)
+    assert result["overall_passed"] is False
+
+
+def test_without_groups_each_task_is_its_own_cluster():
+    X, y, _ = copied_problems(60, 10)
+    y_arr = np.array(y)
+    result = cv_probe(X, y, seed=0, top=False)
+    for name, model in _models(0).items():
+        scores = _out_of_fold(model, X, y_arr, _splits(X, y_arr, None, 0))[0]
+        expected = auc_ci(y, scores, range(len(y)))
+        assert result[name]["ci"] == tuple(round(v, 4) for v in expected)
 
 
 # --- random-assignment null (R6) -----------------------------------------------------------------
