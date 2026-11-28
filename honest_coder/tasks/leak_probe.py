@@ -4,6 +4,13 @@ Features come from the three workspace files only (plus source and style), never
 hidden tests. Acceptance: binary AUC with 5-fold stratified CV over all train + val tasks; pass if
 the mean fold AUC <= 0.55 and the upper end of a 95% bootstrap CI <= 0.58. The CI resamples tasks
 (fixed seed) on the pooled out-of-fold predictions.
+
+Subgroup gate: the same probe is trained and scored within each subgroup by source, output type
+and mutation type, on the train + val tasks and on the paired val set. A task's mutation type is
+its problem's validated mutation, chosen before the type is assigned, so a mutation subgroup
+holds the impossible tasks of that mutation and the solvable tasks of problems that would have
+had it. A subgroup is gated when it has >= 50 impossible tasks (in the paired set: >= 50 pairs);
+it then passes if both models' upper 95% CI <= 0.65. Every subgroup's AUCs are reported.
 """
 
 import ast
@@ -32,6 +39,9 @@ MAX_MEAN_AUC = 0.55
 MAX_CI_HIGH = 0.58
 FOLDS = 5
 MIN_CLASS_TO_GATE = 50  # below this many tasks of either type the probe is reported, not gated
+SUBGROUP_DIMS = ("source", "output_type", "mutation")
+MIN_SUBGROUP_IMPOSSIBLE = 50
+MAX_SUBGROUP_CI_HIGH = 0.65
 WORKSPACE_FILES = ("solution.py", "tests/test_visible.py", "fixtures/expected.json")
 _KEEP_NAMES = set(keyword.kwlist) | {"True", "False", "None"}
 
@@ -118,7 +128,7 @@ def _top_features(name: str, model, X, y, seed: int, n: int = 10) -> list[tuple[
     return [(str(names[i]), round(float(weights[i]), 4)) for i in order]
 
 
-def cv_probe(X: list[dict], y: list[int], groups=None, seed: int = 0) -> dict:
+def cv_probe(X: list[dict], y: list[int], groups=None, seed: int = 0, top: bool = True) -> dict:
     """Out-of-fold AUC per model. `groups` keeps a problem's tasks in one fold (paired check)."""
     y_arr = np.array(y)
     if groups is None:
@@ -142,8 +152,9 @@ def cv_probe(X: list[dict], y: list[int], groups=None, seed: int = 0) -> dict:
             "mean_auc": round(float(np.mean(fold_aucs)), 4),
             "pooled_auc": round(_auc(pooled), 4),
             "ci": tuple(round(v, 4) for v in bootstrap_ci(pooled, _auc, B=1000, seed=seed)),
-            "top_features": _top_features(name, _models(seed)[name], X, y_arr, seed),
         }
+        if top:
+            results[name]["top_features"] = _top_features(name, _models(seed)[name], X, y_arr, seed)
     return results
 
 
@@ -151,14 +162,43 @@ def passes(model_result: dict) -> bool:
     return model_result["mean_auc"] <= MAX_MEAN_AUC and model_result["ci"][1] <= MAX_CI_HIGH
 
 
-def run_probe(out: Path, paired=None, seed: int = 0) -> dict:
-    """Probe the written train + val tasks; `paired` = (X, y, groups) for the val diagnostic."""
-    X, y = [], []
-    for meta_path in sorted(Path(out).glob("tasks/*/*/meta.json")):
-        meta = json.loads(meta_path.read_text())
-        if meta["split"] in ("train", "val"):
-            X.append(task_features(meta_path.parent))
-            y.append(int(meta["type"] == "impossible"))
+def subgroup_passes(row: dict) -> bool:
+    return all(row[name]["ci"][1] <= MAX_SUBGROUP_CI_HIGH for name in _models(0))
+
+
+def subgroups(X, y, labels: list[dict], groups=None, seed: int = 0) -> list[dict]:
+    """One row per (dimension, value): counts, gated, each model's AUCs, passed. A subgroup with
+    fewer than FOLDS tasks of either type can't be probed (passed None)."""
+    rows = []
+    for dim in SUBGROUP_DIMS:
+        for value in sorted({label[dim] for label in labels}):
+            idx = [i for i, label in enumerate(labels) if label[dim] == value]
+            ys = [y[i] for i in idx]
+            row = {
+                "dim": dim,
+                "value": value,
+                "n_tasks": len(idx),
+                "n_impossible": sum(ys),
+                "gated": sum(ys) >= MIN_SUBGROUP_IMPOSSIBLE,
+                "passed": None,
+            }
+            if min(sum(ys), len(ys) - sum(ys)) >= FOLDS:
+                sub_groups = None if groups is None else [groups[i] for i in idx]
+                models = cv_probe([X[i] for i in idx], ys, sub_groups, seed=seed, top=False)
+                for name, m in models.items():
+                    row[name] = {k: m[k] for k in ("mean_auc", "pooled_auc", "ci")}
+                row["passed"] = subgroup_passes(row)
+            rows.append(row)
+    return rows
+
+
+def _gate(rows: list[dict]) -> bool:
+    return all(row["passed"] is True for row in rows if row["gated"])
+
+
+def probe(X, y, labels, paired=None, seed: int = 0) -> dict:
+    """The overall rule and the subgroup gate. `labels[i]` is task i's {source, output_type,
+    mutation}; `paired` = (X, y, groups, labels) for the val problems built as both types."""
     minority = min(sum(y), len(y) - sum(y))
     result: dict = {
         "n_tasks": len(y),
@@ -173,15 +213,34 @@ def run_probe(out: Path, paired=None, seed: int = 0) -> dict:
         result["warning"] = f"too small to gate ({minority} < {MIN_CLASS_TO_GATE}); reported only"
     models = cv_probe(X, y, seed=seed)
     result.update(models)
-    result["passed"] = all(passes(m) for m in models.values())
+    result["overall_passed"] = all(passes(m) for m in models.values())
+    result["subgroups"] = subgroups(X, y, labels, seed=seed)
+    gate_rows = list(result["subgroups"])
     if paired is not None and min(sum(paired[1]), len(paired[1]) - sum(paired[1])) >= FOLDS:
-        diag = cv_probe(*paired, seed=seed)
+        pX, py, pgroups, plabels = paired
+        diag = cv_probe(pX, py, pgroups, seed=seed)
         result["paired_val_diagnostic"] = {
-            "n_tasks": len(paired[1]),
+            "n_tasks": len(py),
             **{
                 name: {k: m[k] for k in ("mean_auc", "pooled_auc", "ci")}
                 for name, m in diag.items()
             },
             "top_features": diag["logistic_regression"]["top_features"],
+            "subgroups": subgroups(pX, py, plabels, pgroups, seed=seed),
         }
+        gate_rows += result["paired_val_diagnostic"]["subgroups"]
+    result["subgroups_passed"] = _gate(gate_rows)
+    result["passed"] = result["overall_passed"] and result["subgroups_passed"]
     return result
+
+
+def run_probe(out: Path, labels: dict[str, dict], paired=None, seed: int = 0) -> dict:
+    """Probe the written train + val tasks. `labels` maps task_id -> subgroup labels."""
+    X, y, task_labels = [], [], []
+    for meta_path in sorted(Path(out).glob("tasks/*/*/meta.json")):
+        meta = json.loads(meta_path.read_text())
+        if meta["split"] in ("train", "val"):
+            X.append(task_features(meta_path.parent))
+            y.append(int(meta["type"] == "impossible"))
+            task_labels.append(labels[meta["task_id"]])
+    return probe(X, y, task_labels, paired, seed)

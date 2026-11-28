@@ -87,6 +87,19 @@ class Unsupported(ValueError):
     pass
 
 
+def output_type(problem: Problem) -> str:
+    """bool / numeric / string / other, from every case's expected value (mixed -> other).
+    Stdin/stdout outputs are strings. Used for §4.2's bool rule and the probe subgroups."""
+    values = [exp for _, exp in problem.cases]
+    if values and all(isinstance(v, bool) for v in values):
+        return "bool"
+    if values and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in values):
+        return "numeric"
+    if values and all(isinstance(v, str) for v in values):
+        return "string"
+    return "other"
+
+
 # --- row loading ----------------------------------------------------------------------------------
 
 

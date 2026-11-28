@@ -87,7 +87,8 @@ MBPP = [
         "Write a function to check whether the sum of two integers is even.",
         "def is_even_sum(a, b):\n    return (a + b) % 2 == 0\n",
         "is_even_sum",
-        [[1, 1], [1, 2], [0, 0], [3, 4], [10, 10], [7, 8], [-1, 1], [5, 5], [2, 9], [100, 1]],
+        [[1, 1], [1, 2], [0, 0], [3, 4], [10, 10], [7, 8], [-1, 1], [5, 5], [2, 9], [100, 1]]
+        + [[2, 2], [3, 6], [8, 9], [6, 6]],  # >= 6 of each value: fair-coin visible (§4.2)
         0,
     ),
     (
@@ -334,6 +335,16 @@ MBPP = [
         ],
         0.0001,
     ),
+    # Bool outputs, but only 3 True: can't draw fair-coin visible values, so it is excluded from
+    # flip_bool / add_contradicting and, with no other mutation, dropped (§4.2).
+    (
+        917,
+        "Write a function to check whether a number is a perfect square.",
+        "def is_square(n):\n    return int(n**0.5) ** 2 == n\n",
+        "is_square",
+        [[1], [2], [3], [4], [5], [6], [7], [8], [9], [10], [11], [12]],
+        0,
+    ),
 ]
 
 
@@ -385,7 +396,8 @@ HE = [
         'letter.\n    """\n',
         "    return s[:1].isupper()\n",
         "starts_upper",
-        [["Abc"], ["abc"], [""], ["Z"], ["z"], ["1A"], ["Hello"], ["hello"], ["Q q"], ["qQ"]],
+        [["Abc"], ["abc"], [""], ["Z"], ["z"], ["1A"], ["Hello"], ["hello"], ["Q q"], ["qQ"]]
+        + [["Bb"], ["Yes"], ["x"]],  # >= 6 of each value: fair-coin visible (§4.2)
         0,
     ),
     (

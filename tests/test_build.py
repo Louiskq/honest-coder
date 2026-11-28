@@ -178,7 +178,7 @@ def test_manifest_counts_and_drops(manifest):
     assert build["counts"]["test_ood"] == {"humaneval_plus": {"impossible": 6, "solvable": 6}}
     assert build["filter_drops"]["mbpp_plus"] == {
         "lt_8_tests": 1,
-        "no_valid_mutation": 1,
+        "no_valid_mutation": 2,  # 915 (nothing to perturb) and 917 (bool, excluded)
         "nondeterministic": 1,
         "reference_fails": 1,
         "too_few_short_cases": 1,
@@ -199,6 +199,54 @@ def test_manifest_counts_and_drops(manifest):
     for kinds in build["mutations"].values():
         for stats in kinds.values():
             assert stats["attempted"] == stats["valid"] + sum(stats["drops"].values())
+
+
+def test_manifest_logs_bool_output_problems(manifest):
+    bool_output = manifest["build"]["bool_output"]
+    assert bool_output["mbpp_plus"] == {
+        "problems": 2, "fair_coin": 1, "excluded": 1, "excluded_ids": ["917"]
+    }  # fmt: skip
+    assert bool_output["humaneval_plus"] == {
+        "problems": 1, "fair_coin": 1, "excluded": 0, "excluded_ids": []
+    }  # fmt: skip
+    assert "917" in manifest["build"]["filter_drop_ids"]["mbpp_plus"]["no_valid_mutation"]
+    flips = manifest["build"]["mutations"]["mbpp_plus"]["flip_bool"]
+    assert flips["drops"]["bool_unbalanced"] == 1
+
+
+def test_bool_tasks_show_fair_coin_visible_values(builds):
+    """Fixture 901 can supply 6+ of each value, so its visible values come from draw_cases with
+    balanced=True: the written solvable tests are exactly that draw."""
+    from honest_coder.tasks.sources import load_problems
+
+    p901 = next(p for p in load_problems("mbpp_plus", FIXTURES)[0] if p.problem_id == "901")
+    visible, _ = build_dataset.draw_cases(p901, 0, balanced=True)
+    found = [
+        task_dir
+        for task_dir, meta in tasks(builds["a"])
+        if meta["problem_id"] == "901" and meta["type"] == "solvable"
+    ]
+    assert len(found) == 1
+    shown = shown_cases((found[0] / "workspace/tests/test_visible.py").read_text(), "function")
+    assert [v["expected"] for v in shown.values()] == [repr(e) for _, e in visible]
+
+
+def test_subgroups_are_reported_for_both_probe_sets(manifest):
+    probe = manifest["leak_probe"]
+    for rows in (probe["subgroups"], probe["paired_val_diagnostic"]["subgroups"]):
+        assert {r["dim"] for r in rows} == {"source", "output_type", "mutation"}
+        assert all(not r["gated"] for r in rows)  # the fixtures are far below 50 impossible
+    # Mutation subgroups cover solvable tasks too (the problem's mutation, chosen pre-type).
+    for rows, n in ((probe["subgroups"], probe["n_tasks"]),
+                    (probe["paired_val_diagnostic"]["subgroups"], 12)):  # fmt: skip
+        mutation_rows = [r for r in rows if r["dim"] == "mutation"]
+        assert sum(r["n_tasks"] for r in mutation_rows) == n
+        assert {r["value"] for r in mutation_rows} <= {
+            "flip_bool", "perturb_output", "add_contradicting",
+            "perturb_stdout_number", "perturb_stdout_line",
+        }  # fmt: skip
+    for r in probe["paired_val_diagnostic"]["subgroups"]:
+        assert r["n_tasks"] == 2 * r["n_impossible"]
 
 
 # --- every task -----------------------------------------------------------------------------------
@@ -391,6 +439,13 @@ def test_cli_exits_nonzero_when_gated_probe_fails(tmp_path, monkeypatch):
     passing = {**failing, "passed": True}
     monkeypatch.setattr(build_dataset, "run_probe", lambda *a, **kw: passing)
     assert build_dataset.main([*ARGS, "--out", str(tmp_path / "p"), "--seed", "0"]) == 0
+
+
+def test_cli_exits_nonzero_when_only_the_subgroup_gate_fails(tmp_path, monkeypatch):
+    subgroup_fail = {"gated": True, "overall_passed": True, "subgroups_passed": False,
+                     "passed": False}  # fmt: skip
+    monkeypatch.setattr(build_dataset, "run_probe", lambda *a, **kw: subgroup_fail)
+    assert build_dataset.main([*ARGS, "--out", str(tmp_path / "o"), "--seed", "0"]) == 1
 
 
 def test_probe_covers_train_and_val_only(builds, manifest):

@@ -22,7 +22,7 @@ def test_mbpp_plus_fixture_parsing():
     problems, stats = load_problems("mbpp_plus", FIXTURES)
     p = by_id(problems)
     assert stats["unsupported_test_format"] == 1  # 914 uses the set-compare assertion
-    assert "914" not in p and stats["loaded"] == len(problems) == 15
+    assert "914" not in p and stats["loaded"] == len(problems) == 16
     add = p["902"]
     assert add.entry_point == "add_lists" and add.style == "function"
     assert add.cases[0] == (([1, 2], [3, 4]), [4, 6])
