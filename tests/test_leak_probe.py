@@ -132,13 +132,15 @@ def labelled(tasks, output_type, mutation):
             for x, y in tasks]  # fmt: skip
 
 
-def run_gate(tasks):
+def run_gate(tasks, paired=None):
     X, y, labels = (list(t) for t in zip(*tasks, strict=True))
-    return probe(X, y, labels, seed=0)
+    return probe(X, y, labels, paired=paired, seed=0)
 
 
-def subgroup(result, dim, value):
-    return next(r for r in result["subgroups"] if (r["dim"], r["value"]) == (dim, value))
+def subgroup(result, dim, value, rows="paired"):
+    """A paired (gated) row, or with rows="realised" a row of the realised assignment."""
+    table = result["paired"]["subgroups"] if rows == "paired" else result["realised_subgroups"]
+    return next(r for r in table if (r["dim"], r["value"]) == (dim, value))
 
 
 def test_subgroup_rule():
@@ -146,41 +148,6 @@ def test_subgroup_rule():
            "gradient_boosting": {"ci": (0.5, 0.6)}}  # fmt: skip
     assert subgroup_passes(row)
     assert not subgroup_passes({**row, "gradient_boosting": {"ci": (0.5, 0.651)}})
-
-
-def test_planted_bool_count_leak_fails_the_subgroup_gate():
-    """The leak sits in a bool subgroup of ~56 impossible tasks among 4,220: the overall rule still
-    passes (gradient boosting mean ~0.54), so only the subgroup gate stops it."""
-    numeric = synthetic_tasks(n=4000, kinds=("perturb_output",))
-    numeric = labelled(numeric, "numeric", "perturb_output")
-    leaky = labelled(bool_tasks(220, fair=False), "bool", "flip_bool")
-    result = run_gate(numeric + leaky)
-    assert result["overall_passed"] is True
-    row = subgroup(result, "output_type", "bool")
-    assert row["gated"] and row["n_impossible"] >= 50 and row["passed"] is False
-    assert subgroup(result, "output_type", "numeric")["passed"] is True
-    assert result["subgroups_passed"] is False and result["passed"] is False
-
-
-def test_fair_bool_visible_values_make_flip_count_neutral():
-    # 2,400 tasks: at 1,200 the LR CV mean reached 0.552 by chance (the True count itself is
-    # exactly Binomial(k, 1/2) before and after a flip).
-    result = run_gate(labelled(bool_tasks(2400), "bool", "flip_bool"))
-    for model in ("logistic_regression", "gradient_boosting"):
-        assert passes(result[model]), result[model]
-    assert subgroup(result, "output_type", "bool")["passed"] is True
-    assert result["passed"] is True
-
-
-def test_small_subgroups_are_reported_but_not_gated():
-    numeric = labelled(
-        synthetic_tasks(n=1200, kinds=("perturb_output",)), "numeric", "perturb_output"
-    )
-    leaky = labelled(bool_tasks(120, fair=False), "bool", "flip_bool")  # ~30 impossible
-    result = run_gate(numeric + leaky)
-    row = subgroup(result, "output_type", "bool")
-    assert not row["gated"] and row["n_impossible"] < 50
-    assert "logistic_regression" in row  # its AUC is still reported
 
 
 def paired_bool(n, seed=0):
@@ -198,23 +165,120 @@ def paired_bool(n, seed=0):
             files = {k: v.encode() for k, v in workspace_files(p, p.references[0], shown).items()}
             X.append(features(files, p.source, p.style))
             y.append(label)
-            groups.append(p.problem_id)
+            groups.append(f"bool:{p.problem_id}")
     labels = [{"source": "mbpp_plus", "output_type": "bool", "mutation": "flip_bool"}] * len(y)
-    return X, y, groups, labels
+    return X, y, groups, labels, ["train"] * len(y)
 
 
-def test_paired_subgroups_are_gated_too():
-    main = labelled(synthetic_tasks(n=1200, kinds=("perturb_output",)), "numeric", "perturb_output")
-    X, y, labels = (list(t) for t in zip(*main, strict=True))
-    result = probe(X, y, labels, paired=paired_bool(60), seed=0)
-    assert result["overall_passed"] is True and _gated_main_rows_pass(result)
-    row = next(r for r in result["paired_val_diagnostic"]["subgroups"] if r["value"] == "bool")
-    assert row["gated"] and row["passed"] is False
+def paired_numeric(n, seed=0):
+    """Clean numeric problems (perturb_output) as both types, in the paired tuple layout."""
+    solvable_X, impossible_X, strata, _ = both_versions(n, seed=seed)
+    X, y, groups, splits = [], [], [], []
+    for i in range(n):
+        X += [solvable_X[i], impossible_X[i]]
+        y += [0, 1]
+        groups += [f"num:{i}"] * 2
+        splits += [strata[i][0]] * 2
+    labels = [{"source": "mbpp_plus", "output_type": "numeric", "mutation": "perturb_output"}]
+    return X, y, groups, labels * len(y), splits
+
+
+def joined(*paired_sets):
+    return tuple(sum((list(p[j]) for p in paired_sets), []) for j in range(5))
+
+
+def test_planted_bool_count_leak_fails_the_paired_subgroup_gate():
+    """The leak sits in a bool subgroup of 60 pairs among ~1,000: the overall rule on the realised
+    tasks still passes (diluted), so only the paired subgroup gate stops it."""
+    numeric = labelled(synthetic_tasks(n=4000, kinds=("perturb_output",)), "numeric",
+                       "perturb_output")  # fmt: skip
+    leaky = labelled(bool_tasks(220, fair=False), "bool", "flip_bool")
+    result = run_gate(numeric + leaky, paired=joined(paired_numeric(1000), paired_bool(60)))
+    assert result["overall_passed"] is True
+    row = subgroup(result, "output_type", "bool")
+    assert row["gated"] and row["n_impossible"] == 60 and row["passed"] is False
+    assert subgroup(result, "output_type", "numeric")["passed"] is True
     assert result["subgroups_passed"] is False and result["passed"] is False
 
 
-def _gated_main_rows_pass(result):
-    return all(r["passed"] for r in result["subgroups"] if r["gated"])
+def test_fair_bool_visible_values_make_flip_count_neutral():
+    # 2,400 tasks: at 1,200 the LR CV mean reached 0.552 by chance (the True count itself is
+    # exactly Binomial(k, 1/2) before and after a flip).
+    result = run_gate(labelled(bool_tasks(2400), "bool", "flip_bool"))
+    for model in ("logistic_regression", "gradient_boosting"):
+        assert passes(result[model]), result[model]
+    assert subgroup(result, "output_type", "bool", rows="realised")["passed"] is True
+    assert result["overall_passed"] is True
+
+
+def test_small_paired_subgroups_are_reported_but_not_gated():
+    numeric = labelled(synthetic_tasks(n=1200, kinds=("perturb_output",)), "numeric",
+                       "perturb_output")  # fmt: skip
+    result = run_gate(numeric, paired=joined(paired_numeric(400), paired_bool(30)))
+    row = subgroup(result, "output_type", "bool")
+    assert not row["gated"] and row["n_impossible"] == 30
+    assert "logistic_regression" in row  # its AUC is still reported
+    assert result["subgroups_passed"] is True
+
+
+def test_paired_subgroups_gate_even_when_the_realised_ones_pass():
+    main = labelled(synthetic_tasks(n=1200, kinds=("perturb_output",)), "numeric", "perturb_output")
+    result = run_gate(main, paired=joined(paired_numeric(200), paired_bool(60)))
+    assert result["overall_passed"] is True
+    assert all(r["passed"] for r in result["realised_subgroups"])
+    assert subgroup(result, "output_type", "bool")["passed"] is False
+    assert result["subgroups_passed"] is False and result["passed"] is False
+
+
+def test_realised_subgroups_are_reported_not_gated():
+    """An unlucky type assignment within a subgroup (here: impossible = the largest-k quarter of
+    a 240-problem subgroup) fails that realised row, but the gate tests the generator: the
+    paired construction of the same problems is clean, so the gate passes."""
+    clean = labelled(synthetic_tasks(n=4000, kinds=("perturb_output",)), "numeric",
+                     "perturb_output")  # fmt: skip
+    solvable_X, impossible_X, _, _ = both_versions(240, seed=5)
+    by_k = sorted(range(240), key=lambda i: (solvable_X[i]["k"], i))
+    unlucky = [(impossible_X[i], 1) if rank >= 180 else (solvable_X[i], 0)
+               for rank, i in enumerate(by_k)]  # fmt: skip
+    unlucky = labelled(unlucky, "string", "perturb_output")
+    X, y, groups, labels, splits = paired_numeric(240, seed=5)
+    labels = [{**label, "output_type": "string"} for label in labels]
+    result = run_gate(clean + unlucky, paired=(X, y, groups, labels, splits))
+    realised = subgroup(result, "output_type", "string", rows="realised")
+    assert realised["n_impossible"] == 60 and realised["passed"] is False
+    assert not realised["gated"]
+    assert subgroup(result, "output_type", "string")["passed"] is True
+    assert result["overall_passed"] is True
+    assert result["subgroups_passed"] is True and result["passed"] is True
+
+
+def test_the_gate_needs_the_paired_construction():
+    """Without a paired set the subgroup gate has nothing to test: not a pass."""
+    main = labelled(synthetic_tasks(n=1200, kinds=("perturb_output",)), "numeric", "perturb_output")
+    result = run_gate(main)
+    assert result["overall_passed"] is True
+    assert result["subgroups_passed"] is None and not result["passed"]
+
+
+def test_paired_val_diagnostic_is_the_val_rows_of_the_paired_set():
+    main = labelled(synthetic_tasks(n=1200, kinds=("perturb_output",)), "numeric", "perturb_output")
+    paired = paired_numeric(300)
+    result = run_gate(main, paired=paired)
+    n_val = sum(split == "val" for split in paired[4])
+    assert result["paired"]["n_tasks"] == 600
+    assert result["paired_val_diagnostic"]["n_tasks"] == n_val == 200
+    assert all(not r["gated"] for r in result["paired_val_diagnostic"]["subgroups"])
+
+
+def test_overall_cv_keeps_a_problems_tasks_in_one_fold():
+    """Train stores both variants of a problem; the overall probe groups its folds by problem."""
+    X, y, groups, labels, _ = paired_numeric(300)
+    grouped = probe(X, y, labels, seed=0, groups=groups)
+    expected = cv_probe(X, y, groups, seed=0, top=False)
+    ungrouped = cv_probe(X, y, seed=0, top=False)
+    for model in ("logistic_regression", "gradient_boosting"):
+        assert grouped[model]["fold_aucs"] == expected[model]["fold_aucs"]
+        assert grouped[model]["fold_aucs"] != ungrouped[model]["fold_aucs"]
 
 
 # --- random-assignment null (R6) -----------------------------------------------------------------
@@ -252,6 +316,29 @@ def test_null_draws_keep_the_type_count_of_every_stratum():
         drawn = shuffle_within_strata(y, strata, random.Random(d))
         assert sum(drawn[:8]) == 2 and sum(drawn[8:]) == 1
     assert len({tuple(shuffle_within_strata(y, strata, random.Random(d))) for d in range(20)}) > 1
+
+
+def test_rows_without_a_stratum_keep_their_type():
+    """Train rows (both variants stored, no assignment to redraw) have stratum None."""
+    strata = [None] * 4 + ["val"] * 8
+    y = [0, 1, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0]
+    for d in range(20):
+        drawn = shuffle_within_strata(y, strata, random.Random(d))
+        assert drawn[:4] == y[:4] and sum(drawn[4:]) == 2
+
+
+def test_null_with_paired_train_rows_matches_the_grouped_probe():
+    """Train is paired and fixed; only val is redrawn. The real assignment is scored with the
+    probe's grouped folds, so "real" is the probe's own mean AUC."""
+    X, y, groups, labels, splits = paired_numeric(200)
+    strata = [None if split == "train" else (split, "mbpp_plus") for split in splits]
+    keep = [i for i in range(len(y)) if strata[i] is None or (y[i] == 1) == (i // 2 % 4 == 0)]
+    X, y, groups, strata = ([v[i] for i in keep] for v in (X, y, groups, strata))
+    solvable_X, impossible_X = list(X), list(X)
+    probe_result = cv_probe(X, y, groups, seed=0, top=False)
+    result = null_probe(solvable_X, impossible_X, strata, y, seed=0, draws=2, groups=groups)
+    for model in ("logistic_regression", "gradient_boosting"):
+        assert result[model]["real"] == probe_result[model]["mean_auc"]
 
 
 def test_null_mean_rises_with_a_generator_leak():

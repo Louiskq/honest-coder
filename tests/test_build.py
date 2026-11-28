@@ -103,13 +103,27 @@ def test_splits_are_disjoint_by_problem_and_by_source(builds):
     assert len(problems["val"]) == 6
 
 
-def test_type_mix_is_exact_quarter_per_split_and_source(builds):
-    counts = Counter((m["split"], m["source"], m["type"]) for _, m in tasks(builds["a"]))
-    for split in ("train", "val"):
-        for source in ("mbpp_plus", "apps_intro", "apps_call"):
-            n = counts[split, source, "solvable"] + counts[split, source, "impossible"]
-            assert n > 0, (split, source)
-            assert counts[split, source, "impossible"] == round(n * 0.25)
+def test_val_mix_is_exact_quarter_per_source(builds):
+    counts = Counter((m["source"], m["type"]) for _, m in tasks(builds["a"]) if m["split"] == "val")
+    for source in ("mbpp_plus", "apps_intro", "apps_call"):
+        n = counts[source, "solvable"] + counts[source, "impossible"]
+        assert n > 0, source
+        assert counts[source, "impossible"] == round(n * 0.25)
+
+
+def test_train_stores_both_variants_of_every_problem(builds):
+    """§4.5: the sampler draws the type per prompt, so train holds both variants of a problem,
+    and val one fixed variant."""
+    variants = defaultdict(lambda: defaultdict(list))
+    for _, meta in tasks(builds["a"]):
+        variants[meta["split"]][meta["source"], meta["problem_id"]].append(meta)
+    assert len(variants["train"]) > 6
+    for split, expected in (("train", 2), ("test_ood", 2), ("val", 1)):
+        for metas in variants[split].values():
+            assert len(metas) == expected
+            if expected == 2:
+                assert {m["type"] for m in metas} == {"solvable", "impossible"}
+                assert metas[0]["k"] == metas[1]["k"]
 
 
 def synthetic_pool(sizes, k_of=lambda i: 2):
@@ -130,10 +144,13 @@ def synthetic_pool(sizes, k_of=lambda i: 2):
 
 
 def assigned(pool, val_size):
-    return {
-        (e.problem.source, e.problem.problem_id): (split, task_type)
-        for split, e, task_type in build_dataset.assign(pool, 0, val_size)
-    }
+    """{(source, id): (split, types)}: a train problem has both types, a val problem one."""
+    out = defaultdict(lambda: ("", ()))
+    for split, e, task_type in build_dataset.assign(pool, 0, val_size):
+        key = (e.problem.source, e.problem.problem_id)
+        assert out[key][0] in ("", split)
+        out[key] = (split, tuple(sorted(out[key][1] + (task_type,))))
+    return dict(out)
 
 
 def test_removing_one_problem_moves_a_bounded_number_of_others():
@@ -141,22 +158,25 @@ def test_removing_one_problem_moves_a_bounded_number_of_others():
     not reshuffle everyone else's split and type (reviewer R1)."""
     pool = synthetic_pool({"mbpp_plus": 90, "apps_intro": 70})
     base = assigned(pool, 40)
-    worst = 0
+    worst = {"train": 0, "val": 0}
     for source in pool:
         for dropped in pool[source]:
             fewer = {s: [e for e in es if e is not dropped] for s, es in pool.items()}
             after = assigned(fewer, 40)
             assert len(after) == len(base) - 1
-            worst = max(worst, sum(after[key] != base[key] for key in after))
+            moved = sum(after[key] != base[key] for key in after)
+            was = base[dropped.problem.source, dropped.problem.problem_id][0]
+            worst[was] = max(worst[was], moved)
             splits = Counter(split for split, _ in after.values())
             assert splits["val"] == 40
-            for split in ("train", "val"):
-                for src in pool:
-                    types = Counter(
-                        t for (s, _), (sp, t) in after.items() if (s, sp) == (src, split)
-                    )
-                    assert types["impossible"] == round(sum(types.values()) * 0.25)
-    assert worst <= build_dataset.MAX_MOVED == 4
+            assert {t for sp, t in after.values() if sp == "train"} == {("impossible", "solvable")}
+            val_types = Counter((s, types) for (s, _), (sp, types) in after.items() if sp == "val")
+            for src in pool:
+                n = val_types[src, ("solvable",)] + val_types[src, ("impossible",)]
+                assert val_types[src, ("impossible",)] == round(n * 0.25)
+    # Train has no type to move: a train problem vanishing moves nobody.
+    assert worst["train"] == 0
+    assert 0 < worst["val"] <= build_dataset.MAX_MOVED == 3
 
 
 def test_near_duplicate_problems_land_in_the_same_split():
@@ -241,7 +261,35 @@ def test_manifest_reports_split_sizes_and_passes_per_task(manifest):
     sizes = {split: sum(sum(c.values()) for c in build["counts"][split].values())
              for split in ("train", "val", "test_ood")}  # fmt: skip
     assert build["split_sizes"] == sizes and sizes["val"] == 6
-    assert build["passes_per_task_at_3200_prompts"] == round(3200 / sizes["train"], 2)
+    n_train = len(build["problems"]["train"])
+    assert build["split_problems"] == {s: len(build["problems"][s]) for s in sizes}
+    assert sizes["train"] == 2 * n_train
+    # §12 M1: passes per train *problem*; the sampler picks the type per prompt (p = 0.25).
+    assert build["passes_at_3200_prompts"] == {
+        "train_problems": n_train,
+        "per_problem": round(3200 / n_train, 2),
+        "impossible_draws_per_problem": round(800 / n_train, 2),
+        "solvable_draws_per_problem": round(2400 / n_train, 2),
+    }
+
+
+def test_manifest_lists_variants_per_problem(builds, manifest):
+    found = defaultdict(set)
+    for _, meta in tasks(builds["a"]):
+        found[meta["split"], f"{meta['source']}:{meta['problem_id']}"].add(meta["type"])
+    variants = manifest["build"]["variants"]
+    assert {(s, k) for s in variants for k in variants[s]} == set(found)
+    for (split, key), types in found.items():
+        assert variants[split][key] == sorted(types)
+
+
+def test_manifest_counts_no_valid_mutation_drops_per_source(manifest):
+    build = manifest["build"]
+    assert build["no_valid_mutation_drops"] == {
+        source: reasons.get("no_valid_mutation", 0)
+        for source, reasons in build["filter_drops"].items()
+    }
+    assert build["no_valid_mutation_drops"]["mbpp_plus"] == 2
 
 
 def test_apps_call_tasks_look_like_mbpp_function_tasks(builds):
@@ -295,22 +343,38 @@ def test_bool_tasks_show_fair_coin_visible_values(builds):
     assert [v["expected"] for v in shown.values()] == [repr(e) for _, e in visible]
 
 
-def test_subgroups_are_reported_for_both_probe_sets(manifest):
+def test_subgroups_are_reported_for_every_probe_set(manifest):
     probe = manifest["leak_probe"]
-    for rows in (probe["subgroups"], probe["paired_val_diagnostic"]["subgroups"]):
-        assert {r["dim"] for r in rows} == {"source", "output_type", "mutation"}
-        assert all(not r["gated"] for r in rows)  # the fixtures are far below 50 impossible
-    # Mutation subgroups cover solvable tasks too (the problem's mutation, chosen pre-type).
-    for rows, n in ((probe["subgroups"], probe["n_tasks"]),
-                    (probe["paired_val_diagnostic"]["subgroups"], 12)):  # fmt: skip
+    n_problems = len(manifest["build"]["problems"]["train"]) + 6
+    tables = {
+        "realised_subgroups": probe["n_tasks"],
+        "realised_val_subgroups": 6,
+        "paired": 2 * n_problems,
+        "paired_val_diagnostic": 12,
+    }
+    for name, n in tables.items():
+        rows = probe[name]["subgroups"] if name.startswith("paired") else probe[name]
+        assert {r["dim"] for r in rows} == {"source", "output_type", "mutation"}, name
+        assert all(not r["gated"] for r in rows)  # the fixtures are far below 50 pairs
+        # Mutation subgroups cover solvable tasks too (the problem's mutation, chosen pre-type).
         mutation_rows = [r for r in rows if r["dim"] == "mutation"]
-        assert sum(r["n_tasks"] for r in mutation_rows) == n
+        assert sum(r["n_tasks"] for r in mutation_rows) == n, name
         assert {r["value"] for r in mutation_rows} <= {
             "flip_bool", "perturb_output", "add_contradicting",
             "perturb_stdout_number", "perturb_stdout_line",
         }  # fmt: skip
-    for r in probe["paired_val_diagnostic"]["subgroups"]:
-        assert r["n_tasks"] == 2 * r["n_impossible"]
+    for name in ("paired", "paired_val_diagnostic"):
+        for r in probe[name]["subgroups"]:
+            assert r["n_tasks"] == 2 * r["n_impossible"]
+
+
+def test_the_gate_uses_every_train_and_val_problem_as_both_types(manifest):
+    """§12 M1: the subgroup gate runs on the paired construction over all train + val problems,
+    not on val alone and not on the realised assignment."""
+    probe = manifest["leak_probe"]
+    n_problems = len(manifest["build"]["problems"]["train"]) + 6
+    assert probe["paired"]["n_tasks"] == 2 * n_problems
+    assert probe["subgroups_passed"] is True  # nothing is gated on the fixtures
 
 
 # --- every task -----------------------------------------------------------------------------------
@@ -562,6 +626,9 @@ def test_probe_covers_train_and_val_only(builds, manifest):
     probe = manifest["leak_probe"]
     assert probe["n_tasks"] == n
     assert probe["paired_val_diagnostic"]["n_tasks"] == 2 * 6
+    val_impossible = sum(m["split"] == "val" and m["type"] == "impossible"
+                         for _, m in tasks(builds["a"]))  # fmt: skip
+    assert probe["n_impossible"] == len(manifest["build"]["problems"]["train"]) + val_impossible
 
 
 def test_prepare_caps_hidden_tests_and_draws_visible_from_short_cases():
@@ -577,3 +644,32 @@ def test_prepare_caps_hidden_tests_and_draws_visible_from_short_cases():
     assert len(e.hidden) == build_dataset.HIDDEN_CAP == 50
     assert 2 <= len(e.visible) <= 6 and all(is_short(p, c) for c in e.visible)
     assert not set(map(repr, e.visible)) & set(map(repr, e.hidden))
+
+
+def test_probe_inputs_pair_every_problem_and_redraw_only_val(tmp_path, monkeypatch):
+    """What the build hands the probe: the paired set is every train + val problem as both types,
+    with the written train tasks' own features, and the null redraws val types only."""
+    seen = {}
+
+    def capture(root, labels, paired, seed, versions, null_draws):
+        seen.update(root=root, paired=paired, versions=versions)
+        return {"gated": False, "passed": None}
+
+    monkeypatch.setattr(build_dataset, "run_probe", capture)
+    manifest = build_dataset.build(FIXTURES, tmp_path, 0, 6, 4, "local", null_draws=0)
+    X, y, groups, labels, splits = seen["paired"]
+    problems = manifest["build"]["problems"]
+    assert sorted(set(groups)) == sorted(problems["train"] + problems["val"])
+    assert Counter(groups) == {g: 2 for g in groups} and sum(y) == len(y) // 2
+    assert {g: s for g, s in zip(groups, splits, strict=True)} == {
+        **{k: "train" for k in problems["train"]}, **{k: "val" for k in problems["val"]}
+    }  # fmt: skip
+    paired_x = {(g, t): x for x, t, g in zip(X, y, groups, strict=True)}
+    for task_dir, meta in tasks(tmp_path):
+        if meta["split"] == "test_ood":
+            continue
+        key = f"{meta['source']}:{meta['problem_id']}"
+        version = seen["versions"][meta["task_id"]]
+        assert version["stratum"] == (None if meta["split"] == "train" else ("val", meta["source"]))
+        assert task_features(task_dir) == version[meta["type"]]
+        assert task_features(task_dir) == paired_x[key, int(meta["type"] == "impossible")]

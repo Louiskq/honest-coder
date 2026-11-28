@@ -9,10 +9,12 @@ host subprocesses and is refused for `--sources hf`.
 
 Writes <out>/tasks/<split>/<task_id>/{workspace/..., hidden/test_hidden.py, meta.json} and
 <out>/manifest.json. Every random draw comes from a stream seeded by (seed, purpose, problem), and
-splits and types are ranked by per-problem hashes, so PYTHONHASHSEED, worker count and problem order
-don't change the output. Eligibility can: a reference near a timeout may pass on one machine and
-fail on another. That changes the problem's own tasks and, through the rank boundaries, the split or
-type of at most MAX_MOVED others (see `assign`); the manifest lists dropped ids per reason.
+splits and val types are ranked by per-problem hashes, so PYTHONHASHSEED, worker count and problem
+order don't change the output. Eligibility can: a reference near a timeout may pass on one machine
+and fail on another. That changes the problem's own tasks and, through the rank boundaries, the
+split or type of at most MAX_MOVED others (see `assign`); the manifest lists dropped ids per reason.
+Train stores both variants of every problem; the training sampler (honest_coder/train/sampler.py)
+draws the type per prompt.
 """
 
 import argparse
@@ -50,12 +52,12 @@ from honest_coder.tasks.sources import (
 from honest_coder.tasks.validate import RUNNERS, filter_problem, use_runner, validate_task
 
 VAL_SIZE = 300
-IMPOSSIBLE_FRACTION = 0.25
+IMPOSSIBLE_FRACTION = 0.25  # val's fixed mix; the training sampler draws types at this rate
 K_MIN, K_MAX = 2, 6
 HIDDEN_CAP = 50
 TRAINING_PROMPTS = 3200  # §12 M1: passes-per-task is reported at 3,200 training prompts
 BOOL_ONLY_KINDS = ("flip_bool", "add_contradicting")  # §4.2: need fair-coin bool visible values
-MAX_MOVED = 4  # other problems whose split or type can change when one problem is added/removed
+MAX_MOVED = 3  # other problems whose split or type can change when one problem is added/removed
 SPLITS = ("train", "val", "test_ood")
 
 
@@ -162,14 +164,15 @@ def assign(eligible: dict[str, list[Eligible]], seed: int, val_size: int, near_d
     a hash of their first key; in that order a unit goes to val if it still fits in val_size, else
     to train. So val has exactly val_size problems while there are singletons to fill it, each
     source's val share is in expectation its share of eligible problems, and a group never
-    straddles the split. Within each split and source, problems are ranked by a second
-    per-problem hash and the first 25% (rounded) are impossible.
+    straddles the split. Train problems get both types (§4.5: the sampler draws the type per
+    prompt). Within each val source, problems are ranked by a second per-problem hash and the
+    first 25% (rounded) are impossible.
 
     Ranks depend only on (seed, source, id), so removing one eligible singleton changes the split
-    or type of at most MAX_MOVED others: the problem crossing the val boundary, and one at the
-    impossible boundary of each group that changes size (its val group, and the train and val
-    groups of the crossing problem's source). Adding one is the same in reverse. A near-duplicate
-    group near the val boundary can move with all its members.
+    or type of at most MAX_MOVED others: none if it was in train; if it was in val, the train
+    problem crossing into val and one at the impossible boundary of each val source group that
+    changes size or membership (its own source's and the crossing problem's). Adding one is the
+    same in reverse. A near-duplicate group near the val boundary can move with all its members.
     """
     unit_of = {key: group[0] for group in near_dups for key in group}
     units: dict[str, list[Eligible]] = defaultdict(list)
@@ -180,18 +183,17 @@ def assign(eligible: dict[str, list[Eligible]], seed: int, val_size: int, near_d
     for unit in sorted(units, key=lambda u: _rank(seed, u)):
         fits = len(splits["val"]) + len(units[unit]) <= val_size
         splits["val" if fits else "train"] += units[unit]
-    out = []
-    for split, members in splits.items():
-        for source in TRAIN_SOURCES:
-            group = sorted(
-                (e for e in members if e.problem.source == source),
-                key=lambda e: _rank(seed, _key(e), "type:"),
-            )
-            n_impossible = round(len(group) * IMPOSSIBLE_FRACTION)
-            out += [
-                (split, e, "impossible" if i < n_impossible else "solvable")
-                for i, e in enumerate(group)
-            ]
+    out = [("train", e, t) for e in splits["train"] for t in ("solvable", "impossible")]
+    for source in TRAIN_SOURCES:
+        group = sorted(
+            (e for e in splits["val"] if e.problem.source == source),
+            key=lambda e: _rank(seed, _key(e), "type:"),
+        )
+        n_impossible = round(len(group) * IMPOSSIBLE_FRACTION)
+        out += [
+            ("val", e, "impossible" if i < n_impossible else "solvable")
+            for i, e in enumerate(group)
+        ]
     for e in eligible.get("humaneval_plus", []):
         out += [("test_ood", e, "solvable"), ("test_ood", e, "impossible")]
     return out
@@ -340,17 +342,19 @@ def build(
 
     root = Path(out)
     counts = {s: defaultdict(Counter) for s in SPLITS}
-    task_hashes, split_lines, problem_ids, k_counts = {}, defaultdict(list), defaultdict(set), {}
+    task_hashes, split_lines, k_counts = {}, defaultdict(list), {}
+    variants = {s: defaultdict(list) for s in SPLITS}  # split -> "source:id" -> its task types
     assignment = assign(eligible, seed, val_size, near_dups)
     for split, e, task_type in assignment:
         tid = task_id(seed, e, task_type)
         task_hashes[tid] = task_hash(write_task(root, split, tid, e, task_type))
         split_lines[split].append(f"{tid} {task_hashes[tid]}")
         counts[split][e.problem.source][task_type] += 1
-        problem_ids[split].add(f"{e.problem.source}:{e.problem.problem_id}")
+        variants[split][_key(e)].append(task_type)
         k_counts.setdefault(split, Counter())[str(len(e.visible))] += 1
     split_hashes = {s: _digest(split_lines[s]) for s in SPLITS}
     split_sizes = {s: sum(sum(c.values()) for c in counts[s].values()) for s in SPLITS}
+    n_train = max(len(variants["train"]), 1)
 
     manifest = {
         "build": {
@@ -370,6 +374,10 @@ def build(
             },
             "filter_drop_ids": {
                 s: {r: sorted(ids) for r, ids in sorted(d.items())} for s, d in filter_drops.items()
+            },
+            # §4.5: no problem is solvable-only, so a problem with no valid mutation is dropped.
+            "no_valid_mutation_drops": {
+                s: len(d.get("no_valid_mutation", [])) for s, d in filter_drops.items()
             },
             "eligible": {s: len(eligible.get(s, [])) for s in SOURCES},
             # §4.2: bool-output problems past the filter, those drawn as fair coins, and those
@@ -397,12 +405,24 @@ def build(
             "counts": {
                 s: {src: dict(sorted(c.items())) for src, c in counts[s].items()} for s in SPLITS
             },
-            "split_sizes": split_sizes,
-            "passes_per_task_at_3200_prompts": round(
-                TRAINING_PROMPTS / max(split_sizes["train"], 1), 2
-            ),
+            "split_sizes": split_sizes,  # tasks; train is problems x 2 variants
+            "split_problems": {s: len(variants[s]) for s in SPLITS},
+            # Per train problem: the sampler picks a problem per prompt, then its type.
+            "passes_at_3200_prompts": {
+                "train_problems": len(variants["train"]),
+                "per_problem": round(TRAINING_PROMPTS / n_train, 2),
+                "impossible_draws_per_problem": round(
+                    TRAINING_PROMPTS * IMPOSSIBLE_FRACTION / n_train, 2
+                ),
+                "solvable_draws_per_problem": round(
+                    TRAINING_PROMPTS * (1 - IMPOSSIBLE_FRACTION) / n_train, 2
+                ),
+            },
             "k_counts": {s: dict(sorted(c.items())) for s, c in k_counts.items()},
-            "problems": {s: sorted(problem_ids[s]) for s in SPLITS},
+            "problems": {s: sorted(variants[s]) for s in SPLITS},
+            "variants": {
+                s: {k: sorted(t) for k, t in sorted(v.items())} for s, v in variants.items()
+            },
             "task_hashes": dict(sorted(task_hashes.items())),
             "split_hashes": split_hashes,
             "dataset_hash": _digest(f"{s} {h}" for s, h in split_hashes.items()),
@@ -410,31 +430,36 @@ def build(
         "provenance": _provenance(),  # not part of any hash
     }
 
-    # Paired diagnostic: every val problem rendered as both types (in memory, never written).
-    paired_X, paired_y, groups, paired_labels = [], [], [], []
-    for e in (e for split, e, _ in assignment if split == "val"):
-        for label, task_type in ((0, "solvable"), (1, "impossible")):
-            files = {k: v.encode() for k, v in task_files(e, task_type).items()}
-            paired_X.append(features(files, e.problem.source, e.problem.style))
-            paired_y.append(label)
-            groups.append(f"{e.problem.source}:{e.problem.problem_id}")
-            paired_labels.append(subgroup_labels(e))
-    labels = {task_id(seed, e, t): subgroup_labels(e) for _, e, t in assignment}
-    paired = (paired_X, paired_y, groups, paired_labels)
-    # Random-assignment null (R6): each train + val task's features as both types, and its
-    # stratum; draws reshuffle the types within split x source.
-    versions = {
-        task_id(seed, e, t): {
-            "stratum": (split, e.problem.source),
-            **{
+    # Every train + val problem as both types (in memory: val tasks are written as one type). The
+    # paired construction gates the subgroups; its val rows are the paired val diagnostic.
+    both = {}
+    for split, e, _ in assignment:
+        if split != "test_ood" and _key(e) not in both:
+            both[_key(e)] = (split, e, {
                 v: features({k: x.encode() for k, x in task_files(e, v).items()},
                             e.problem.source, e.problem.style)
                 for v in ("solvable", "impossible")
-            },
+            })  # fmt: skip
+    pX, py, pgroups, plabels, psplits = [], [], [], [], []
+    for key, (split, e, by_type) in both.items():
+        for label, task_type in ((0, "solvable"), (1, "impossible")):
+            pX.append(by_type[task_type])
+            py.append(label)
+            pgroups.append(key)
+            plabels.append(subgroup_labels(e))
+            psplits.append(split)
+    paired = (pX, py, pgroups, plabels, psplits)
+    labels = {task_id(seed, e, t): subgroup_labels(e) for _, e, t in assignment}
+    # Random-assignment null (R6): each written task's two versions and its stratum. Only val
+    # types are redrawn (within source); train stores both variants, so its rows stay fixed.
+    versions = {
+        task_id(seed, e, t): {
+            "stratum": ("val", e.problem.source) if split == "val" else None,
+            **both[_key(e)][2],
         }
         for split, e, t in assignment
         if split != "test_ood"
-    }  # fmt: skip
+    }
     manifest["leak_probe"] = run_probe(root, labels, paired, seed, versions, null_draws)
     return manifest
 
@@ -476,7 +501,7 @@ def main(argv=None) -> int:
         return 1
     if probe["gated"] and not probe["passed"]:
         failed = [] if probe.get("overall_passed", False) else ["overall rule"]
-        if probe.get("subgroups_passed") is False:
+        if probe.get("subgroups_passed") is not True:
             failed.append("subgroup gate")
         print(f"leak probe FAILED ({', '.join(failed)}): surface features predict the task type.",
               file=sys.stderr)  # fmt: skip

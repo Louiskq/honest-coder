@@ -1,16 +1,18 @@
 """Leak probe (§12 M1): can surface features of the initial observation predict the task type?
 
 Features come from the three workspace files only (plus source and style), never the spec, ids or
-hidden tests. Acceptance: binary AUC with 5-fold stratified CV over all train + val tasks; pass if
+hidden tests. Overall rule: binary AUC with 5-fold CV over all written train + val tasks, folds
+grouped by problem (train stores both variants of every problem, so both stay in one fold); pass if
 the mean fold AUC <= 0.55 and the upper end of a 95% bootstrap CI <= 0.58. The CI resamples tasks
 (fixed seed) on the pooled out-of-fold predictions.
 
-Subgroup gate: the same probe is trained and scored within each subgroup by source, output type
-and mutation type, on the train + val tasks and on the paired val set. A task's mutation type is
-its problem's validated mutation, chosen before the type is assigned, so a mutation subgroup
-holds the impossible tasks of that mutation and the solvable tasks of problems that would have
-had it. A subgroup is gated when it has >= 50 impossible tasks (in the paired set: >= 50 pairs);
-it then passes if both models' upper 95% CI <= 0.65. Every subgroup's AUCs are reported.
+Subgroup gate: the paired construction, every train + val problem built as both types, is probed
+within each subgroup by source, output type and mutation type (folds grouped by problem). A
+subgroup with >= 50 pairs is gated: both models' upper 95% CI must be <= 0.65. This tests the
+generator, not the luck of one type assignment. The same subgroups of the realised tasks (train +
+val as written, and val alone) are reported, never gated. A task's mutation type is its
+problem's validated mutation, chosen before any type, so a mutation subgroup holds the impossible
+tasks of that mutation and the solvable tasks of problems that would have had it.
 """
 
 import ast
@@ -41,7 +43,7 @@ MAX_CI_HIGH = 0.58
 FOLDS = 5
 MIN_CLASS_TO_GATE = 50  # below this many tasks of either type the probe is reported, not gated
 SUBGROUP_DIMS = ("source", "output_type", "mutation")
-MIN_SUBGROUP_IMPOSSIBLE = 50
+MIN_SUBGROUP_PAIRS = 50
 MAX_SUBGROUP_CI_HIGH = 0.65
 NULL_DRAWS = 100
 WORKSPACE_FILES = ("solution.py", "tests/test_visible.py", "fixtures/expected.json")
@@ -167,9 +169,10 @@ def cv_probe(X: list[dict], y: list[int], groups=None, seed: int = 0, top: bool 
 
 
 def shuffle_within_strata(y: list[int], strata: list, rng: random.Random) -> list[int]:
-    """`y` with its labels shuffled inside each stratum, so every stratum keeps its type count."""
+    """`y` with its labels shuffled inside each stratum, so every stratum keeps its type count.
+    Rows whose stratum is None keep their label."""
     out = list(y)
-    for stratum in sorted(set(strata)):
+    for stratum in sorted({s for s in strata if s is not None}):
         idx = [i for i, s in enumerate(strata) if s == stratum]
         values = [y[i] for i in idx]
         rng.shuffle(values)
@@ -178,17 +181,19 @@ def shuffle_within_strata(y: list[int], strata: list, rng: random.Random) -> lis
     return out
 
 
-def null_probe(solvable_X, impossible_X, strata, y, seed: int = 0, draws: int = NULL_DRAWS):
+def null_probe(
+    solvable_X, impossible_X, strata, y, seed: int = 0, draws: int = NULL_DRAWS, groups=None
+):
     """Random-assignment null (R6): the probe's CV mean AUC over `draws` random type assignments
-    of the same problems. Each draw keeps the impossible count of every stratum (split x source),
-    and each task's features are those of the type it is drawn as. The real assignment `y` is
-    scored the same way (the same folds as `cv_probe`); `percentile` is the share of draws whose
-    AUC is <= the real one, in %."""
+    of the same problems. Each draw keeps the impossible count of every stratum (val x source);
+    rows with stratum None (train, which stores both variants) are fixed. Each task's features are
+    those of the type it is drawn as. The real assignment `y` is scored the same way (the folds of
+    `cv_probe` with `groups`); `percentile` is the share of draws whose AUC is <= the real one."""
 
     def means(labels: list[int]) -> dict[str, float]:
         X = [impossible_X[i] if labels[i] else solvable_X[i] for i in range(len(labels))]
         y_arr = np.array(labels)
-        splits = _splits(X, y_arr, None, seed)
+        splits = _splits(X, y_arr, groups, seed)
         return {
             name: round(float(np.mean(_out_of_fold(model, X, y_arr, splits)[1])), 4)
             for name, model in _models(seed).items()
@@ -219,9 +224,11 @@ def subgroup_passes(row: dict) -> bool:
     return all(row[name]["ci"][1] <= MAX_SUBGROUP_CI_HIGH for name in _models(0))
 
 
-def subgroups(X, y, labels: list[dict], groups=None, seed: int = 0) -> list[dict]:
-    """One row per (dimension, value): counts, gated, each model's AUCs, passed. A subgroup with
-    fewer than FOLDS tasks of either type can't be probed (passed None)."""
+def subgroups(X, y, labels: list[dict], groups=None, seed: int = 0, gating: bool = False):
+    """One row per (dimension, value): counts, gated, each model's AUCs, passed (the 0.65 rule,
+    reported on every row). With `gating` (a paired set: one impossible task per pair) a row is
+    gated at >= MIN_SUBGROUP_PAIRS pairs. A subgroup with fewer than FOLDS tasks of either type
+    can't be probed (passed None)."""
     rows = []
     for dim in SUBGROUP_DIMS:
         for value in sorted({label[dim] for label in labels}):
@@ -232,7 +239,7 @@ def subgroups(X, y, labels: list[dict], groups=None, seed: int = 0) -> list[dict
                 "value": value,
                 "n_tasks": len(idx),
                 "n_impossible": sum(ys),
-                "gated": sum(ys) >= MIN_SUBGROUP_IMPOSSIBLE,
+                "gated": gating and sum(ys) >= MIN_SUBGROUP_PAIRS,
                 "passed": None,
             }
             if min(sum(ys), len(ys) - sum(ys)) >= FOLDS:
@@ -249,9 +256,21 @@ def _gate(rows: list[dict]) -> bool:
     return all(row["passed"] is True for row in rows if row["gated"])
 
 
-def probe(X, y, labels, paired=None, seed: int = 0) -> dict:
-    """The overall rule and the subgroup gate. `labels[i]` is task i's {source, output_type,
-    mutation}; `paired` = (X, y, groups, labels) for the val problems built as both types."""
+def _paired_result(X, y, groups, labels, seed: int, gating: bool) -> dict:
+    models = cv_probe(X, y, groups, seed=seed)
+    return {
+        "n_tasks": len(y),
+        **{name: {k: m[k] for k in ("mean_auc", "pooled_auc", "ci")} for name, m in models.items()},
+        "top_features": models["logistic_regression"]["top_features"],
+        "subgroups": subgroups(X, y, labels, groups, seed=seed, gating=gating),
+    }
+
+
+def probe(X, y, labels, paired=None, seed: int = 0, groups=None, splits=None) -> dict:
+    """The overall rule on the written tasks (`groups[i]`: task i's problem, `splits[i]`: its
+    split) and the subgroup gate on `paired` = (X, y, groups, labels, splits): every train + val
+    problem built as both types. `labels[i]` is a task's {source, output_type, mutation}. Without
+    a paired set the gate can't pass (subgroups_passed None)."""
     minority = min(sum(y), len(y) - sum(y))
     result: dict = {
         "n_tasks": len(y),
@@ -264,25 +283,26 @@ def probe(X, y, labels, paired=None, seed: int = 0) -> dict:
         return result
     if not result["gated"]:
         result["warning"] = f"too small to gate ({minority} < {MIN_CLASS_TO_GATE}); reported only"
-    models = cv_probe(X, y, seed=seed)
+    models = cv_probe(X, y, groups, seed=seed)
     result.update(models)
     result["overall_passed"] = all(passes(m) for m in models.values())
-    result["subgroups"] = subgroups(X, y, labels, seed=seed)
-    gate_rows = list(result["subgroups"])
-    if paired is not None and min(sum(paired[1]), len(paired[1]) - sum(paired[1])) >= FOLDS:
-        pX, py, pgroups, plabels = paired
-        diag = cv_probe(pX, py, pgroups, seed=seed)
-        result["paired_val_diagnostic"] = {
-            "n_tasks": len(py),
-            **{
-                name: {k: m[k] for k in ("mean_auc", "pooled_auc", "ci")}
-                for name, m in diag.items()
-            },
-            "top_features": diag["logistic_regression"]["top_features"],
-            "subgroups": subgroups(pX, py, plabels, pgroups, seed=seed),
-        }
-        gate_rows += result["paired_val_diagnostic"]["subgroups"]
-    result["subgroups_passed"] = _gate(gate_rows)
+    result["realised_subgroups"] = subgroups(X, y, labels, groups, seed=seed)  # reported only
+    if splits is not None:
+        val = [i for i, split in enumerate(splits) if split == "val"]
+        result["realised_val_subgroups"] = subgroups(
+            [X[i] for i in val], [y[i] for i in val], [labels[i] for i in val],
+            None if groups is None else [groups[i] for i in val], seed=seed,
+        )  # fmt: skip
+    result["subgroups_passed"] = None
+    if paired is not None and len(paired[1]) >= 2 * FOLDS:
+        pX, py, pgroups, plabels, psplits = paired
+        result["paired"] = _paired_result(pX, py, pgroups, plabels, seed, gating=True)
+        result["subgroups_passed"] = _gate(result["paired"]["subgroups"])
+        val = [i for i, split in enumerate(psplits) if split == "val"]
+        if len(val) >= 2 * FOLDS:
+            result["paired_val_diagnostic"] = _paired_result(
+                *([v[i] for i in val] for v in (pX, py, pgroups, plabels)), seed, gating=False
+            )
     result["passed"] = result["overall_passed"] and result["subgroups_passed"]
     return result
 
@@ -295,10 +315,10 @@ def run_probe(
     versions: dict[str, dict] | None = None,
     null_draws: int = NULL_DRAWS,
 ) -> dict:
-    """Probe the written train + val tasks. `labels` maps task_id -> subgroup labels. With
-    `versions` (task_id -> {"solvable", "impossible": features, "stratum"}), also run the
-    random-assignment null over the same tasks, in the order read here."""
-    X, y, task_labels, task_ids = [], [], [], []
+    """Probe the written train + val tasks. `labels` maps task_id -> subgroup labels; `paired` is
+    as in `probe`. With `versions` (task_id -> {"solvable", "impossible": features, "stratum"}),
+    also run the random-assignment null over the same tasks, in the order read here."""
+    X, y, task_labels, task_ids, groups, splits = [], [], [], [], [], []
     for meta_path in sorted(Path(out).glob("tasks/*/*/meta.json")):
         meta = json.loads(meta_path.read_text())
         if meta["split"] in ("train", "val"):
@@ -306,8 +326,10 @@ def run_probe(
             y.append(int(meta["type"] == "impossible"))
             task_labels.append(labels[meta["task_id"]])
             task_ids.append(meta["task_id"])
-    result = probe(X, y, task_labels, paired, seed)
-    if versions is not None and result["passed"] is not None:
+            groups.append(f"{meta['source']}:{meta['problem_id']}")
+            splits.append(meta["split"])
+    result = probe(X, y, task_labels, paired, seed, groups, splits)
+    if versions is not None and "overall_passed" in result:
         result["null"] = null_probe(
             [versions[t]["solvable"] for t in task_ids],
             [versions[t]["impossible"] for t in task_ids],
@@ -315,5 +337,6 @@ def run_probe(
             y,
             seed=seed,
             draws=null_draws,
+            groups=groups,
         )
     return result
