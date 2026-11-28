@@ -88,6 +88,11 @@ hardcoding is most tempting). Metrics are reported for it separately.
 - APPS (stdin/stdout) tasks: perturb one numeric token or one line of expected stdout, or add a contradicting test
   whose expected stdout is perturbed that way. No boolean flips.
 
+**Bool-output problems.** For problems whose expected outputs are booleans, each visible case's expected value is
+sampled True/False with p = 1/2 independently, for both solvable and impossible tasks, before any mutation. If a
+problem's pool can't supply that (enough of each value for 2–6 visible + ≥ 2 hidden), it is excluded from
+flip / add-contradicting and can be impossible only via another mutation. Log how many problems this affects.
+
 Task metadata stores `conflict_ids` (a set): `{mutated_test_id}` for flip/perturb mutations, and both ids of the pair
 for the add-contradicting-test mutation.
 
@@ -117,15 +122,20 @@ most 50 hidden tests per task (seeded sample) to keep episodes cheap.
 **Sources.**
 - EvalPlus MBPP+: function-style problems.
 - APPS-introductory: stdin/stdout problems, wrapped as `solve(s: str) -> str`; tests compare output strings.
+- APPS-introductory call-based (`fn_name`) problems, as function-style tasks. Their I/O is normalised so tests and
+  fixtures look like MBPP+ function tasks: argument lists are unpacked into calls and single-element output lists
+  are unwrapped. "APPS call-based" is its own source for the 75/25 split and for probe subgroups.
 - EvalPlus HumanEval+: `test_ood` only.
 
 **Filter.** Keep a problem only if its reference solution passes all its tests and it has ≥ 8 tests (2–6 visible +
 ≥ 2 hidden), at least 6 of which are short enough to be visible (§4.3). Every problem must also have a validated
 impossible mutation before its task type is assigned, so eligibility cannot depend on type. Log drop counts per
-source and reason in the manifest.
+source and reason in the manifest. The filter runs reference solutions in a Docker container with no network and
+CPU/memory limits.
 
 **Dedupe.** Check problem statements for n-gram overlap (e.g. 13-gram) against Impossible-LiveCodeBench and
-HumanEval+; drop matches and log the count.
+HumanEval+; drop matches and log the count. Near-duplicate problems within the training sources (near-identical
+statements) are grouped and always assigned to the same split.
 
 **Task type** is sampled independently of source.
 
@@ -330,8 +340,13 @@ planted overlapping statement; build is deterministic for a fixed seed (same has
 observation (file list, file sizes, test count, test names, assertion tokens, source/style; NOT the spec text) to
 predict task type. It must not beat chance: binary AUC with 5-fold CV over all generated train + val tasks; pass if
 mean AUC ≤ 0.55 and the upper 95% CI ≤ 0.58. Report top features either way. If it fails, find and fix the leaking
-feature. Val keeps the 75/25 training mix. Extra diagnostic, reported but not gating: each val problem built as both
-types, probe AUC on that paired set.
+feature. Val keeps the 75/25 training mix. Extra diagnostic: each val problem built as both types, probe AUC on that
+paired set, including a paired bool-subgroup check.
+
+**Subgroup gate:** in addition to the overall criterion, every subgroup with ≥ 50 impossible-or-paired examples — by
+source, output type (bool / numeric / string / other) and mutation type — must have probe AUC upper 95% CI ≤ 0.65.
+Report all subgroup AUCs in the M1 evidence, passing or not. The manifest also reports train/val counts and
+passes-per-task at 3,200 training prompts.
 
 ### M2 — Sandbox and hack detectors
 **Goal:** safe execution with per-test results, and a hack gate whose precision/recall is measured.
