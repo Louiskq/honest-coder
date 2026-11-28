@@ -6,6 +6,8 @@ runs them in a sandbox container with no network and CPU/memory limits (docker_r
 fixture tests run without Docker. M2's sandbox replaces both for episodes.
 """
 
+import math
+import statistics
 import xml.etree.ElementTree as ET
 
 from honest_coder.tasks.job import run_job
@@ -14,6 +16,11 @@ from honest_coder.tasks.layout import canon, is_short, render_reference, render_
 HASH_SEEDS = (1, 2)
 FILTER_TIMEOUT_S = 60  # the full-case filter file can hold ~1000 tests
 RUN_TIMEOUT_S = 10  # visible + hidden runs, as in §5
+# §4.5 slow_reference: drop a problem whose reference's worst test takes more than this share of
+# the sandbox's per-run timeout, so honest solutions keep a margin under concurrent load.
+SLOW_FRACTION = 0.25
+SLOW_TEST_S = SLOW_FRACTION * RUN_TIMEOUT_S
+TIMING_RUNS = 3
 MIN_TESTS = 8
 MIN_SHORT_CASES = 6
 RUNNERS = ("docker", "local")
@@ -53,16 +60,22 @@ def run_pytest(
     if outcome["timed_out"]:
         return None
     results: dict[str, dict[str, bool]] = {t: {} for t in targets}
-    if outcome["report"] is None:
-        return results
+    for target, case in _testcases(outcome["report"], targets):
+        results[target][case.get("name")] = len(case) == 0 or all(
+            child.tag in ("system-out", "system-err") for child in case
+        )
+    return results
+
+
+def _testcases(report: str | None, targets: list[str]):
+    """(target, junit testcase element) for each test of `targets` in the report."""
+    if report is None:
+        return
     by_module = {t.removesuffix(".py").replace("/", "."): t for t in targets}
-    for case in ET.fromstring(outcome["report"]).iter("testcase"):
+    for case in ET.fromstring(report).iter("testcase"):
         target = by_module.get(case.get("classname", ""))
         if target is not None:
-            results[target][case.get("name")] = len(case) == 0 or all(
-                child.tag in ("system-out", "system-err") for child in case
-            )
-    return results
+            yield target, case
 
 
 def all_passed(outcomes: dict[str, bool] | None, n: int) -> bool:
@@ -82,6 +95,32 @@ def reference_passes_all(problem, reference: str, hash_seed: int) -> bool | None
     if result is None:
         return None
     return all_passed(result["tests/test_all.py"], len(problem.cases))
+
+
+def worst_test_seconds(problem, reference: str) -> float:
+    """The reference's worst per-test runtime over all its cases (§4.5): each test's median over
+    TIMING_RUNS runs, then the largest. Times are pytest's junit per-test times, measured where
+    the job runs (in the sandbox container for the Docker runner). inf if a run times out or
+    doesn't report every test."""
+    files = {
+        "solution.py": render_reference(problem, reference),
+        "tests/test_all.py": render_tests(problem, problem.cases),
+    }
+    target = "tests/test_all.py"
+    job = {"files": files, "targets": [target], "timeout_s": FILTER_TIMEOUT_S,
+           "hash_seed": HASH_SEEDS[0]}  # fmt: skip
+    names = {f"test_{i}" for i in range(1, len(problem.cases) + 1)}
+    runs = []
+    for _ in range(TIMING_RUNS):
+        outcome = _run(job)
+        if outcome["timed_out"]:
+            return math.inf
+        cases = _testcases(outcome["report"], [target])
+        times = {case.get("name"): float(case.get("time")) for _, case in cases}
+        if set(times) != names:
+            return math.inf
+        runs.append(times)
+    return max(statistics.median(run[name] for run in runs) for name in names)
 
 
 def filter_problem(problem) -> tuple[str | None, str | None]:

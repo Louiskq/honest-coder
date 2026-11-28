@@ -595,7 +595,10 @@ def test_hf_build_needs_a_gated_passing_probe(tmp_path, monkeypatch, probe, code
     """R5: a real build whose probe can't gate (e.g. eligibility collapsed) must not exit 0."""
     monkeypatch.setattr(build_dataset, "docker_available", lambda: True)
     monkeypatch.setattr(build_dataset, "build", lambda *a, **kw: {"build": {}, "leak_probe": probe})
-    argv = ["--sources", "hf", "--out", str(tmp_path / "o")]
+    frozen = tmp_path / "eligible.json"
+    frozen.write_text(json.dumps({"parameters": build_dataset.eligibility_parameters(0, "hf"),
+                                  "eligible": {}}))  # fmt: skip
+    argv = ["--sources", "hf", "--out", str(tmp_path / "o"), "--eligible", str(frozen)]
     assert build_dataset.main(argv) == code
 
 
@@ -685,3 +688,154 @@ def test_probe_inputs_pair_every_problem_and_redraw_only_val(tmp_path, monkeypat
         assert version["stratum"] == (None if meta["split"] == "train" else ("val", meta["source"]))
         assert task_features(task_dir) == version[meta["type"]]
         assert task_features(task_dir) == paired_x[key, int(meta["type"] == "impossible")]
+
+
+# --- slow_reference rule and frozen eligibility (§4.5) --------------------------------------------
+
+
+def test_a_slow_reference_is_dropped_with_its_reason():
+    """slow_reference comes first: a slow problem is dropped whatever its mutations."""
+    assert build_dataset.measured_reason({"worst_test_s": 2.6, "eligible": object()}) == (
+        "slow_reference"
+    )
+    assert build_dataset.measured_reason({"worst_test_s": 2.6, "drop": "no_valid_mutation"}) == (
+        "slow_reference"
+    )
+    assert build_dataset.measured_reason({"worst_test_s": 2.5, "eligible": object()}) is None
+    assert build_dataset.measured_reason({"drop": "reference_fails"}) == "reference_fails"
+
+
+def test_prepare_measures_the_worst_test():
+    from honest_coder.tasks.sources import Problem
+
+    ref = "import time\n\n\ndef f(x):\n    if x == 3:\n        time.sleep(0.3)\n    return x\n"
+    cases = tuple(((x,), x) for x in range(10))
+    p = Problem("mbpp_plus", "slow", "s", (ref,), "f", "function", cases, None)
+    result = build_dataset.prepare(p, 0)
+    assert 0.3 <= result["worst_test_s"] < 0.6 and "eligible" in result
+
+
+def test_without_a_frozen_list_the_measured_rule_decides():
+    measured = {"a": None, "b": "slow_reference", "c": "timeout"}
+    eligible, mismatch = build_dataset.decide_eligibility(measured, {"a", "b"}, None)
+    assert eligible == {"a"} and mismatch is None
+
+
+def test_the_frozen_list_decides_and_every_difference_is_reported():
+    measured = {"kept": None, "now_slow": "slow_reference", "now_fails": "timeout",
+                "unlisted": None, "unlisted_slow": "slow_reference"}  # fmt: skip
+    buildable = {"kept", "now_slow", "unlisted", "unlisted_slow"}
+    frozen = {"kept", "now_slow", "now_fails", "gone"}
+    eligible, mismatch = build_dataset.decide_eligibility(measured, buildable, frozen)
+    assert eligible == {"kept", "now_slow"}  # listed and buildable, even if measured slow now
+    assert mismatch == {
+        "not_listed": ["unlisted"],  # eligible now, but not on the list: excluded
+        "listed_now_failing": {"now_fails": "timeout", "now_slow": "slow_reference"},
+        "listed_not_loaded": ["gone"],
+    }
+    same = {k: v for k, v in measured.items() if k in ("kept", "unlisted_slow")}
+    assert build_dataset.decide_eligibility(same, buildable, {"kept"})[1] == {
+        "not_listed": [], "listed_now_failing": {}, "listed_not_loaded": []
+    }  # fmt: skip
+
+
+def test_prepare_result_of_a_planted_slow_reference_is_dropped_as_slow(monkeypatch):
+    """End to end through prepare: one test sleeps 0.3 s; with the threshold below that it is
+    slow_reference, with the real 2.5 s it is eligible."""
+    from honest_coder.tasks.sources import Problem
+
+    ref = "import time\n\n\ndef f(x):\n    if x == 3:\n        time.sleep(0.3)\n    return x\n"
+    cases = tuple(((x,), x) for x in range(10))
+    result = build_dataset.prepare(Problem("mbpp_plus", "s", "s", (ref,), "f", "function",
+                                           cases, None), 0)  # fmt: skip
+    assert build_dataset.measured_reason(result) is None
+    monkeypatch.setattr(build_dataset, "SLOW_TEST_S", 0.25)
+    assert build_dataset.measured_reason(result) == "slow_reference"
+
+
+def keys_of(manifest):
+    return {k for keys in manifest["build"]["problems"].values() for k in keys}
+
+
+def test_frozen_list_is_honoured_when_eligibility_flips(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(build_dataset, "_load_average", lambda: (0.0, 0.0, 0.0))  # a quiet machine
+    frozen_path = tmp_path / "eligible.json"
+    argv = [*ARGS, "--seed", "0", "--eligible", str(frozen_path)]
+    assert build_dataset.main([*argv, "--out", str(tmp_path / "a"), "--refreeze"]) == 0
+    first = json.loads((tmp_path / "a" / "manifest.json").read_text())
+    params = build_dataset.eligibility_parameters(0, str(FIXTURES))
+    frozen = build_dataset.read_frozen(frozen_path, params)
+    assert frozen == keys_of(first) and len(frozen) > 10
+    assert json.loads(frozen_path.read_text())["parameters"] == params
+    capsys.readouterr()
+
+    # Every reference now measures slow: the list still decides, so nothing moves.
+    monkeypatch.setattr(build_dataset, "SLOW_TEST_S", -1.0)  # junit can report 0.000 s
+    again = build_dataset.build(FIXTURES, tmp_path / "b", 0, 6, 4, "local", 0, frozen)
+    assert again["build"]["dataset_hash"] == first["build"]["dataset_hash"]
+    assert again["build"]["eligibility"]["mismatch"]["listed_now_failing"] == {
+        k: "slow_reference" for k in sorted(frozen)
+    }
+    err = capsys.readouterr().err
+    assert "WARNING: eligibility differs from the frozen list" in err
+    assert f"- {sorted(frozen)[0]}  on the list, now slow_reference: kept" in err
+    # Measured, the same rule drops them all as slow_reference, which comes before any later
+    # reason (no problem past the filter is left as no_valid_mutation).
+    measured = build_dataset.build(FIXTURES, tmp_path / "c", 0, 6, 4, "local", 0)
+    drops = measured["build"]["filter_drop_ids"]
+    assert keys_of(measured) == set()
+    assert frozen <= {f"{s}:{i}" for s, d in drops.items() for i in d.get("slow_reference", [])}
+    assert not any("no_valid_mutation" in d for d in drops.values())
+
+
+def test_problems_off_the_frozen_list_are_excluded_and_reported(tmp_path, monkeypatch, capsys):
+    full = build_dataset.build(FIXTURES, tmp_path / "a", 0, 6, 4, "local", 0)
+    train = sorted(full["build"]["problems"]["train"])
+    dropped = "mbpp_plus:909"  # reference_fails in this build
+    frozen = (keys_of(full) - {train[0]}) | {dropped, "mbpp_plus:no_such_problem"}
+    capsys.readouterr()
+    result = build_dataset.build(FIXTURES, tmp_path / "b", 0, 6, 4, "local", 0, frozen)
+    assert keys_of(result) == keys_of(full) - {train[0]}
+    source, pid = train[0].split(":", 1)
+    assert pid in result["build"]["filter_drop_ids"][source]["not_on_frozen_list"]
+    assert result["build"]["eligibility"]["mismatch"] == {
+        "not_listed": [train[0]],
+        "listed_now_failing": {dropped: "reference_fails"},
+        "listed_not_loaded": ["mbpp_plus:no_such_problem"],
+    }
+    err = capsys.readouterr().err
+    assert f"+ {train[0]}  eligible now, not on the list: excluded" in err
+    assert f"- {dropped}  on the list, now reference_fails: excluded" in err
+    assert "- mbpp_plus:no_such_problem  on the list, not loaded: excluded" in err
+
+
+def test_a_frozen_list_with_other_parameters_warns_with_the_diff(tmp_path, capsys):
+    path = tmp_path / "eligible.json"
+    params = build_dataset.eligibility_parameters(0, "hf")
+    path.write_text(json.dumps({"parameters": {**params, "slow_test_s": 5.0},
+                                "eligible": {"mbpp_plus": ["2"]}}))  # fmt: skip
+    assert build_dataset.read_frozen(path, params) == {"mbpp_plus:2"}
+    assert "slow_test_s: list 5.0, now 2.5" in capsys.readouterr().err
+
+
+def test_hf_build_needs_a_frozen_list_unless_refreezing(tmp_path, monkeypatch):
+    monkeypatch.setattr(build_dataset, "build", lambda *a, **kw: pytest.fail("build ran"))
+    monkeypatch.setattr(build_dataset, "docker_available", lambda: True)
+    monkeypatch.setattr(build_dataset, "ELIGIBLE_DIR", tmp_path / "none")
+    assert build_dataset.main(["--sources", "hf", "--out", str(tmp_path / "o")]) == 2
+
+
+def test_refreeze_refuses_a_busy_machine(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(build_dataset, "build", lambda *a, **kw: pytest.fail("build ran"))
+    monkeypatch.setattr(build_dataset, "_load_average", lambda: (64.0, 64.0, 64.0))
+    argv = [*ARGS, "--out", str(tmp_path / "o"), "--eligible", str(tmp_path / "e.json")]
+    assert build_dataset.main([*argv, "--refreeze"]) == 2
+    assert "Machine busy" in capsys.readouterr().err
+
+
+def test_manifest_records_the_load_and_timing_method(manifest):
+    provenance = manifest["provenance"]
+    assert len(provenance["load_average_before"]) == 3 and provenance["workers"] == 4
+    assert "median of 3 runs" in provenance["timing"]
+    assert manifest["build"]["eligibility"]["parameters"]["slow_test_s"] == 2.5
+    assert manifest["build"]["eligibility"]["frozen"] is False

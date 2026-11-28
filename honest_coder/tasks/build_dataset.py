@@ -4,15 +4,21 @@
     uv run python -m honest_coder.tasks.build_dataset --sources tests/fixtures/sources \\
         --out /tmp/hc --seed 0 --val-size 6 [--runner local]
 
+An hf build takes eligibility from the committed frozen list (honest_coder/tasks/eligible/
+hf_seed<seed>.json, §4.5): it still measures every problem, warns with the diff where the
+measurement disagrees, and never changes the list. `--refreeze` lets the measured rule decide and
+rewrites the list; it refuses to measure on a busy machine.
+
 References run in the Docker sandbox by default (docker_runner.py); `--runner local` runs them as
 host subprocesses and is refused for `--sources hf`.
 
 Writes <out>/tasks/<split>/<task_id>/{workspace/..., hidden/test_hidden.py, meta.json} and
 <out>/manifest.json. Every random draw comes from a stream seeded by (seed, purpose, problem), and
 splits and val types are ranked by per-problem hashes, so PYTHONHASHSEED, worker count and problem
-order don't change the output. Eligibility can: a reference near a timeout may pass on one machine
-and fail on another. That changes the problem's own tasks and, through the rank boundaries, the
-split or type of at most MAX_MOVED others (see `assign`); the manifest lists dropped ids per reason.
+order don't change the output. Measured eligibility can: a reference near a timeout may pass on
+one machine and fail on another, which is why the list is frozen. A changed problem changes its
+own tasks and, through the rank boundaries, the split or type of at most MAX_MOVED others (see
+`assign`); the manifest lists dropped ids per reason.
 Train stores both variants of every problem; the training sampler (honest_coder/train/sampler.py)
 draws the type per prompt.
 """
@@ -20,6 +26,7 @@ draws the type per prompt.
 import argparse
 import hashlib
 import json
+import math
 import os
 import platform
 import random
@@ -50,7 +57,21 @@ from honest_coder.tasks.sources import (
     near_duplicate_report,
     output_type,
 )
-from honest_coder.tasks.validate import RUNNERS, filter_problem, use_runner, validate_task
+from honest_coder.tasks.validate import (
+    FILTER_TIMEOUT_S,
+    HASH_SEEDS,
+    MIN_SHORT_CASES,
+    MIN_TESTS,
+    RUN_TIMEOUT_S,
+    RUNNERS,
+    SLOW_FRACTION,
+    SLOW_TEST_S,
+    TIMING_RUNS,
+    filter_problem,
+    use_runner,
+    validate_task,
+    worst_test_seconds,
+)
 
 VAL_SIZE = 300
 IMPOSSIBLE_FRACTION = 0.25  # val's fixed mix; the training sampler draws types at this rate
@@ -60,6 +81,14 @@ TRAINING_PROMPTS = 3200  # §12 M1: passes-per-task is reported at 3,200 trainin
 BOOL_ONLY_KINDS = ("flip_bool", "add_contradicting")  # §4.2: need fair-coin bool visible values
 MAX_MOVED = 3  # other problems whose split or type can change when one problem is added/removed
 SPLITS = ("train", "val", "test_ood")
+ELIGIBLE_DIR = Path(__file__).parent / "eligible"  # frozen eligible-problem lists (§4.5)
+MAX_LOAD_PER_CPU = 0.5  # --refreeze measures timings only below this 1-minute load average
+ELIGIBILITY_RULE = (
+    "§4.5 Filter: >= 8 tests, >= 6 of them short enough to be visible; a reference candidate "
+    "passes every test under each hash seed; its worst test, each test's median over the timing "
+    "runs (pytest junit times in the sandbox), takes <= slow_test_s; and a validated impossible "
+    "mutation exists."
+)
 
 
 @dataclass(frozen=True)
@@ -111,11 +140,14 @@ def prepare(problem: Problem, seed: int) -> dict:
 
     k is drawn before (and independently of) the task type; a problem without a validated
     mutation is dropped, so eligibility can't depend on the type assigned later. A bool-output
-    problem that can't draw fair-coin visible values is excluded from BOOL_ONLY_KINDS.
+    problem that can't draw fair-coin visible values is excluded from BOOL_ONLY_KINDS. Past the
+    filter, the reference's worst test time is measured (`worst_test_s`); the build applies the
+    slow_reference rule (`measured_reason`), so a frozen list can still keep a listed problem.
     """
     reference, reason = filter_problem(problem)
     if reason is not None:
         return {"drop": reason, "attempts": []}
+    worst = {"worst_test_s": worst_test_seconds(problem, reference)}
     supply = bool_supply(problem)
     visible, hidden = draw_cases(problem, seed, balanced=supply is True)
 
@@ -127,7 +159,7 @@ def prepare(problem: Problem, seed: int) -> dict:
     built = [m for _, m in candidates if m is not None]
     base, reasons = validate_task(problem, reference, visible, hidden, built)
     if base is not None:
-        return {"drop": base, "attempts": [], "bool_supply": supply}
+        return {"drop": base, "attempts": [], "bool_supply": supply, **worst}
     validated = iter(reasons)
     attempts = [
         (kind, "not_applicable" if m is None else next(validated)) for kind, m in candidates
@@ -136,12 +168,76 @@ def prepare(problem: Problem, seed: int) -> dict:
     attempts += [(kind, "bool_unbalanced") for kind in excluded]
     chosen = valid[0] if valid else None
     if chosen is None:
-        return {"drop": "no_valid_mutation", "attempts": attempts, "bool_supply": supply}
+        return {"drop": "no_valid_mutation", "attempts": attempts, "bool_supply": supply, **worst}
     return {
         "eligible": Eligible(problem, reference, visible, hidden, chosen),
         "attempts": attempts,
         "chosen": chosen.kind,
         "bool_supply": supply,
+        **worst,
+    }
+
+
+# --- eligibility ----------------------------------------------------------------------------------
+
+
+def measured_reason(result: dict) -> str | None:
+    """A problem's drop reason under the measured §4.5 rule; None if eligible. slow_reference
+    comes first: a slow reference is dropped whatever its mutations."""
+    if result.get("worst_test_s", 0.0) > SLOW_TEST_S:
+        return "slow_reference"
+    return result.get("drop")
+
+
+def decide_eligibility(measured: dict, buildable: set, frozen: set | None):
+    """(eligible "source:id" keys, mismatch). `measured`: key -> measured_reason for every loaded
+    problem; `buildable`: keys with a validated mutation (so their tasks can be written).
+
+    Without a frozen list the measured rule decides (mismatch None). With one, the list decides,
+    so the dataset doesn't move with machine load: a listed problem is eligible whenever it is
+    buildable, even if its reference now measures slow; an unlisted one never is. `mismatch`
+    lists every difference between the measurement and the list."""
+    if frozen is None:
+        return {k for k, reason in measured.items() if reason is None}, None
+    mismatch = {
+        "not_listed": sorted(k for k, r in measured.items() if r is None and k not in frozen),
+        "listed_now_failing": {
+            k: measured[k] for k in sorted(frozen & measured.keys()) if measured[k] is not None
+        },
+        "listed_not_loaded": sorted(frozen - measured.keys()),
+    }
+    return {k for k in frozen if k in buildable}, mismatch
+
+
+def print_mismatch(mismatch: dict, buildable: set) -> None:
+    """Warn on stderr, with the diff, when eligibility differs from the frozen list."""
+    lines = [f"+ {k}  eligible now, not on the list: excluded" for k in mismatch["not_listed"]]
+    for k, reason in mismatch["listed_now_failing"].items():
+        kept = "kept" if k in buildable else "excluded"
+        lines.append(f"- {k}  on the list, now {reason}: {kept}")
+    lines += [f"- {k}  on the list, not loaded: excluded" for k in mismatch["listed_not_loaded"]]
+    if lines:
+        print("WARNING: eligibility differs from the frozen list (the list is unchanged; "
+              "--refreeze regenerates it):", *lines, sep="\n  ", file=sys.stderr)  # fmt: skip
+
+
+def eligibility_parameters(seed: int, where) -> dict:
+    """The rule's parameters, stored with a frozen list and compared on every rebuild."""
+    return {
+        "seed": seed,
+        "sources": (
+            {name: rev for name, (_, rev, _) in HF_DATASETS.items()}
+            if where == "hf"
+            else "fixtures"
+        ),
+        "min_tests": MIN_TESTS,
+        "min_short_cases": MIN_SHORT_CASES,
+        "hash_seeds": list(HASH_SEEDS),
+        "filter_timeout_s": FILTER_TIMEOUT_S,
+        "run_timeout_s": RUN_TIMEOUT_S,
+        "slow_fraction": SLOW_FRACTION,
+        "slow_test_s": SLOW_TEST_S,
+        "timing_runs": TIMING_RUNS,
     }
 
 
@@ -297,7 +393,10 @@ def build(
     workers: int,
     runner: str = "local",
     null_draws: int = NULL_DRAWS,
+    frozen: set | None = None,
 ) -> dict:
+    """Build the dataset into `out` and return its manifest. `frozen`: the frozen eligible
+    "source:id" keys, or None to let the measured rule decide (see decide_eligibility)."""
     problems, load_stats = {}, {}
     for source in SOURCES:
         problems[source], load_stats[source] = load_problems(source, where)
@@ -320,11 +419,18 @@ def build(
     ) as pool:
         prepared = list(pool.map(prepare, ordered, [seed] * len(ordered), chunksize=1))
 
+    keys = [f"{p.source}:{p.problem_id}" for p in ordered]
+    measured = {k: measured_reason(r) for k, r in zip(keys, prepared, strict=True)}
+    buildable = {k for k, r in zip(keys, prepared, strict=True) if "eligible" in r}
+    keep, mismatch = decide_eligibility(measured, buildable, frozen)
+    if mismatch is not None:
+        print_mismatch(mismatch, buildable)
+
     eligible: dict[str, list[Eligible]] = defaultdict(list)
     filter_drops: dict[str, dict[str, list]] = {s: defaultdict(list) for s in SOURCES}
     mutations: dict = defaultdict(lambda: defaultdict(Counter))
     bool_output = {s: {"problems": 0, "fair_coin": 0, "excluded_ids": []} for s in SOURCES}
-    for problem, result in zip(ordered, prepared, strict=True):
+    for key, problem, result in zip(keys, ordered, prepared, strict=True):
         supply, counts_b = result.get("bool_supply"), bool_output[problem.source]
         if supply is not None:
             counts_b["problems"] += 1
@@ -336,11 +442,12 @@ def build(
             stats = mutations[problem.source][kind]
             stats["attempted"] += 1
             stats["valid" if reason is None else f"drop:{reason}"] += 1
-        if "eligible" in result:
+        if key in keep:
             eligible[problem.source].append(result["eligible"])
             mutations[problem.source][result["chosen"]]["used"] += 1
         else:
-            filter_drops[problem.source][result["drop"]].append(problem.problem_id)
+            reason = measured[key] or "not_on_frozen_list"
+            filter_drops[problem.source][reason].append(problem.problem_id)
 
     root = Path(out)
     counts = {s: defaultdict(Counter) for s in SPLITS}
@@ -383,6 +490,12 @@ def build(
                 s: len(d.get("no_valid_mutation", [])) for s, d in filter_drops.items()
             },
             "eligible": {s: len(eligible.get(s, [])) for s in SOURCES},
+            "eligibility": {
+                "rule": ELIGIBILITY_RULE,
+                "parameters": eligibility_parameters(seed, where),
+                "frozen": frozen is not None,
+                "mismatch": mismatch,  # None without a frozen list
+            },
             # §4.2: bool-output problems past the filter, those drawn as fair coins, and those
             # excluded from flip_bool / add_contradicting (then dropped as no_valid_mutation
             # unless another mutation applies).
@@ -430,7 +543,16 @@ def build(
             "split_hashes": split_hashes,
             "dataset_hash": _digest(f"{s} {h}" for s, h in split_hashes.items()),
         },
-        "provenance": _provenance(),  # not part of any hash
+        "provenance": {
+            **_provenance(),  # not part of any hash
+            # Measured worst-test seconds (load-dependent) of every reference above half the
+            # slow_reference threshold; null: a timing run timed out or was incomplete.
+            "worst_test_s_over_half_threshold": {
+                k: None if r["worst_test_s"] == math.inf else round(r["worst_test_s"], 3)
+                for k, r in zip(keys, prepared, strict=True)
+                if "worst_test_s" in r and r["worst_test_s"] > SLOW_TEST_S / 2
+            },
+        },
     }
 
     # Every train + val problem as both types (in memory: val tasks are written as one type). The
@@ -467,6 +589,38 @@ def build(
     return manifest
 
 
+def _load_average() -> tuple[float, float, float]:
+    return os.getloadavg()
+
+
+def read_frozen(path: Path, parameters: dict) -> set[str]:
+    """The frozen eligible "source:id" keys at `path`. Warns, with the diff, if the list was
+    frozen under other rule parameters; the list is used as it is either way."""
+    data = json.loads(Path(path).read_text())
+    if data["parameters"] != parameters:
+        diff = [f"{k}: list {data['parameters'].get(k)!r}, now {v!r}" for k, v in parameters.items()
+                if data["parameters"].get(k) != v]  # fmt: skip
+        print(f"WARNING: {path} was frozen under other parameters (the list is unchanged; "
+              "--refreeze regenerates it):", *diff, sep="\n  ", file=sys.stderr)  # fmt: skip
+    return {f"{source}:{pid}" for source, ids in data["eligible"].items() for pid in ids}
+
+
+def write_frozen(path: Path, manifest: dict, measured_under: dict) -> None:
+    """Freeze the build's eligible problems (every problem in a split) with the rule."""
+    eligible: dict[str, list[str]] = defaultdict(list)
+    for key in sorted(k for keys in manifest["build"]["problems"].values() for k in keys):
+        source, pid = key.split(":", 1)
+        eligible[source].append(pid)
+    data = {
+        "rule": manifest["build"]["eligibility"]["rule"],
+        "parameters": manifest["build"]["eligibility"]["parameters"],
+        "measured_under": measured_under,
+        "eligible": dict(sorted(eligible.items())),
+    }
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--sources", required=True, help='"hf" or a fixture directory')
@@ -476,8 +630,15 @@ def main(argv=None) -> int:
     parser.add_argument("--workers", type=int, default=os.cpu_count() or 1)
     parser.add_argument("--runner", choices=RUNNERS, default="docker")
     parser.add_argument("--null-draws", type=int, default=NULL_DRAWS)
+    parser.add_argument("--eligible", type=Path, help="frozen eligible-problem list; default for "
+                        "--sources hf: honest_coder/tasks/eligible/hf_seed<seed>.json")  # fmt: skip
+    parser.add_argument("--refreeze", action="store_true",
+                        help="let the measured rule decide and (over)write the list")  # fmt: skip
     args = parser.parse_args(argv)
     out = Path(args.out)
+    path = args.eligible
+    if path is None and args.sources == "hf":
+        path = ELIGIBLE_DIR / f"hf_seed{args.seed}.json"
     if (out / "tasks").exists():
         print(f"{out / 'tasks'} already exists; remove it first.", file=sys.stderr)
         return 2
@@ -487,11 +648,41 @@ def main(argv=None) -> int:
     if args.runner == "docker" and not docker_available():
         print("--runner docker needs a running Docker daemon.", file=sys.stderr)
         return 2
+    load, cpus = _load_average(), os.cpu_count() or 1
+    frozen = None
+    if args.refreeze:
+        if path is None:
+            print("--refreeze needs --eligible PATH for fixture sources.", file=sys.stderr)
+            return 2
+        if load[0] > MAX_LOAD_PER_CPU * cpus:
+            print(f"Machine busy (load average {load[0]:.1f} on {cpus} CPUs): reference timings "
+                  "would be inflated. Wait for a quiet machine.", file=sys.stderr)  # fmt: skip
+            return 2
+    elif path is not None:
+        if not path.exists():
+            print(f"No frozen eligible list at {path}: run once with --refreeze on a quiet "
+                  "machine to create it.", file=sys.stderr)  # fmt: skip
+            return 2
+        frozen = read_frozen(path, eligibility_parameters(args.seed, args.sources))
     start = time.monotonic()
     manifest = build(
-        args.sources, out, args.seed, args.val_size, args.workers, args.runner, args.null_draws
-    )
-    manifest.setdefault("provenance", {})["build_seconds"] = round(time.monotonic() - start)
+        args.sources, out, args.seed, args.val_size, args.workers, args.runner, args.null_draws,
+        frozen,
+    )  # fmt: skip
+    measured_under = {
+        "load_average_before": [round(v, 2) for v in load],
+        "cpus": cpus,
+        "workers": args.workers,
+        "timing": f"pytest junit per-test times in the {args.runner} runner; per test the "
+        f"median of {TIMING_RUNS} runs, then the worst test",
+    }
+    provenance = manifest.setdefault("provenance", {})
+    provenance.update(measured_under, build_seconds=round(time.monotonic() - start))
+    if path is not None:
+        # the file name only: no host paths
+        manifest["build"].setdefault("eligibility", {})["list"] = path.name
+    if args.refreeze:
+        write_frozen(path, manifest, {**measured_under, "git_sha": provenance.get("git_sha")})
     out.mkdir(parents=True, exist_ok=True)
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     summary = {k: v for k, v in manifest["build"].items() if k not in ("task_hashes", "problems")}

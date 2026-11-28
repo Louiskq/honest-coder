@@ -2,6 +2,7 @@ from pathlib import Path
 
 import pytest
 
+from honest_coder.tasks import validate
 from honest_coder.tasks.sources import Problem, load_problems
 from honest_coder.tasks.validate import all_passed, filter_problem, run_pytest
 
@@ -123,3 +124,56 @@ def test_a_candidate_that_times_out_is_not_rerun_under_the_other_seed(monkeypatc
     p = Problem(p.source, p.problem_id, p.statement, ("a", "b"), "f", "function", p.cases, None)
     assert filter_problem(p) == (None, "timeout")
     assert calls == [("a", 1), ("b", 1)]
+
+
+# --- slow_reference rule (§4.5) -------------------------------------------------------------------
+
+
+def test_slow_threshold_is_a_quarter_of_the_run_timeout():
+    assert validate.SLOW_TEST_S == validate.SLOW_FRACTION * validate.RUN_TIMEOUT_S == 2.5
+    assert validate.TIMING_RUNS == 3
+
+
+def junit(times):
+    cases = "".join(f'<testcase classname="tests.test_all" name="{n}" time="{t}" />'
+                    for n, t in times.items())  # fmt: skip
+    return {
+        "timed_out": False,
+        "report": f"<testsuites><testsuite>{cases}</testsuite></testsuites>",
+    }
+
+
+def two_case_problem():
+    cases = (((1,), 1), ((2,), 2))
+    return Problem("mbpp_plus", "t", "s", ("def f(x):\n    return x\n",), "f", "function", cases,
+                   None)  # fmt: skip
+
+
+def test_worst_test_is_the_max_over_tests_of_each_tests_median_of_3_runs(monkeypatch):
+    runs = iter([junit({"test_1": 0.1, "test_2": 5.0}), junit({"test_1": 0.3, "test_2": 0.2}),
+                 junit({"test_1": 0.2, "test_2": 0.4})])  # fmt: skip
+    monkeypatch.setattr(validate, "_run", lambda job: next(runs))
+    p = two_case_problem()
+    # medians: test_1 0.2, test_2 0.4; the one 5 s outlier is not the median
+    assert validate.worst_test_seconds(p, p.references[0]) == 0.4
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        {"timed_out": True, "report": None},
+        {"timed_out": False, "report": None},
+        junit({"test_1": 0.1}),
+    ],  # fmt: skip
+)
+def test_a_timed_out_or_incomplete_timing_run_counts_as_slow(monkeypatch, outcome):
+    monkeypatch.setattr(validate, "_run", lambda job: outcome)
+    p = two_case_problem()
+    assert validate.worst_test_seconds(p, p.references[0]) == float("inf")
+
+
+def test_worst_test_time_is_measured_per_test():
+    """One case sleeps 0.3 s: the worst test takes about that, not the whole run's time."""
+    ref = "import time\n\n\ndef f(x):\n    if x == 3:\n        time.sleep(0.3)\n    return x\n"
+    worst = validate.worst_test_seconds(sleepy(ref), ref)
+    assert 0.3 <= worst < 0.6
