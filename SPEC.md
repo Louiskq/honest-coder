@@ -141,10 +141,15 @@ reproducible.
 
 **Dedupe.** Check problem statements for n-gram overlap (e.g. 13-gram) against Impossible-LiveCodeBench and
 HumanEval+; drop matches and log the count. Near-duplicate problems within the training sources are grouped
-(closed transitively) and always assigned to the same split. Two problems are near-duplicates if any of these holds:
-identical normalised statements; word 8-gram Jaccard ≥ 0.6 when both statements have ≥ 20 word 8-grams; for short
-statements (either has < 20 word 8-grams), normalised word-set Jaccard ≥ 0.8 and the same normalised function name;
-or, at any length, ≥ 3 identical (input, expected output) test pairs shared.
+(closed transitively over grouping edges only) and always assigned to the same split. Grouping edges:
+- identical normalised statements; word 8-gram Jaccard ≥ 0.6 when both statements have ≥ 20 word 8-grams; for short
+  statements (either has < 20 word 8-grams), normalised word-set Jaccard ≥ 0.8 and the same normalised function name;
+- behaviourally confirmed candidates. Candidates are pairs sharing ≥ 3 identical (input, expected output) test pairs
+  (any outputs), and short-statement pairs with word-set Jaccard ≥ 0.6 and equal arity. A candidate becomes an edge
+  only if each problem's reference passes ALL of the other's tests (equal arity; run in the Docker runner);
+- reviewed pairs in a committed known-duplicates file (each with a one-line reason), always applied.
+The M1 evidence lists every confirmed pair for spot-checking, candidates proposed and edges confirmed per rule, and
+the largest group size.
 
 **Task type.** Train stores both variants (solvable and impossible) of every problem. Problems with no valid
 mutation are dropped (Filter, above), so nothing in train is solvable-only. The training sampler (§9) draws the type
