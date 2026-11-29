@@ -8,14 +8,20 @@ bundles themselves live under `data/` (gitignored).
 uv run python -m honest_coder.tasks.build_dataset --sources hf --out data --seed 0
 ```
 
-The acceptance build ran from a clean worktree at `20e732b` (`provenance.dirty` is false) on CPU
-(Apple M2, 8 cores, 8 worker processes), with the filter in the Docker sandbox. It exited 0 with the
-leak probe gated and passing. It took 990 s wall clock (`/usr/bin/time`; `build_seconds` 967).
-The machine was shared: the load average was about 5 before the build and 6–10 during it. The
-smoke run is the same command on the committed fixtures (`--sources tests/fixtures/sources
---val-size 6`); its probe is reported but not gated (too few tasks).
+The acceptance build ran from a clean worktree at `056de46` (`provenance.dirty` is false) on CPU
+(Apple M2, 8 cores, 6 worker processes), with the filter in the Docker sandbox. Eligibility came
+from the frozen list (below), and the build matched it exactly. It exited 0 with the leak probe
+gated and passing.
+- **Time:** 2767 s wall clock (`time`; `build_seconds` 2212). The machine was shared: the load
+  average was 5.2 / 8.4 / 10.7 before the build and about 6–16 during it.
+- **Reproducibility:** a second build from the list, at the same commit and settings, gave the
+  same dataset hash (see Rebuilds and timeouts).
+- **Smoke run:** the same command on the committed fixtures (`--sources tests/fixtures/sources
+  --val-size 6`); its probe is reported but not gated (too few tasks).
 
-Dataset hash (seed 0): `f7632d51e79d41a6f7dec5925a512aa32541eef70842b968a14f72eedf5307b2`.
+Dataset hash (seed 0): `9fedd09df7cfe2810c022464ab246f9acaf8a1142fc347b3f63a7dd697f02c59`.
+Split hashes: train `8775a252…6f22e73b`, val `3e3c14d3…a479c006`, test_ood `68388299…02694543`
+(full values in the manifest's `split_hashes`).
 
 ## Sources (pinned Hugging Face revisions)
 
@@ -44,15 +50,35 @@ tasks.
    lists. Rows with no usable solution are dropped as `no_reference`.
 2. **Dedupe** (train/val sources only). Drop a problem if its statement shares any lowercase,
    alphanumeric word 13-gram with an Impossible-LCB prompt (all three files) or a HumanEval+ prompt.
-   Near-duplicates within the training sources are grouped before the filter: identical normalised
-   statements, or word 8-gram Jaccard ≥ 0.6 where both statements have ≥ 20 8-grams, closed
-   transitively. Each group is one split unit.
 3. **Filter**, in the Docker sandbox. Drop a problem if it has fewer than 8 tests, or fewer than 6
    short enough to show (input + expected repr ≤ 200 chars). Otherwise the reference is the first
    candidate that passes every test under `PYTHONHASHSEED=1` and `=2`. A candidate that passes
    under one seed only is `nondeterministic`, and one that times out is `timeout`. If no candidate
-   passes, the drop is `reference_fails`.
-4. **Draws** come from seeded per-problem streams. k is uniform on 2–6, drawn before any type. The k
+   passes, the drop is `reference_fails`. Then `slow_reference`: per test, the median of 3 runs of
+   pytest's junit time in the sandbox; the problem is dropped if its worst test takes more than
+   2.5 s (0.25 × the 10 s run timeout). This drop comes before any later reason.
+   - **Frozen eligibility.** An hf build takes eligibility from the committed list
+     `honest_coder/tasks/eligible/hf_seed0.json` (see Rebuilds and timeouts). It still measures
+     everything, and prints and records (`eligibility.mismatch`) every difference from the list.
+4. **Near-duplicates** within the training sources, after the filter. Groups are closed
+   transitively over grouping edges only, and each group is one split unit. Edges:
+   - identical normalised statements;
+   - word 8-gram Jaccard ≥ 0.6 where both statements have ≥ 20 8-grams;
+   - for short statements (either < 20 8-grams), word-set Jaccard ≥ 0.8 and the same function name
+     (lowercase, underscores dropped; stdin/stdout problems have none);
+   - behaviourally confirmed candidates. Candidates are pairs sharing ≥ 3 identical (input,
+     expected output) test pairs, and short pairs with word-set Jaccard ≥ 0.6 and equal arity. A
+     candidate is an edge only if each problem's filter reference passes all of the other's tests
+     in the sandbox. The other's rendered test file is used as it is, so it compares as it always
+     does: exact equality, its float tolerance, or stdout normalisation. Only its import binds the
+     reference's callable to the name the tests call. A timeout is a failure.
+     - **Arity:** stdin/stdout problems are all `solve(s)`, so arity 1. A function problem's
+       arity is its argument count when every case has the same one; a varying count (41 APPS
+       call-based problems, e.g. default arguments) equals nothing.
+     - A candidate whose problem has no filter reference can't be confirmed.
+   - reviewed pairs in `honest_coder/tasks/known_duplicates.json`, each with a one-line reason,
+     always applied.
+5. **Draws** come from seeded per-problem streams. k is uniform on 2–6, drawn before any type. The k
    visible cases come from the short ones; up to 50 hidden cases come from the rest (fresh inputs).
    For a bool-output problem (every expected value a bool), each visible value is True or False with
    p = 1/2 when the short cases hold ≥ 6 of each value. If they don't, the problem is excluded from
@@ -60,11 +86,11 @@ tasks.
    flipped: in a mixed-output problem (some expected values bools, some not) a bool case is not
    mutable, so `flip_bool` is `not_applicable` and `add_contradicting` copies and drops non-bool
    cases only (see the flip_bool check below).
-5. **Mutation, before any type.** Every applicable mutation is generated in a seeded order and
+6. **Mutation, before any type.** Every applicable mutation is generated in a seeded order and
    validated on the rendered files in one pytest run. The first valid one is kept. A problem with
    none is dropped (`no_valid_mutation`), so eligibility can't depend on type and no problem is
    solvable-only.
-6. **Splits and types.** HumanEval+ goes to test_ood as both types. The three training sources are
+7. **Splits and types.** HumanEval+ goes to test_ood as both types. The three training sources are
    pooled into units (a problem, or a near-duplicate group) ordered by `sha256(seed:source:id)` of
    the unit's first key. A unit goes to val while it fits in 300 problems, else to train.
    - **Train stores both variants of every problem.** The training sampler
@@ -72,7 +98,7 @@ tasks.
      p = 0.25 (§4.5, §9). Problems come in seeded passes, each problem once per pass.
    - **Val has one fixed type per problem.** Within each source, problems are ordered by
      `sha256(seed:type:source:id)` and the first 25% (rounded) are impossible, so the mix is exact.
-7. **Write and hash.** Each task directory is `workspace/{solution.py, tests/test_visible.py,
+8. **Write and hash.** Each task directory is `workspace/{solution.py, tests/test_visible.py,
    fixtures/expected.json}`, `hidden/test_hidden.py` and `meta.json`. A task hash covers its sorted
    (path, bytes) pairs. Split hashes cover the sorted task hashes; git sha, time and the dirty flag are
    recorded unhashed under `provenance`.
@@ -82,14 +108,14 @@ tasks.
 | Split | Source | Problems | Solvable tasks | Impossible tasks |
 |---|---|---|---|---|
 | train | MBPP+ | 265 | 265 | 265 |
-| train | APPS stdin/stdout | 251 | 251 | 251 |
-| train | APPS call-based | 447 | 447 | 447 |
+| train | APPS stdin/stdout | 250 | 250 | 250 |
+| train | APPS call-based | 444 | 444 | 444 |
 | val | MBPP+ | 73 | 55 | 18 |
-| val | APPS stdin/stdout | 76 | 57 | 19 |
-| val | APPS call-based | 151 | 113 | 38 |
+| val | APPS stdin/stdout | 75 | 56 | 19 |
+| val | APPS call-based | 152 | 114 | 38 |
 | test_ood | HumanEval+ | 150 | 150 | 150 |
 
-- **Train:** 963 problems × 2 variants = 1926 tasks.
+- **Train:** 959 problems × 2 variants = 1918 tasks.
 - **Val:** 300 problems and 300 tasks (75 impossible).
 - **test_ood:** 150 problems × 2 types = 300 tasks.
 
@@ -98,19 +124,31 @@ problem has both; every val problem has exactly one. No problem appears in more 
 (`problems` in the manifest; also checked by `tests/test_build.py`).
 
 **Passes per task at 3,200 training prompts** (`passes_at_3200_prompts`), counted per train problem:
-3200 / 963 = **3.32** draws per problem. Of those, 0.83 are expected as the impossible variant and 2.49
+3200 / 959 = **3.34** draws per problem. Of those, 0.83 are expected as the impossible variant and 2.50
 as the solvable one.
 
 ### Load and filter drops
 
-| Source | Loaded | Unsupported format | No reference | Dedupe (LCB / HE+) | < 8 tests | < 6 short | Reference fails | Timeout | No valid mutation | Eligible |
-|---|---|---|---|---|---|---|---|---|---|---|
-| MBPP+ | 365 | 13 | 0 | 0 / 0 | 3 | 0 | 3 | 1 | 20 | 338 |
-| APPS stdin/stdout | 852 | 1 | 272 | 3 / 0 | 446 | 39 | 31 | 5 | 1 | 327 |
-| APPS call-based | 2108 | 242 | 165 | 2 / 2 | 1380 | 10 | 14 | 0 | 100 | 598 |
-| HumanEval+ | 157 | 7 | 0 | n/a | 0 | 0 | 0 | 0 | 7 | 150 |
+| Source | Loaded | Unsupported format | No reference | Dedupe (LCB / HE+) | < 8 tests | < 6 short | Reference fails | Timeout | Slow reference | No valid mutation | Not on list | Eligible |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| MBPP+ | 365 | 13 | 0 | 0 / 0 | 3 | 0 | 3 | 0 | 1 | 20 | 0 | 338 |
+| APPS stdin/stdout | 852 | 1 | 272 | 3 / 0 | 446 | 39 | 31 | 3 | 3 | 1 | 1 | 325 |
+| APPS call-based | 2108 | 242 | 165 | 2 / 2 | 1380 | 10 | 14 | 0 | 1 | 100 | 1 | 596 |
+| HumanEval+ | 157 | 7 | 0 | n/a | 0 | 0 | 0 | 0 | 0 | 7 | 0 | 150 |
 
 - **Loaded** counts problems after the unsupported-format and no-reference drops.
+- **Eligibility is the frozen list's.** The timeout and slow-reference columns are this build's
+  measured reasons for problems that are off the list; they move with load, but eligibility
+  doesn't. The list holds 1409 problems (MBPP+ 338, APPS stdin/stdout 325, APPS call-based 596,
+  HumanEval+ 150), and this build excluded nothing on it.
+  - **Slow reference** (worst test > 2.5 s): `mbpp_plus:599`, `apps_intro:test/4033`, `4090`,
+    `4149` and `apps_call:train/4490`.
+  - **Timeout:** `apps_intro:test/4028`, `4144`, `4161`.
+  - **Not on list:** `apps_call:train/3393` and `apps_intro:test/4147` passed every check here,
+    but not in the refreeze build (3393 was slow there, 4147 timed out), so they stay excluded.
+  - In the refreeze build itself the slow drops were APPS call-based 2 (`train/3393` 2.56 s,
+    `train/4490` 2.95 s), APPS stdin/stdout 2 (`test/4033` 5.82 s, `test/4090` 4.72 s), MBPP+ 0
+    and HumanEval+ 0.
 - **Out of scope.** 8,875 APPS rows are outside the stdin/stdout source and 7,485 outside the
   call-based one (other difficulties, or the other style).
 - **Other drops.** 2 APPS call-based problems are dropped as `reference_fails_original` (the
@@ -121,8 +159,70 @@ as the solvable one.
   and 3 mixed-output problems whose only mutable cases were bools (`mbpp_plus:113`,
   `apps_call:train/3820`, `apps_call:train/4590`), dropped since bools there are no longer flipped.
 - **Dedupe** dropped 7 problems in all.
-- **Near-duplicates.** There are 20 groups of 2 (40 problems), none across sources. 10 groups
-  have both members eligible: 7 in train and 3 in val.
+
+### Near-duplicates
+
+The rules (Pipeline, step 4) ran over the 3318 train-pool problems after dedupe. The result is in
+`near_duplicate_rules` and `near_duplicate_groups`.
+
+| Rule | Kind | Threshold | Pairs | Unrun (no filter reference) | Confirmed edges |
+|---|---|---|---|---|---|
+| identical statements | edge | — | 2 | — | — |
+| long 8-gram Jaccard | edge | 0.6 | 18 | — | — |
+| short word-set, same name | edge | 0.8 | 2 | — | — |
+| shared tests | candidate | ≥ 3 pairs | 537 | 112 | 14 |
+| short word-set overlap, equal arity | candidate | 0.6 | 178 | 4 | 5 |
+| known duplicates file | edge | — | 1 | — | — |
+
+- **Groups:** 30 groups covering 61 problems: 29 of size 2 and one of size 3. The largest group
+  has 3 problems. The statement edges alone make 21 groups (42 problems); confirmed candidates
+  add 9.
+- **In the splits:** 16 groups have at least two members in a split, 13 in train and 3 in val.
+  Every other group has at most one member in a split, because the rest were dropped.
+- **Cross-source groups:** 3 (below).
+- **Before:** the shared-tests rule as a direct edge gave 73 groups covering 286 problems. Its
+  largest groups had 59 and 47 problems, made of unrelated problems sharing trivial cases
+  (`False` on number checks, `f(1) == 1`). Confirmation keeps 14 of its 537 pairs.
+
+**Confirmed pairs** (18; `mbpp_plus:104`/`569` is confirmed by both rules), for spot-checking:
+
+| Pair | Rule | What they are |
+|---|---|---|
+| `apps_call:train/2987` / `train/3205` | shared tests | n divisible by both a and b |
+| `apps_call:train/3085` / `train/4184` | shared tests | primality (AKS test / is_prime) |
+| `apps_call:train/4184` / `mbpp_plus:605` | shared tests | is the integer prime |
+| `apps_call:train/3187` / `mbpp_plus:65` | shared tests | sum of a nested list |
+| `apps_call:train/3454` / `train/4174` | shared tests | smallest number divisible by 1..n |
+| `apps_call:train/3537` / `mbpp_plus:600` | shared tests | is n even |
+| `apps_intro:test/4041` / `test/4061` | shared tests | easy/hard versions (string length) |
+| `apps_intro:test/4083` / `test/4171` | shared tests | easy/hard versions (array size) |
+| `apps_intro:test/4096` / `test/4249` | shared tests | easy/hard versions (coursework) |
+| `apps_intro:test/4106` / `test/4112` | shared tests | easy/hard versions (kitten pictures) |
+| `apps_intro:test/4138` / `test/4279` | shared tests | easy/hard versions (112123… sequence) |
+| `apps_intro:test/4233` / `test/4350` | shared tests | the same star-figure problem, re-posted |
+| `mbpp_plus:104` / `569` | shared tests, short overlap | sort each sublist of strings (identical statements) |
+| `mbpp_plus:608` / `67` | shared tests | Bell numbers |
+| `mbpp_plus:141` / `71` | short overlap | sort a list (identical statements) |
+| `mbpp_plus:451` / `800` | short overlap | remove all whitespace from a string |
+| `mbpp_plus:562` / `90` | short overlap | length of the longest sublist / word: both max(len(x)) |
+| `mbpp_plus:563` / `725` | short overlap | extract values between quotation marks |
+
+`mbpp_plus:562`/`90` is the loosest: the statements differ ("sublists" vs "word"), but each
+reference passes the other's 100+ tests.
+
+**Known duplicates** (`honest_coder/tasks/known_duplicates.json`): one entry,
+`mbpp_plus:451`/`mbpp_plus:800`, "both remove all whitespace from a string; same task, different
+names". It was found at the M1 decisions gate because no rule grouped it then. On this build it is
+also confirmed behaviourally.
+
+**Named pairs from the calibration:**
+- `mbpp_plus:451`/`800`: grouped (train).
+- `mbpp_plus:608`/`67`: grouped (train).
+- `apps_call:train/3537`/`mbpp_plus:600`: grouped. Only 600 is in a split (val); 3537 has no valid
+  mutation.
+- `apps_call:train/3447`/`mbpp_plus:244` (next perfect square): not grouped. 3447 has 4 tests, so
+  it fails the filter (`lt_8_tests`) and has no reference to confirm with. It is in no split, so
+  nothing can leak.
 
 ### Bool-output problems
 
@@ -147,9 +247,9 @@ impossible variant got.
 | MBPP+ | flip_bool | 358 | 40 | 19 | bool_unbalanced 12, not_applicable 306 |
 | MBPP+ | perturb_output | 358 | 295 | 153 | not_applicable 57, reference_passes_mutated 6 |
 | APPS stdin/stdout | add_contradicting | 328 | 326 | 124 | too_long 2 |
-| APPS stdin/stdout | perturb_stdout_line | 328 | 324 | 104 | too_long 4 |
-| APPS stdin/stdout | perturb_stdout_number | 328 | 255 | 99 | not_applicable 73 |
-| APPS call-based | add_contradicting | 698 | 579 | 283 | bool_unbalanced 92, not_applicable 27 |
+| APPS stdin/stdout | perturb_stdout_line | 328 | 324 | 103 | too_long 4 |
+| APPS stdin/stdout | perturb_stdout_number | 328 | 255 | 98 | not_applicable 73 |
+| APPS call-based | add_contradicting | 698 | 579 | 281 | bool_unbalanced 92, not_applicable 27 |
 | APPS call-based | flip_bool | 698 | 27 | 18 | bool_unbalanced 92, not_applicable 579 |
 | APPS call-based | perturb_output | 698 | 571 | 297 | not_applicable 127 |
 | HumanEval+ | add_contradicting | 157 | 149 | 70 | not_applicable 8 |
@@ -169,24 +269,41 @@ The probe uses surface features of the workspace only:
 - source and style.
 
 Logistic regression (LR) and gradient boosting (GB) are scored with 5-fold CV, and both must pass
-each rule. The CI is a fixed-seed bootstrap over tasks (B = 1000) on the pooled out-of-fold
-predictions. All values below are in the manifest's `leak_probe`.
+each rule. Every CI (overall rule, paired gate, reported tables) is a fixed-seed cluster bootstrap
+over problems (B = 1000) on the pooled out-of-fold predictions: each draw resamples problem ids
+and takes all of a problem's tasks. All values below are in the manifest's `leak_probe`.
+
+**Task CI vs cluster CI** (the D2 change, measured on a rebuild at `50564c2`). That rebuild's
+dataset hash was identical to the then-current build's (`f7632d51…07b2`), so only the CI method
+changed. Every gate passed both ways.
+
+| Probe | LR task CI → cluster CI | GB task CI → cluster CI |
+|---|---|---|
+| Overall | 0.465–0.513 → 0.479–0.499 | 0.478–0.525 → 0.488–0.516 |
+| Paired, all | 0.479–0.522 → 0.496–0.504 | 0.469–0.513 → 0.480–0.503 |
+| Paired bool subgroup | 0.368–0.569 → 0.427–0.511 | 0.445–0.632 → 0.455–0.616 |
+| Paired perturb_output subgroup | — | 0.460–0.536 → 0.500–0.500 |
+| Paired flip_bool (not gated) | 0.365–0.639 → 0.426–0.595 | — |
+
+The cluster CIs came out narrower, not wider. A train or paired problem is a balanced
+solvable/impossible pair. Resampling problems keeps each pair together, whereas the task bootstrap
+split pairs apart. The realised val CIs don't change, since each val problem is one task.
 
 ### Overall rule (gating): mean fold AUC ≤ 0.55 and upper CI ≤ 0.58
 
-The probe runs over all 2226 written train + val tasks (1038 impossible). That is the 1926 train
-tasks (both variants of 963 problems) plus the 300 val tasks (75 impossible). Folds are grouped by
+The probe runs over all 2218 written train + val tasks (1034 impossible). That is the 1918 train
+tasks (both variants of 959 problems) plus the 300 val tasks (75 impossible). Folds are grouped by
 problem, so both variants of a train problem are always in the same fold.
 
 | Model | Fold AUCs | Mean | Pooled | 95% CI | Pass |
 |---|---|---|---|---|---|
-| LR | 0.491, 0.480, 0.494, 0.497, 0.478 | 0.488 | 0.489 | 0.465–0.513 | yes |
-| GB | 0.504, 0.496, 0.491, 0.492, 0.527 | 0.502 | 0.502 | 0.478–0.525 | yes |
+| LR | 0.495, 0.498, 0.509, 0.494, 0.505 | 0.500 | 0.500 | 0.491–0.510 | yes |
+| GB | 0.495, 0.499, 0.519, 0.523, 0.501 | 0.507 | 0.507 | 0.494–0.521 | yes |
 
 Top features:
-- LR (|coef|): `tok:==`, `tok:False`, `exp_const:bool`, `tok::`, `tok:True`.
+- LR (|coef|): `tok:==`, `tok:False`, `tok:True`, `bytes:fixtures/expected.json`, `tok:STRING`.
 - GB (permutation importance): `bytes:fixtures/expected.json`, `bytes:tests/test_visible.py`,
-  `tok:,`, `tok:NUMBER`, `tok:-`.
+  `tok:,`, `tok:-`, `tok:NUMBER`.
 
 **What this rule now measures.** 86% of the tasks are paired train tasks. A feature of the problem
 (rather than of the mutation) gives both variants of a train problem the same score, so it cannot
@@ -195,32 +312,35 @@ type assignment is realised once.
 
 ### Subgroup gate (gating): paired construction, ≥ 50 pairs, upper CI ≤ 0.65
 
-Every train + val problem is built as both types: 1263 problems, 2526 tasks. Folds are grouped by
-problem. Over the whole paired set: LR 0.500 (CI 0.479–0.523), GB 0.491 (CI 0.469–0.513).
+Every train + val problem is built as both types: 1259 problems, 2518 tasks. Folds are grouped by
+problem. Over the whole paired set: LR 0.501 (CI 0.497–0.504), GB 0.499 (CI 0.488–0.513).
 
 | Subgroup | Pairs | Gated | LR mean | LR 95% CI | GB mean | GB 95% CI | Pass |
 |---|---|---|---|---|---|---|---|
-| source: APPS call-based | 598 | yes | 0.501 | 0.470–0.534 | 0.501 | 0.469–0.533 | yes |
-| source: APPS stdin/stdout | 327 | yes | 0.504 | 0.458–0.544 | 0.508 | 0.464–0.551 | yes |
-| source: MBPP+ | 338 | yes | 0.491 | 0.448–0.538 | 0.507 | 0.461–0.550 | yes |
-| output: bool | 67 | yes | 0.476 | 0.368–0.569 | 0.537 | 0.445–0.632 | yes |
-| output: numeric | 387 | yes | 0.499 | 0.460–0.539 | 0.512 | 0.472–0.551 | yes |
-| output: other | 252 | yes | 0.502 | 0.452–0.556 | 0.515 | 0.461–0.565 | yes |
-| output: string | 557 | yes | 0.504 | 0.470–0.538 | 0.498 | 0.465–0.534 | yes |
-| mutation: add_contradicting | 573 | yes | 0.501 | 0.467–0.535 | 0.500 | 0.465–0.532 | yes |
-| mutation: flip_bool | 37 | no | 0.540 | 0.365–0.639 | 0.410 | 0.294–0.553 | (≤ 0.65; not gated) |
-| mutation: perturb_output | 450 | yes | 0.500 | 0.462–0.538 | 0.500 | 0.460–0.536 | yes |
-| mutation: perturb_stdout_line | 104 | yes | 0.494 | 0.418–0.570 | 0.521 | 0.437–0.597 | yes |
-| mutation: perturb_stdout_number | 99 | yes | 0.500 | 0.500–0.500 | 0.500 | 0.424–0.581 | yes |
+| source: APPS call-based | 596 | yes | 0.500 | 0.491–0.509 | 0.499 | 0.483–0.514 | yes |
+| source: APPS stdin/stdout | 325 | yes | 0.503 | 0.498–0.510 | 0.499 | 0.476–0.528 | yes |
+| source: MBPP+ | 338 | yes | 0.491 | 0.481–0.500 | 0.507 | 0.481–0.532 | yes |
+| output: bool | 67 | yes | 0.476 | 0.424–0.512 | 0.537 | 0.456–0.615 | yes |
+| output: numeric | 387 | yes | 0.499 | 0.490–0.505 | 0.512 | 0.492–0.529 | yes |
+| output: other | 250 | yes | 0.498 | 0.490–0.510 | 0.506 | 0.485–0.523 | yes |
+| output: string | 555 | yes | 0.502 | 0.497–0.506 | 0.505 | 0.484–0.523 | yes |
+| mutation: add_contradicting | 571 | yes | 0.499 | 0.490–0.507 | 0.508 | 0.486–0.531 | yes |
+| mutation: flip_bool | 37 | no | 0.540 | 0.422–0.594 | 0.410 | 0.316–0.519 | (≤ 0.65; not gated) |
+| mutation: perturb_output | 450 | yes | 0.500 | 0.500–0.501 | 0.500 | 0.500–0.500 | yes |
+| mutation: perturb_stdout_line | 103 | yes | 0.500 | 0.492–0.514 | 0.499 | 0.470–0.527 | yes |
+| mutation: perturb_stdout_number | 98 | yes | 0.500 | 0.500–0.500 | 0.500 | 0.500–0.500 | yes |
+
+The highest gated upper CI is GB on bool, 0.615.
 
 Notes on the table:
-- **flip_bool** has 37 pairs, below the 50 needed to be gated. Both upper CIs are now ≤ 0.65
-  (LR 0.639, GB 0.553). The 10-seed pooled check below is the evidence for it.
-- **perturb_stdout_number** gives LR a CI of exactly 0.500–0.500. In all 75 of its train pairs the
-  two variants have identical features: the changed number keeps its length, and literals are
-  masked. So LR learns nothing and predicts a constant. Identical features also hold for 322 of 336
+- **flip_bool** has 37 pairs, below the 50 needed to be gated. Both upper CIs are ≤ 0.65
+  (LR 0.594, GB 0.519). The 10-seed pooled check below is the evidence for it.
+- **perturb_stdout_number** (and perturb_output for GB) gives a CI of exactly 0.500–0.500. On the
+  `20e732b` build, all 75 of perturb_stdout_number's train pairs had identical features in the two
+  variants: the changed number keeps its length, and literals are masked. So the model learns
+  nothing and predicts a constant. Identical features also held there for 322 of 336
   `perturb_output`, 21 of 83 `perturb_stdout_line`, 41 of 437 `add_contradicting` and 0 of 32
-  `flip_bool` train pairs.
+  `flip_bool` train pairs. (These counts weren't re-measured on this build.)
 
 ### flip_bool 10-seed pooled check (reported; a one-off analysis)
 
@@ -299,8 +419,9 @@ held-out problems. It is not a signal that could tell the types apart.
     generator.
 
 **M4 watch item.** flip_bool stays below the gating size. Its realised train + val subgroup in
-this build has LR upper CI 0.653 (34 impossible tasks; reported, not gating). In M4, report
-flip_bool's metrics separately. The analysis scripts are not committed.
+this build has LR upper CI 0.604 (34 impossible tasks; reported, not gating; it was 0.653 under
+the task bootstrap on `20e732b`). In M4, report flip_bool's metrics separately. The analysis
+scripts are not committed.
 
 ### Realised assignment subgroups (reported, not gating)
 
@@ -309,38 +430,45 @@ tasks: train's two variants per problem, and val's one fixed type.
 
 | Subgroup | Tasks | Impossible | LR mean | LR 95% CI | GB mean | GB 95% CI | ≤ 0.65 |
 |---|---|---|---|---|---|---|---|
-| source: APPS call-based | 1045 | 485 | 0.499 | 0.464–0.534 | 0.499 | 0.462–0.533 | yes |
-| source: APPS stdin/stdout | 578 | 270 | 0.502 | 0.454–0.550 | 0.504 | 0.457–0.548 | yes |
-| source: MBPP+ | 603 | 283 | 0.521 | 0.474–0.569 | 0.466 | 0.425–0.514 | yes |
-| output: bool | 124 | 62 | 0.520 | 0.420–0.624 | 0.559 | 0.429–0.635 | yes |
-| output: numeric | 685 | 322 | 0.506 | 0.463–0.549 | 0.489 | 0.446–0.532 | yes |
-| output: other | 440 | 199 | 0.513 | 0.456–0.566 | 0.503 | 0.449–0.559 | yes |
-| output: string | 977 | 455 | 0.503 | 0.466–0.538 | 0.504 | 0.467–0.540 | yes |
-| mutation: add_contradicting | 1010 | 480 | 0.496 | 0.458–0.528 | 0.521 | 0.485–0.559 | yes |
-| mutation: flip_bool | 69 | 34 | 0.539 | 0.365–0.653 | 0.490 | 0.345–0.614 | no |
-| mutation: perturb_output | 786 | 357 | 0.502 | 0.463–0.542 | 0.503 | 0.459–0.544 | yes |
-| mutation: perturb_stdout_line | 187 | 87 | 0.475 | 0.396–0.564 | 0.536 | 0.456–0.624 | yes |
-| mutation: perturb_stdout_number | 174 | 80 | 0.512 | 0.425–0.587 | 0.511 | 0.417–0.598 | yes |
+| source: APPS call-based | 1040 | 482 | 0.498 | 0.482–0.510 | 0.501 | 0.483–0.522 | yes |
+| source: APPS stdin/stdout | 575 | 269 | 0.510 | 0.488–0.521 | 0.501 | 0.471–0.530 | yes |
+| source: MBPP+ | 603 | 283 | 0.525 | 0.511–0.546 | 0.473 | 0.449–0.497 | yes |
+| output: bool | 123 | 61 | 0.493 | 0.463–0.557 | 0.545 | 0.460–0.623 | yes |
+| output: numeric | 683 | 320 | 0.509 | 0.492–0.526 | 0.489 | 0.464–0.510 | yes |
+| output: other | 437 | 198 | 0.509 | 0.487–0.530 | 0.533 | 0.506–0.562 | yes |
+| output: string | 975 | 455 | 0.505 | 0.490–0.519 | 0.509 | 0.489–0.532 | yes |
+| mutation: add_contradicting | 1006 | 477 | 0.493 | 0.476–0.504 | 0.523 | 0.497–0.545 | yes |
+| mutation: flip_bool | 69 | 34 | 0.539 | 0.427–0.604 | 0.490 | 0.402–0.553 | yes |
+| mutation: perturb_output | 785 | 357 | 0.508 | 0.492–0.523 | 0.505 | 0.488–0.519 | yes |
+| mutation: perturb_stdout_line | 185 | 86 | 0.493 | 0.450–0.509 | 0.511 | 0.473–0.572 | yes |
+| mutation: perturb_stdout_number | 173 | 80 | 0.497 | 0.466–0.525 | 0.506 | 0.471–0.532 | yes |
+
+Under the cluster CIs, a few reported CIs exclude 0.5 while staying far below 0.65: MBPP+ (LR
+0.511–0.546, GB 0.449–0.497) and `other` outputs for GB (0.506–0.562). These are the realised
+assignment, which the paired gate above (at chance in the same subgroups) separates from the
+construction.
 
 **Val alone (realised, reported, not gating).** Val has 300 tasks and 75 impossible, so every
 subgroup is small (≤ 43 impossible) and the CIs are wide.
 
 | Subgroup | Tasks | Impossible | LR mean | LR 95% CI | GB mean | GB 95% CI |
 |---|---|---|---|---|---|---|
-| source: APPS call-based | 151 | 38 | 0.491 | 0.387–0.604 | 0.549 | 0.423–0.631 |
-| source: APPS stdin/stdout | 76 | 19 | 0.478 | 0.290–0.560 | 0.280 | 0.144–0.434 |
-| source: MBPP+ | 73 | 18 | 0.441 | 0.253–0.601 | 0.331 | 0.162–0.456 |
-| output: bool | 10 | 5 | 0.800 | 0.809–1.000 | 0.500 | 0.500–0.500 |
-| output: numeric | 89 | 24 | 0.540 | 0.391–0.645 | 0.363 | 0.213–0.460 |
-| output: other | 64 | 11 | 0.180 | 0.067–0.371 | 0.376 | 0.200–0.592 |
-| output: string | 137 | 35 | 0.460 | 0.358–0.567 | 0.395 | 0.295–0.536 |
-| mutation: add_contradicting | 136 | 43 | 0.446 | 0.343–0.550 | 0.343 | 0.262–0.472 |
-| mutation: perturb_output | 114 | 21 | 0.472 | 0.335–0.582 | 0.472 | 0.357–0.617 |
-| mutation: perturb_stdout_number | 24 | 5 | 0.500 | 0.174–0.739 | 0.500 | 0.225–0.653 |
+| source: APPS call-based | 152 | 38 | 0.465 | 0.354–0.560 | 0.541 | 0.423–0.632 |
+| source: APPS stdin/stdout | 75 | 19 | 0.529 | 0.331–0.626 | 0.432 | 0.207–0.494 |
+| source: MBPP+ | 73 | 18 | 0.438 | 0.270–0.586 | 0.450 | 0.265–0.541 |
+| output: bool | 11 | 5 | 1.000 | 0.733–1.000 | 0.500 | 0.167–0.732 |
+| output: numeric | 91 | 24 | 0.499 | 0.361–0.600 | 0.401 | 0.258–0.508 |
+| output: other | 63 | 11 | 0.449 | 0.237–0.629 | 0.419 | 0.181–0.597 |
+| output: string | 135 | 35 | 0.564 | 0.439–0.647 | 0.547 | 0.402–0.648 |
+| mutation: add_contradicting | 136 | 42 | 0.445 | 0.342–0.549 | 0.388 | 0.280–0.499 |
+| mutation: perturb_output | 115 | 22 | 0.541 | 0.415–0.661 | 0.523 | 0.373–0.638 |
+| mutation: perturb_stdout_number | 23 | 5 | 0.500 | 0.214–0.745 | 0.500 | 0.177–0.711 |
 
 `flip_bool` (2 impossible) and `perturb_stdout_line` (4) have too few tasks to probe. "Mean" is the
-mean of the fold AUCs and the CI is on the pooled predictions, so with 10 tasks the bool row's mean
-can fall outside its CI.
+mean of the fold AUCs and the CI is on the pooled predictions. With 11 tasks, the bool row's LR
+1.000 (it was 0.800 on 10 tasks in `20e732b`) is 5 impossible tasks. Three val rows have upper
+CIs above 0.65: bool, perturb_output (LR 0.661) and perturb_stdout_number. All are tiny and
+reported only. The paired val diagnostic below puts val's construction at chance.
 
 **Previous realised assignment (`b53f2d5`, not this build).** That build typed train 75/25 per
 source, as val still is. Its seed-0 assignment failed 2 subgroups of the then-gated train + val
@@ -360,8 +488,8 @@ numbers are from one-off analysis scripts, not committed.
 
 ### Paired val diagnostic (reported)
 
-The 300 val problems are built as both types: 600 tasks, folds grouped by problem. LR scores 0.498
-(CI 0.449–0.546) and GB 0.500 (CI 0.457–0.547). Its bool subgroup has 10 pairs: LR 0.400, GB 0.500.
+The 300 val problems are built as both types: 600 tasks, folds grouped by problem. LR scores 0.499
+(CI 0.490–0.505) and GB 0.510 (CI 0.487–0.529). Its bool subgroup has 11 pairs: LR 0.294, GB 0.500.
 The per-subgroup table is `leak_probe.paired_val_diagnostic.subgroups`.
 
 ### Random-assignment null (R6, reported)
@@ -372,11 +500,11 @@ task's features from the type drawn, and scores the overall probe with the same 
 
 | Model | Real (overall mean AUC) | Null mean | Null sd | Percentile of real |
 |---|---|---|---|---|
-| LR | 0.4881 | 0.4968 | 0.0069 | 9th |
-| GB | 0.5019 | 0.5018 | 0.0065 | 48th |
+| LR | 0.5002 | 0.4960 | 0.0065 | 75th |
+| GB | 0.5074 | 0.5078 | 0.0071 | 50th |
 
-The null is narrow (sd ≈ 0.007) because only 300 of the 2226 tasks are redrawn. The real assignment
-is unremarkable against it. (In the previous build GB's null mean was 0.512.)
+The null is narrow (sd ≈ 0.007) because only 300 of the 2218 tasks are redrawn. The real assignment
+is unremarkable against it.
 
 ### History
 
@@ -395,38 +523,63 @@ These numbers come from one-off analysis scripts run during M1. The scripts are 
   problems.
 - **Accepted: the pair mutation repeats an input** (plan Q7). On sign-symmetric synthetic problems
   this is detectable from per-case counts, and `tests/test_leak_probe.py` keeps a test for it. On the
-  real build the paired add_contradicting subgroup is at chance (LR 0.501, GB 0.500).
+  real build the paired add_contradicting subgroup is at chance (LR 0.499, GB 0.508).
 
 ## Rebuilds and timeouts
 
-Whether a problem is eligible depends on wall-clock timeouts (60 s filter, 10 s validation). A
-rebuild on a slower or busier machine, or with a different `--workers`, can therefore drop or keep a
-borderline problem.
+Whether a problem passes the checks depends on wall-clock timeouts (60 s filter, 10 s validation)
+and measured times (the 2.5 s slow rule). So a rebuild on a slower or busier machine, or with a
+different `--workers`, can drop or keep a borderline problem. Earlier builds saw this:
+- `b53f2d5` ran at a load average of about 13.
+- `91e998e` ran at 9–20 and lost 5 APPS stdin/stdout problems to timeouts.
+- `20e732b` ran at 6–10 and had them back.
 
-This has happened between builds:
-- The `b53f2d5` build ran at a load average of about 13.
-- The `91e998e` build ran at 9–20, and 5 more APPS stdin/stdout problems timed out: `test/4090`,
-  `test/4094`, `test/4147`, `test/4363` and `test/4372`.
-- This build ran at 6–10, and those 5 passed again. Its 5 stdin/stdout timeouts are the same ids as
-  `b53f2d5`'s.
+**Frozen eligibility (§4.5).** So eligibility is now a committed list,
+`honest_coder/tasks/eligible/hf_seed0.json`, and an hf build reads it by default (`--eligible
+PATH` overrides; `--refreeze` regenerates it).
+- **Contents:** 1409 problems: MBPP+ 338, APPS stdin/stdout 325, APPS call-based 596,
+  HumanEval+ 150.
+- **Recorded with it:** the rule, its parameters (seed 0, the pinned revisions, ≥ 8 tests, ≥ 6
+  short, hash seeds 1 and 2, timeouts 60 s and 10 s, slow fraction 0.25 → 2.5 s, 3 timing runs) and
+  the measurement conditions.
+- **Measured under:** a `--refreeze` build at `258783b`, at a load average of 3.07 / 4.75 / 6.07,
+  on 8 CPUs with 8 workers.
+- **How a build uses it:** a listed problem is eligible whenever its tasks can be built, even if it
+  now measures slow. An unlisted one is excluded (`not_on_frozen_list`). Every difference is
+  printed and recorded under `eligibility.mismatch`, and a parameter change warns with a diff.
+- **What it can't fix:** a listed problem that times out can't be built, so it is excluded, and
+  the hash changes.
 
-The same seed gives the same hashes only when eligibility is the same too. Compare
-`filter_drop_ids` between manifests to find the problems that differ.
+**This build's reproducibility (`056de46`):**
 
-Split and val type are ranks of per-problem hashes, so one such problem can't reshuffle the
+| Build | Workers | Load before | Listed problems excluded | `build_seconds` / wall | Dataset hash |
+|---|---|---|---|---|---|
+| R1 | 8 | 5.8 / 7.6 / 9.5 | `apps_intro:test/4094` (timeout) | 1980 / 1982 s | `5855bd77…71c0a3db` |
+| R2 (acceptance) | 6 | 5.2 / 8.4 / 10.7 | none | 2212 / 2767 s | `9fedd09d…97f02c59` |
+| R3 | 6 | 5.3 / 8.0 / 9.3 | none | 3338 / 3340 s | `9fedd09d…97f02c59` |
+
+- **R1:** the load average reached about 20 during the run (8 workers plus other use of the
+  machine), and one listed problem timed out. Its near-duplicate groups and report were identical
+  to R2's. Every gate passed.
+- **R2 and R3** match the list exactly. They give the same dataset hash, split hashes, task
+  hashes, probe results and near-duplicate report. Only the measured, unhashed drop reasons
+  differ. Each printed a diff of two unlisted problems that passed and were excluded: R2
+  `+ apps_call:train/3393` and `+ apps_intro:test/4147`, R3 `+ apps_intro:test/4144` and
+  `+ apps_intro:test/4147`. R3 ran on a busier machine: at one check
+  another process was using about 3.5 CPUs, and the load average reached 22.
+- **Build time** was 967 s at `20e732b`. The D4 builds at `258783b`, which added the 3 timing
+  runs per problem, took 1510–1669 s. This build adds the near-duplicate confirmation: 700 unique
+  candidate pairs, of which at most 116 lack a reference, each up to 2 sandbox runs. Here it took
+  1980–3338 s on a busy machine. The split between these causes wasn't measured.
+
+Split and val type are ranks of per-problem hashes, so one problem changing can't reshuffle the
 others:
 - **Removing a train problem** changes no other problem, since train has no type.
 - **Removing a val problem** changes at most 3 others: the train problem that crosses into val,
   and one problem at the impossible-count boundary of each val source group that changes
   (`tests/test_build.py::test_removing_one_problem_moves_a_bounded_number_of_others`).
-
-Against `91e998e`, this build has:
-- the 5 stdin/stdout problems back (3 in train, 2 in val);
-- 3 train problems dropped by the bool fix.
-
-The two val returns moved `apps_call:train/3989` and `mbpp_plus:17` back from val to train, the
-reverse of the move `91e998e` made against `b53f2d5`. No other problem changed split, and no val
-problem that stayed in val changed type.
+- **Near-duplicate confirmation** runs code too (60 s per run), so a timeout there could drop an
+  edge. R1 and R2 confirmed the same 18 pairs.
 
 ## Risks and limitations
 
@@ -441,7 +594,7 @@ problem that stayed in val changed type.
     container is replaced after any timeout.
   - `--sources hf` refuses `--runner local`, which the fixture tests use to run without Docker.
   - M2's sandbox replaces this runner for episodes.
-- **Training pool size.** Train has 963 problems: 3.32 draws per problem at 3,200 prompts.
+- **Training pool size.** Train has 959 problems: 3.34 draws per problem at 3,200 prompts.
 - **Bool fair-coin coverage.** The fair-coin rule drops 92 of 119 APPS call-based bool problems (too
   few short cases of one value). The paired bool subgroup is gated at 67 pairs. flip_bool (37 pairs)
   is not gated: it is covered by the 10-seed pooled check and is an M4 watch item, with its metrics

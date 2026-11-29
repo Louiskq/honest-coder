@@ -838,6 +838,14 @@ def test_hf_build_needs_a_frozen_list_unless_refreezing(tmp_path, monkeypatch):
     assert build_dataset.main(["--sources", "hf", "--out", str(tmp_path / "o")]) == 2
 
 
+def test_the_committed_frozen_list_matches_the_rule(capsys):
+    """The hf seed-0 list is the build's default input: it must be frozen under today's rule."""
+    path = build_dataset.ELIGIBLE_DIR / "hf_seed0.json"
+    keys = build_dataset.read_frozen(path, build_dataset.eligibility_parameters(0, "hf"))
+    assert capsys.readouterr().err == ""  # no parameter-mismatch warning
+    assert len(keys) == 1409 and "humaneval_plus:HumanEval/0" in keys
+
+
 def test_refreeze_refuses_a_busy_machine(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(build_dataset, "build", lambda *a, **kw: pytest.fail("build ran"))
     monkeypatch.setattr(build_dataset, "_load_average", lambda: (64.0, 64.0, 64.0))
