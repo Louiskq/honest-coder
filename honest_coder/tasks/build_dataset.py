@@ -46,13 +46,16 @@ from honest_coder.tasks.leak_probe import NULL_DRAWS, features, run_probe
 from honest_coder.tasks.mutate import Mutation, applicable_kinds, mutate
 from honest_coder.tasks.sources import (
     HF_DATASETS,
+    KNOWN_DUPLICATES,
     SOURCES,
     TRAIN_SOURCES,
     Problem,
     dedupe,
+    load_known_duplicates,
     load_lcb_statements,
     load_problems,
     load_rows,
+    near_duplicate_candidates,
     near_duplicate_groups,
     near_duplicate_report,
     output_type,
@@ -67,6 +70,7 @@ from honest_coder.tasks.validate import (
     SLOW_FRACTION,
     SLOW_TEST_S,
     TIMING_RUNS,
+    confirm_pair,
     filter_problem,
     use_runner,
     validate_task,
@@ -143,11 +147,12 @@ def prepare(problem: Problem, seed: int) -> dict:
     problem that can't draw fair-coin visible values is excluded from BOOL_ONLY_KINDS. Past the
     filter, the reference's worst test time is measured (`worst_test_s`); the build applies the
     slow_reference rule (`measured_reason`), so a frozen list can still keep a listed problem.
+    The filter's reference is returned too, for the near-duplicate confirmation.
     """
     reference, reason = filter_problem(problem)
     if reason is not None:
         return {"drop": reason, "attempts": []}
-    worst = {"worst_test_s": worst_test_seconds(problem, reference)}
+    worst = {"reference": reference, "worst_test_s": worst_test_seconds(problem, reference)}
     supply = bool_supply(problem)
     visible, hidden = draw_cases(problem, seed, balanced=supply is True)
 
@@ -239,6 +244,32 @@ def eligibility_parameters(seed: int, where) -> dict:
         "slow_test_s": SLOW_TEST_S,
         "timing_runs": TIMING_RUNS,
     }
+
+
+# --- near-duplicates ------------------------------------------------------------------------------
+
+
+def near_duplicates(problems, references: dict, run=map, known_path=KNOWN_DUPLICATES):
+    """(groups, report) for the train pool (§4.5). `references`: "source:id" -> the reference that
+    passed the filter. Each candidate pair whose two problems have one is confirmed by running
+    each reference on the other's tests (`run`: a map, the build's process pool); the others
+    can't be confirmed. The known duplicates at `known_path` are always applied."""
+    by_key = {f"{p.source}:{p.problem_id}": p for p in problems}
+    candidates = near_duplicate_candidates(problems)
+    every = sorted({pair for pairs in candidates.values() for pair in pairs})
+    checked = [pair for pair in every if pair[0] in references and pair[1] in references]
+    results = run(
+        confirm_pair,
+        [by_key[a] for a, _ in checked],
+        [references[a] for a, _ in checked],
+        [by_key[b] for _, b in checked],
+        [references[b] for _, b in checked],
+    )
+    confirmed = [pair for pair, ok in zip(checked, results, strict=True) if ok]
+    known = load_known_duplicates(known_path)
+    groups = near_duplicate_groups(problems, confirmed, [tuple(e["pair"]) for e in known])
+    unchecked = set(every) - set(checked)
+    return groups, near_duplicate_report(problems, candidates, confirmed, known, unchecked)
 
 
 # --- splits and types -----------------------------------------------------------------------------
@@ -407,19 +438,22 @@ def build(
     dedupe_drops = {}
     for source in TRAIN_SOURCES:
         problems[source], dedupe_drops[source] = dedupe(problems[source], references)
-    # Before the filter, so a borderline timeout can't split or merge a group.
     train_pool = [p for s in TRAIN_SOURCES for p in problems[s]]
-    near_dups = near_duplicate_groups(train_pool)
 
     ordered = [p for source in SOURCES for p in problems[source]]
+    keys = [f"{p.source}:{p.problem_id}" for p in ordered]
     if runner == "docker":
         docker_runner.ensure_image()  # once, before the workers start their containers
     with ProcessPoolExecutor(
         max_workers=workers, initializer=use_runner, initargs=(runner,)
     ) as pool:
         prepared = list(pool.map(prepare, ordered, [seed] * len(ordered), chunksize=1))
+        references = {k: r["reference"] for k, r in zip(keys, prepared, strict=True)
+                      if "reference" in r}  # fmt: skip
+        near_dups, near_dup_report = near_duplicates(
+            train_pool, references, lambda *a: list(pool.map(*a, chunksize=1))
+        )
 
-    keys = [f"{p.source}:{p.problem_id}" for p in ordered]
     measured = {k: measured_reason(r) for k, r in zip(keys, prepared, strict=True)}
     buildable = {k for k, r in zip(keys, prepared, strict=True) if "eligible" in r}
     keep, mismatch = decide_eligibility(measured, buildable, frozen)
@@ -478,7 +512,7 @@ def build(
             "load": load_stats,
             "dedupe_drops": dedupe_drops,
             "near_duplicate_groups": near_dups,  # each assigned to one split (R2)
-            "near_duplicate_rules": near_duplicate_report(train_pool),  # counts and near misses
+            "near_duplicate_rules": near_dup_report,  # per rule, confirmed pairs, known pairs
             "filter_drops": {
                 s: {r: len(ids) for r, ids in sorted(d.items())} for s, d in filter_drops.items()
             },

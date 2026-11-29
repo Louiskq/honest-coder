@@ -1,0 +1,6 @@
+[
+  {
+    "pair": ["mbpp_plus:451", "mbpp_plus:800"],
+    "reason": "both remove all whitespace from a string; same task, different names"
+  }
+]

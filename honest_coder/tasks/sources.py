@@ -20,27 +20,36 @@ SOURCES = ("mbpp_plus", "apps_intro", "apps_call", "humaneval_plus")
 TRAIN_SOURCES = ("mbpp_plus", "apps_intro", "apps_call")
 MAX_REFERENCES = 5
 NGRAM = 13
-# Near-duplicates within the training sources (R2, §4.5), closed transitively. A pair is
-# near-duplicate under any of these rules:
+# Near-duplicates within the training sources (R2, §4.5), closed transitively over grouping edges
+# only. Edges:
 # - identical normalised statements;
 # - long: word 8-gram Jaccard >= 0.6, both statements with >= 20 8-grams. On the real sources this
 #   catches re-posted problems (e.g. APPS test/4233 / 4350, Jaccard 0.96) and encode/decode
 #   variants of one kata (0.61); below 0.6 they are series sharing an intro. Short MBPP prompts
-#   are left to the next rule because their template words alone reach 0.67 here.
+#   are left to the next rules because their template words alone reach 0.67 here.
 # - short (either statement < 20 8-grams): word-set Jaccard >= 0.8 and the same normalised
 #   function name (`function_name`);
-# - at any length: >= 3 identical (input, expected output) test pairs shared.
+# - confirmed candidates: pairs sharing >= 3 identical (input, expected output) test pairs, and
+#   short pairs with word-set Jaccard >= 0.6 and equal `arity`, become edges only if each
+#   reference passes all of the other's tests (validate.confirm_pair). Shared tests alone merged
+#   unrelated problems that share trivial cases (all-False number checks) into groups of 59;
+# - reviewed pairs in KNOWN_DUPLICATES, always applied.
 NEAR_DUP_NGRAM = 8
 NEAR_DUP_JACCARD = 0.6
 NEAR_DUP_MIN_NGRAMS = 20
 NEAR_DUP_SHORT_JACCARD = 0.8
 NEAR_DUP_SHARED_TESTS = 3
-NEAR_DUP_THRESHOLDS = {
+NEAR_DUP_OVERLAP_JACCARD = 0.6
+NEAR_DUP_THRESHOLDS = {  # edge rules
     "identical": 1,
     "long_8gram": NEAR_DUP_JACCARD,
     "short_wordset": NEAR_DUP_SHORT_JACCARD,
-    "shared_tests": NEAR_DUP_SHARED_TESTS,
 }
+CANDIDATE_THRESHOLDS = {
+    "shared_tests": NEAR_DUP_SHARED_TESTS,
+    "short_overlap": NEAR_DUP_OVERLAP_JACCARD,
+}
+KNOWN_DUPLICATES = Path(__file__).parent / "known_duplicates.json"
 NEAR_MISSES = 20  # pairs per rule listed just below its threshold, for calibration
 
 _APPS = (
@@ -418,6 +427,36 @@ def function_name(problem: Problem) -> str | None:
     return problem.entry_point.lower().replace("_", "")
 
 
+def arity(problem: Problem) -> int | None:
+    """Arguments per call, for the candidates' equal-arity check: 1 for stdin/stdout problems (all
+    `solve(s)`); a function problem's argument count if every case has the same one, else None
+    (e.g. APPS default arguments), which equals nothing."""
+    if problem.style == "stdio":
+        return 1
+    counts = {len(args) for args, _ in problem.cases}
+    return counts.pop() if len(counts) == 1 else None
+
+
+def equal_arity(a: Problem, b: Problem) -> bool:
+    return arity(a) is not None and arity(a) == arity(b)
+
+
+def load_known_duplicates(path: Path = KNOWN_DUPLICATES) -> list[dict]:
+    """The reviewed known-duplicate pairs: [{"pair": ["source:id", "source:id"], "reason": str}]."""
+    entries = json.loads(Path(path).read_text())
+    for entry in entries:
+        pair, reason = entry.get("pair"), entry.get("reason")
+        if not (
+            set(entry) == {"pair", "reason"}
+            and isinstance(pair, list)
+            and len(pair) == len(set(pair)) == 2
+            and isinstance(reason, str)
+            and reason.strip()
+        ):
+            raise ValueError(f"{path}: each entry needs a pair of two keys and a reason: {entry}")
+    return entries
+
+
 def _shared_counts(keys_per_problem) -> Counter:
     """{(i, j): number of keys problems i < j share}, over pairs sharing at least one."""
     index: dict = {}
@@ -437,30 +476,43 @@ def _jaccard(a: set, b: set) -> float:
 
 
 def _scored_pairs(problems) -> dict[str, dict[tuple[int, int], float]]:
-    """Per rule, {(i, j): score} for its candidate pairs (i < j): identical statements (1);
-    8-gram Jaccard of two long statements sharing an 8-gram; word-set Jaccard of two problems
-    with the same function name, either statement short; shared test pairs (>= 1)."""
+    """Per rule, {(i, j): score} for its scored pairs (i < j): identical statements (1); 8-gram
+    Jaccard of two long statements sharing an 8-gram; word-set Jaccard of two problems with the
+    same function name, either statement short; shared test pairs (>= 1); and word-set Jaccard
+    of equal-arity pairs, either statement short, kept only at or above its threshold."""
     grams = [ngrams(p.statement, NEAR_DUP_NGRAM) for p in problems]
     words = [set(_words(p.statement).split()) for p in problems]
-    long_grams = [g if len(g) >= NEAR_DUP_MIN_NGRAMS else () for g in grams]
+    short = [len(g) < NEAR_DUP_MIN_NGRAMS for g in grams]
+    long_grams = [() if s else g for g, s in zip(grams, short, strict=True)]
     by_name: dict[str, list[int]] = {}
+    by_arity: dict[int, list[int]] = {}
     for i, p in enumerate(problems):
         if function_name(p) is not None:
             by_name.setdefault(function_name(p), []).append(i)
-    short = {}
+        if arity(p) is not None:
+            by_arity.setdefault(arity(p), []).append(i)
+    same_name, overlap = {}, {}
     for members in by_name.values():
         for a, i in enumerate(members):
             for j in members[a + 1 :]:
-                if min(len(grams[i]), len(grams[j])) < NEAR_DUP_MIN_NGRAMS:
-                    short[i, j] = _jaccard(words[i], words[j])
+                if short[i] or short[j]:
+                    same_name[i, j] = _jaccard(words[i], words[j])
+    for members in by_arity.values():
+        for a, i in enumerate(members):
+            for j in members[a + 1 :]:
+                if short[i] or short[j]:
+                    score = _jaccard(words[i], words[j])
+                    if score >= NEAR_DUP_OVERLAP_JACCARD:
+                        overlap[i, j] = score
     long = _shared_counts(long_grams)
     return {
         "identical": dict(_shared_counts([{_words(p.statement)} for p in problems])),
         "long_8gram": {
             (i, j): n / (len(grams[i]) + len(grams[j]) - n) for (i, j), n in long.items()
         },
-        "short_wordset": short,
+        "short_wordset": same_name,
         "shared_tests": dict(_shared_counts([{canon(c) for c in p.cases} for p in problems])),
+        "short_overlap": overlap,
     }
 
 
@@ -482,42 +534,66 @@ def _closure(problems, pairs) -> list[list[str]]:
     return sorted(sorted(g) for g in groups.values() if len(g) > 1)
 
 
-def _matches(scored) -> list[tuple[int, int]]:
-    return [pair for rule, pairs in scored.items() for pair, v in pairs.items()
-            if v >= NEAR_DUP_THRESHOLDS[rule]]  # fmt: skip
+def _above(scored, thresholds) -> dict[str, list[tuple[int, int]]]:
+    return {rule: [pair for pair, v in scored[rule].items() if v >= threshold]
+            for rule, threshold in thresholds.items()}  # fmt: skip
 
 
-def near_duplicate_groups(problems) -> list[list[str]]:
-    """Near-duplicate groups (the rules above, closed transitively) as sorted "source:id" lists."""
-    return _closure(problems, _matches(_scored_pairs(problems)))
+def _key_pairs(problems, pairs) -> list[tuple[str, str]]:
+    keys = [f"{p.source}:{p.problem_id}" for p in problems]
+    return sorted(tuple(sorted((keys[i], keys[j]))) for i, j in pairs)
 
 
-def near_duplicate_report(problems, n: int = NEAR_MISSES) -> dict:
-    """For calibration. Per rule: its threshold, the pairs and groups it finds on its own, and
-    its `n` highest-scoring pairs below the threshold (shared_tests ties are ordered by the share
-    of the smaller problem's tests). Also the `n` highest short pairs at or above the word-set
-    threshold whose function names differ. Each listed pair says whether the combined rule
-    groups it anyway."""
+def near_duplicate_candidates(problems) -> dict[str, list[tuple[str, str]]]:
+    """Per candidate rule, its pairs as sorted ("source:id", "source:id") tuples. Candidates are
+    not edges: they group only once confirmed (validate.confirm_pair)."""
+    scored = _scored_pairs(problems)
+    return {rule: _key_pairs(problems, pairs)
+            for rule, pairs in _above(scored, CANDIDATE_THRESHOLDS).items()}  # fmt: skip
+
+
+def _edges(problems, scored, confirmed, known) -> list[tuple[int, int]]:
+    index = {f"{p.source}:{p.problem_id}": i for i, p in enumerate(problems)}
+    edges = [pair for pairs in _above(scored, NEAR_DUP_THRESHOLDS).values() for pair in pairs]
+    for a, b in [*confirmed, *known]:
+        if a in index and b in index:
+            edges.append((index[a], index[b]))
+    return edges
+
+
+def near_duplicate_groups(problems, confirmed=(), known=()) -> list[list[str]]:
+    """Near-duplicate groups as sorted "source:id" lists, closed transitively over the edges: the
+    statement rules, the `confirmed` candidate pairs and the `known` pairs (key pairs; pairs
+    with a key outside `problems` are skipped)."""
+    return _closure(problems, _edges(problems, _scored_pairs(problems), confirmed, known))
+
+
+def near_duplicate_report(
+    problems, candidates, confirmed, known, no_reference=(), n: int = NEAR_MISSES
+) -> dict:
+    """For the evidence. Per statement rule: its threshold, the pairs and groups it finds on its
+    own, and its `n` highest-scoring pairs below the threshold. Per candidate rule: candidates
+    proposed, those not run because a problem has no reference past the filter (`no_reference`),
+    and those confirmed. Then every confirmed pair with its rules, the `known` entries (marked
+    whether both keys are in `problems`), and the combined groups. Each near miss says whether
+    the combined edges group it anyway."""
     keys = [f"{p.source}:{p.problem_id}" for p in problems]
     scored = _scored_pairs(problems)
-    groups = _closure(problems, _matches(scored))
+    known_pairs = [tuple(e["pair"]) for e in known]
+    groups = _closure(problems, _edges(problems, scored, confirmed, known_pairs))
     group_of = {key: g[0] for g in groups for key in g}
 
-    def entry(i, j, score, **extra):
+    def entry(i, j, score):
         pair = sorted([keys[i], keys[j]])
         grouped = pair[0] in group_of and group_of[pair[0]] == group_of.get(pair[1])
-        return {"pair": pair, "score": round(score, 4), **extra, "grouped": grouped}
-
-    def share(i, j):
-        smaller = min(len(problems[i].cases), len(problems[j].cases))
-        return scored["shared_tests"].get((i, j), 0) / max(1, smaller)
+        return {"pair": pair, "score": round(score, 4), "grouped": grouped}
 
     rules = {}
-    for rule, pairs in scored.items():
-        threshold = NEAR_DUP_THRESHOLDS[rule]
+    for rule, threshold in NEAR_DUP_THRESHOLDS.items():
+        pairs = scored[rule]
         hits = [pair for pair, v in pairs.items() if v >= threshold]
         below = [pair for pair, v in pairs.items() if v < threshold]
-        below.sort(key=lambda p: (-pairs[p], -share(*p), sorted([keys[p[0]], keys[p[1]]])))
+        below.sort(key=lambda p: (-pairs[p], sorted([keys[p[0]], keys[p[1]]])))
         own = _closure(problems, hits)
         rules[rule] = {
             "threshold": threshold,
@@ -526,23 +602,25 @@ def near_duplicate_report(problems, n: int = NEAR_MISSES) -> dict:
             "largest_group": max((len(g) for g in own), default=0),
             "near_misses": [entry(i, j, pairs[i, j]) for i, j in below[:n]],
         }
-
-    words = [set(_words(p.statement).split()) for p in problems]
-    is_short = [len(ngrams(p.statement, NEAR_DUP_NGRAM)) < NEAR_DUP_MIN_NGRAMS for p in problems]
-    named = [i for i, p in enumerate(problems) if function_name(p) is not None]
-    other = []
-    for a, i in enumerate(named):
-        for j in named[a + 1 :]:
-            names = [function_name(problems[k]) for k in sorted((i, j), key=keys.__getitem__)]
-            if names[0] != names[1] and (is_short[i] or is_short[j]):
-                score = _jaccard(words[i], words[j])
-                if score >= NEAR_DUP_SHORT_JACCARD:
-                    other.append(entry(i, j, score, names=names))
-    other.sort(key=lambda e: (-e["score"], e["pair"]))
+    confirmed, no_reference = set(map(tuple, confirmed)), set(map(tuple, no_reference))
+    present = set(keys)
     return {
         "groups": len(groups),
         "problems_in_groups": sum(len(g) for g in groups),
         "largest_group": max((len(g) for g in groups), default=0),
         "rules": rules,
-        "short_wordset_other_name": other[:n],
+        "candidates": {
+            rule: {
+                "threshold": CANDIDATE_THRESHOLDS[rule],
+                "candidates": len(pairs),
+                "no_reference": len(no_reference.intersection(pairs)),
+                "confirmed": len(confirmed.intersection(pairs)),
+            }
+            for rule, pairs in candidates.items()
+        },
+        "confirmed_pairs": [
+            {"pair": list(pair), "rules": [r for r, ps in candidates.items() if pair in ps]}
+            for pair in sorted(confirmed)
+        ],
+        "known_duplicates": [{**e, "in_pool": set(e["pair"]) <= present} for e in known],
     }

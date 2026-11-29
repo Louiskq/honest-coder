@@ -11,7 +11,12 @@ import pytest
 
 from honest_coder.tasks import build_dataset, docker_runner
 from honest_coder.tasks.leak_probe import task_features
-from honest_coder.tasks.sources import load_lcb_statements, load_rows, ngrams
+from honest_coder.tasks.sources import (
+    load_known_duplicates,
+    load_lcb_statements,
+    load_rows,
+    ngrams,
+)
 from honest_coder.tasks.validate import run_pytest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -202,22 +207,30 @@ def test_near_duplicate_problems_land_in_the_same_split():
 
 def test_planted_same_statement_pair_shares_a_split(builds, manifest):
     """Fixture apps_call 9037 repeats MBPP+ 902's statement; ranked alone, 9037 would be in val.
-    (apps_call 9011 and MBPP+ 910 are both f(x) = 2x and share 5 test pairs; 910 has too few
-    tests to be eligible.)"""
+    (apps_call 9011 and MBPP+ 910 are both f(x) = 2x and share 5 test pairs, but 910 has too few
+    tests to pass the filter: with no checked reference the candidate is never confirmed.)"""
     pair = ["apps_call:test/9037", "mbpp_plus:902"]
-    doubles = ["apps_call:test/9011", "mbpp_plus:910"]
-    assert manifest["build"]["near_duplicate_groups"] == [doubles, pair]
+    assert manifest["build"]["near_duplicate_groups"] == [pair]
     where = {k: split for split, ids in manifest["build"]["problems"].items() for k in ids}
     assert where[pair[0]] == where[pair[1]]  # both eligible (else KeyError) and in one split
 
 
 def test_manifest_reports_near_duplicates_per_rule(manifest):
     report = manifest["build"]["near_duplicate_rules"]
-    assert set(report["rules"]) == {"identical", "long_8gram", "short_wordset", "shared_tests"}
+    assert set(report["rules"]) == {"identical", "long_8gram", "short_wordset"}
+    assert set(report["candidates"]) == {"shared_tests", "short_overlap"}
     assert report["groups"] == len(manifest["build"]["near_duplicate_groups"])
     assert report["rules"]["identical"]["groups"] >= 1  # the planted pair above
     for rule in report["rules"].values():
         assert all(m["score"] < rule["threshold"] for m in rule["near_misses"])
+    # 902 / 9037 share 9 tests and each reference passes the other's: a confirmed candidate.
+    confirmed = {tuple(c["pair"]): c["rules"] for c in report["confirmed_pairs"]}
+    assert confirmed[("apps_call:test/9037", "mbpp_plus:902")] == ["shared_tests", "short_overlap"]
+    assert ("apps_call:test/9011", "mbpp_plus:910") not in confirmed
+    assert report["candidates"]["shared_tests"]["no_reference"] >= 1  # 9011 / 910
+    # The committed file is read by every build (its MBPP+ ids are not in the fixtures).
+    known = [{**e, "in_pool": False} for e in load_known_duplicates()]
+    assert report["known_duplicates"] == known
 
 
 def test_type_does_not_depend_on_k():

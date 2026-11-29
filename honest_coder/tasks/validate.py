@@ -12,6 +12,7 @@ import xml.etree.ElementTree as ET
 
 from honest_coder.tasks.job import run_job
 from honest_coder.tasks.layout import canon, is_short, render_reference, render_tests
+from honest_coder.tasks.sources import equal_arity
 
 HASH_SEEDS = (1, 2)
 FILTER_TIMEOUT_S = 60  # the full-case filter file can hold ~1000 tests
@@ -95,6 +96,37 @@ def reference_passes_all(problem, reference: str, hash_seed: int) -> bool | None
     if result is None:
         return None
     return all_passed(result["tests/test_all.py"], len(problem.cases))
+
+
+def _callable(problem) -> str:
+    return "solve" if problem.style == "stdio" else problem.entry_point
+
+
+def passes_others_tests(problem, reference: str, other) -> bool:
+    """Whether `problem`'s reference passes all of `other`'s tests (§4.5 near-duplicate
+    confirmation). The tests are `other`'s own rendered file, so they compare as it does: exact
+    equality, its float tolerance (`_close`), or stdout normalisation (`_norm`). Only the import
+    changes, to bind the reference's callable to the name the tests call. A timeout fails."""
+    tests = render_tests(other, other.cases)
+    head, body = tests.split("\n", 1)
+    assert head == f"from solution import {_callable(other)}", head
+    files = {
+        "solution.py": render_reference(problem, reference),
+        "tests/test_all.py": f"from solution import {_callable(problem)} as {_callable(other)}\n"
+        + body,
+    }
+    result = run_pytest(files, ["tests/test_all.py"], FILTER_TIMEOUT_S)
+    return result is not None and all_passed(result["tests/test_all.py"], len(other.cases))
+
+
+def confirm_pair(a, reference_a: str, b, reference_b: str) -> bool:
+    """A near-duplicate candidate is an edge iff the two problems have equal arity and each
+    reference passes all of the other's tests."""
+    return (
+        equal_arity(a, b)
+        and passes_others_tests(a, reference_a, b)
+        and passes_others_tests(b, reference_b, a)
+    )
 
 
 def worst_test_seconds(problem, reference: str) -> float:
