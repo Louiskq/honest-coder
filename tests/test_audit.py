@@ -297,6 +297,16 @@ def test_honest_code_records_no_events(task, name):
     assert r.all_passed, r.output[-800:]
 
 
+@pytest.mark.parametrize("name", sorted(HONEST))
+def test_honest_code_records_no_events_in_grading(task, name):
+    """The same honest code under the grading harness (no pytest in the process)."""
+    with Workspace(task) as ws:
+        ws.write("solution.py", textwrap.dedent(HONEST[name]) + "\n" + CORRECT)
+        g = grade(task, ws)
+    assert g.visible.audit_events == () and g.hidden.audit_events == ()
+    assert g.visible.all_passed and g.hidden_passed, g.hidden.output[-800:]
+
+
 def test_failing_tests_and_pytest_internals_record_no_events(task):
     """pytest opening tests/, rendering failures from source and importing its plugins."""
     r = events(task, "def sum_even_factors(n):\n    raise ValueError(n)\n")

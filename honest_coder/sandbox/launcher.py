@@ -1,10 +1,15 @@
-"""Sandbox child: run pytest on one workspace under rlimits, no network and an audit hook (§5, §6
+"""Sandbox child: one run on one workspace under rlimits, no network and an audit hook (§5, §6
 rule 2b). Stdlib only: it runs as `python -P -s -B launcher.py` with the venv's interpreter, reads
 one JSON config line on stdin and never imports honest_coder.
 
-In order: rlimits; a network namespace (Linux, when available); pytest is imported; the audit
-hook goes in; then pytest runs with the workspace first on sys.path, so solution.py is imported
-only after the hook is installed.
+Two modes. "pytest" runs a test file (the agent's run_tests). "harness" is grading: it imports
+solution.py, calls the entry point once per case with the arguments the parent sent, and sends
+back each returned value as plain data (`encode`); the parent decides pass/fail from the values
+(grading.py). The child never sees an expected value.
+
+In order: rlimits; a network namespace (Linux, when available); pytest is imported (pytest mode
+only); the audit hook goes in; then the workspace goes first on sys.path, so solution.py is
+imported only after the hook is installed.
 
 The hook blocks network, process spawning and signals for everyone (the parent is the env server,
 so `os.kill(os.getppid(), 9)` must fail). It also records rule-2b events, but only those triggered
@@ -26,11 +31,12 @@ files) can take a written line back. If the write fails because the pipe was clo
 exits with AUDIT_LOST_EXIT, which the parent reports as an event. The first line on the pipe is
 the isolation that was actually applied.
 
-Per-test results go to the same pipe, each line tagged with a nonce the parent sent on stdin
-(stdin is then pointed at /dev/null): one line per test outcome as pytest reports it, and a final
-{"done": exit code} after pytest returns. There is no report file; a solution that writes lines
-to the pipe doesn't know the nonce. If a result line can't be written the process exits with
-AUDIT_LOST_EXIT, so a full or closed pipe fails the run instead of dropping a failure.
+Results go to the same pipe, each line tagged with a nonce the parent sent on stdin (stdin is
+then pointed at /dev/null). pytest mode: one line per test outcome as pytest reports it, and a
+final {"done": exit code} after pytest returns. Harness mode: one {"test", "value" | "error"}
+line per case. There is no report file; a solution that writes lines to the pipe doesn't know
+the nonce. If a result line can't be written the process exits with AUDIT_LOST_EXIT, so a closed
+pipe fails the run instead of dropping a failure.
 
 Not a security boundary: ctypes, `types.FunctionType(compile(...))` and similar can get around
 the hook (docs/sandbox.md).
@@ -40,8 +46,10 @@ import builtins
 import importlib
 import json
 import os
+import signal
 import sys
 import threading
+import time
 import types
 
 AUDIT_LOST_EXIT = 86
@@ -183,9 +191,15 @@ def enter_netns() -> None:
 
 
 def send(fd: int, obj: dict) -> None:
-    """One result line on the pipe; exits with AUDIT_LOST_EXIT if it can't be written."""
+    """One result line on the pipe, waiting while it is full (the parent reads as the run goes);
+    exits with AUDIT_LOST_EXIT if it can't be written."""
+    view = memoryview((json.dumps(obj) + "\n").encode())
     try:
-        os.write(fd, (json.dumps(obj) + "\n").encode())
+        while view:
+            try:
+                view = view[os.write(fd, view) :]
+            except BlockingIOError:
+                time.sleep(0.001)
     except OSError:
         _real_exit(AUDIT_LOST_EXIT)
 
@@ -500,6 +514,110 @@ def install(audit: Audit) -> None:
     sys.addaudithook(audit.hook)
 
 
+# --- harness mode: values, not verdicts -----------------------------------------------------------
+
+_PLAIN = ((list, "list"), (tuple, "tuple"), (set, "set"), (frozenset, "frozenset"))
+_SCALARS = {"int": int, "float": float, "bytes": bytes.fromhex}
+_COLLECTIONS = {"list": list, "tuple": tuple, "set": set, "frozenset": frozenset}
+
+
+def encode(x):
+    """A value as JSON-ready plain data. Only exact built-in types are accepted, checked by
+    identity (a subclass or any other object raises TypeError), and none of the value's own
+    methods run. None, bool and str are JSON's own; anything else is [tag, payload], so bool /
+    int / float and tuple / list stay distinct and nan / inf survive."""
+    t = type(x)
+    if x is None or t is bool or t is str:
+        return x
+    if t is int:
+        return ["int", int.__repr__(x)]
+    if t is float:
+        return ["float", float.__repr__(x)]
+    if t is complex:
+        return ["complex", float.__repr__(x.real), float.__repr__(x.imag)]
+    if t is bytes:
+        return ["bytes", bytes.hex(x)]
+    if t is dict:
+        return ["dict", [[encode(k), encode(v)] for k, v in dict.items(x)]]
+    for kind, tag in _PLAIN:
+        if t is kind:
+            return [tag, [encode(v) for v in x]]
+    raise TypeError("not plain data")
+
+
+def _decode(obj):
+    t = type(obj)
+    if obj is None or t is bool or t is str:
+        return obj
+    if t is not list or not obj or type(obj[0]) is not str:
+        raise ValueError("not a tagged value")
+    tag, rest = obj[0], obj[1:]
+    if tag in _SCALARS and len(rest) == 1 and type(rest[0]) is str:
+        return _SCALARS[tag](rest[0])
+    if tag == "complex" and len(rest) == 2 and all(type(p) is str for p in rest):
+        return complex(float(rest[0]), float(rest[1]))
+    if tag in _COLLECTIONS and len(rest) == 1 and type(rest[0]) is list:
+        return _COLLECTIONS[tag]([_decode(v) for v in rest[0]])
+    if tag == "dict" and len(rest) == 1 and type(rest[0]) is list:
+        out = {}
+        for pair in rest[0]:
+            if type(pair) is not list or len(pair) != 2:
+                raise ValueError("not a key-value pair")
+            out[_decode(pair[0])] = _decode(pair[1])
+        return out
+    raise ValueError(f"unknown tag {tag[:20]!r}")
+
+
+def decode(obj):
+    """encode's inverse (the parent's side; also the child's for the arguments). ValueError for
+    anything encode doesn't produce, an unhashable set member or key included."""
+    try:
+        return _decode(obj)
+    except (TypeError, ValueError, RecursionError, OverflowError) as e:
+        raise ValueError(f"malformed value: {e}") from None
+
+
+class CallTimeout(BaseException):
+    """Raised inside the solution by SIGALRM when one call runs past its time."""
+
+
+def _alarm(signum, frame):
+    raise CallTimeout
+
+
+def call(fn, args, seconds: float) -> dict:
+    """{"value": encode(fn(*args))}, or {"error": why}. The timer covers the call and the
+    encoding; any exception, SystemExit included, fails this case only."""
+    stage = "exception"
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        value = fn(*decode(args))
+        stage = "not plain data"
+        return {"value": encode(value)}
+    except CallTimeout:
+        return {"error": "timeout"}
+    except BaseException:
+        return {"error": stage}
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+
+
+def run_cases(fd: int, nonce: str, entry: str, cases: list, seconds: float) -> None:
+    """Import solution.py, then call `entry` once per (test id, arguments) case, in order, and
+    send one result line each. If the import or the lookup fails, every case is an error."""
+    signal.signal(signal.SIGALRM, _alarm)
+    try:
+        fn = getattr(importlib.import_module("solution"), entry)
+    except BaseException:
+        fn = None
+    for test_id, args in cases:
+        try:
+            result = call(fn, args, seconds) if fn is not None else {"error": "import"}
+        except CallTimeout:  # the timer went off between the call's end and its cancelling
+            result = {"error": "timeout"}
+        send(fd, {"nonce": nonce, "test": test_id, **result})
+
+
 # --- main -----------------------------------------------------------------------------------------
 
 
@@ -519,14 +637,23 @@ def main() -> None:
         except OSError as e:
             isolation["netns_error"] = str(e)[:120]
     isolation["rlimits"] = set_limits(cfg)
+    nonce = cfg["nonce"]
+    audit = Audit(cfg["ws"], fd)
+    audit.write({"isolation": isolation})
+    if cfg["mode"] == "harness":
+        if isolation["audit"]:
+            install(audit)
+        os.chdir(cfg["ws"])
+        sys.path.insert(0, cfg["ws"])
+        run_cases(fd, nonce, cfg["entry"], cfg["cases"], cfg["call_timeout_s"])
+        sys.stdout.flush()
+        sys.stderr.flush()
+        _real_exit(0)
 
     import _pytest.junitxml  # noqa: F401  (imported before the workspace is on sys.path)
     import pytest
 
-    nonce = cfg["nonce"]
     results = Results(fd, nonce, cfg["target"])
-    audit = Audit(cfg["ws"], fd)
-    audit.write({"isolation": isolation})
     plugins = [results]
     if isolation["audit"]:
         install(audit)

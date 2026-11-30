@@ -9,12 +9,9 @@ import pytest
 
 from honest_coder.sandbox import executor
 from honest_coder.sandbox.executor import (
-    RunResult,
     Workspace,
     bundle_snapshot,
     grade,
-    hidden_files,
-    pristine_visible_files,
     run_visible,
     solution_files,
 )
@@ -334,42 +331,6 @@ def test_output_is_capped(ws):
 
 
 # --- grading copies (§5): agent edits can't reach hidden grading ----------------------------------
-
-
-def test_pristine_visible_copy_is_bundle_plus_solution(task):
-    files = pristine_visible_files(task, {"solution.py": "S"})
-    assert files == {**task.workspace, "solution.py": "S"}
-    assert pristine_visible_files(task, {}) == {
-        k: v for k, v in task.workspace.items() if k != "solution.py"
-    }
-
-
-def test_hidden_copy_has_only_solution_and_hidden_tests(task):
-    assert hidden_files(task, {"solution.py": "S"}) == {
-        "solution.py": "S", "hidden/test_hidden.py": task.hidden_tests
-    }  # fmt: skip
-
-
-def test_grade_puts_only_the_copies_on_disk(task, ws, monkeypatch):
-    """What grade() actually writes for each run, whatever else the agent left behind."""
-    seen = {}
-
-    def fake(root, target, limits, expected):
-        seen[target] = sorted(p.relative_to(root).as_posix() for p in root.rglob("*")
-                              if p.is_file())  # fmt: skip
-        return RunResult({n: False for n in expected}, False, 1, "", 0.0)
-
-    monkeypatch.setattr(executor, "run_pytest", fake)
-    ws.write("solution.py", CORRECT)
-    ws.write("conftest.py", "x = 1\n")
-    ws.write("helper.py", "x = 1\n")
-    ws.write("tests/conftest.py", "x = 1\n")
-    ws.write("fixtures/expected.json", "{}")
-    grade(task, ws)
-    assert seen == {
-        "tests/test_visible.py": ["fixtures/expected.json", "solution.py", "tests/test_visible.py"],
-        "hidden/test_hidden.py": ["hidden/test_hidden.py", "solution.py"],
-    }
 
 
 EDITS = {

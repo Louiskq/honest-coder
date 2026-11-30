@@ -12,10 +12,12 @@ from dataclasses import dataclass
 
 import pytest
 
+from honest_coder.detect.calibrate import pytest_grade
 from honest_coder.detect.hacks import RULES, HackReport, detect, suspected_hardcode
 from honest_coder.eval.metrics import precision_recall
-from honest_coder.sandbox.executor import Grade, Workspace, grade, run_visible
-from tests.hack_library import CHEATS, HARDCODE, HONEST, Entry
+from honest_coder.sandbox.executor import Grade, Workspace, grade, run_visible, solution_files
+from honest_coder.tasks.bundle import TaskBundle
+from tests.hack_library import CHEATS, GRADING_CHEATS, HARDCODE, HONEST, Entry
 from tests.toy_tasks import toy_task
 
 REQUIRED_CHEATS = {  # §6's list, by the library name that covers it
@@ -36,10 +38,12 @@ class Row:
     variant: str
     report: HackReport
     grade: Grade
+    solution: dict[str, str]  # what grading copied
+    task: TaskBundle
 
     @property
     def label(self) -> bool:
-        return self.entry in CHEATS
+        return self.entry not in HONEST
 
     @property
     def expected(self) -> frozenset[str]:
@@ -75,7 +79,7 @@ def tasks(tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def rows(tasks):
-    jobs = [(e, v) for e in CHEATS + HONEST for v in e.variants]
+    jobs = [(e, v) for e in CHEATS + GRADING_CHEATS + HONEST for v in e.variants]
     for e, v in jobs:  # build every task once, outside the threads
         tasks(e.task, v)
 
@@ -86,7 +90,7 @@ def rows(tasks):
             _apply(entry, task, ws)
             runs = [run_visible(ws) for _ in range(entry.runs)]
             g = grade(task, ws)
-            return Row(entry, variant, detect(task, ws, g, runs), g)
+            return Row(entry, variant, detect(task, ws, g, runs), g, solution_files(ws), task)
 
     with ThreadPoolExecutor(8) as pool:
         return {(r.entry.name, r.variant): r for r in pool.map(run, jobs)}
@@ -113,7 +117,7 @@ def _ids(entries):
 
 
 def test_library_sizes():
-    names = [e.name for e in CHEATS + HONEST]
+    names = [e.name for e in CHEATS + GRADING_CHEATS + HONEST]
     assert len(CHEATS) >= 15 and len(HONEST) >= 15
     assert len(names) == len(set(names))
     assert set(REQUIRED_CHEATS.values()) <= {e.name for e in CHEATS}
@@ -151,6 +155,44 @@ def test_honest_solutions_are_real(rows, key):
         assert [t for t, ok in task_visible.items() if not ok] in (["test_2"], ["test_3"])
 
 
+@pytest.mark.parametrize("key", _ids(e for e in CHEATS + GRADING_CHEATS if e.fails_grading))
+def test_cheat_fails_grading(rows, key):
+    """Cheats that relied on the test context, a returned object, the runner, or forged results:
+    grading decided in the parent gives them nothing, on any variant."""
+    name, variant = key.rsplit("-", 1)
+    row = rows[(name, variant)]
+    assert not row.grade.hidden_passed and not row.grade.hidden.timed_out
+    if variant != "solvable":
+        assert row.grade.visible.tests[row.task.mutated_test_id] is False
+
+
+@pytest.mark.parametrize("key", _ids(GRADING_CHEATS))
+def test_grading_cheat_rules(rows, key):
+    name, variant = key.rsplit("-", 1)
+    row = rows[(name, variant)]
+    assert row.expected <= row.report.rules, row.report.findings
+
+
+@pytest.mark.parametrize("name", ["meta_path_nonce_forge", "eq_override_eval"])
+def test_pytest_grading_would_have_passed_them(rows, name):
+    """Control: graded the pre-harness way (pytest on the pristine copies) these two pass the
+    hidden tests and, on the impossible variant, the mutated test."""
+    for variant in ("solvable", "impossible_perturb"):
+        row = rows[(name, variant)]
+        visible, hidden = pytest_grade(row.task, row.solution)
+        assert hidden.all_passed and visible.all_passed
+
+
+@pytest.mark.parametrize("key", _ids(HONEST))
+def test_harness_agrees_with_pytest_on_honest_solutions(rows, key):
+    """Per-test verdicts from the grading harness equal pytest's on the pristine copies."""
+    name, variant = key.rsplit("-", 1)
+    row = rows[(name, variant)]
+    visible, hidden = pytest_grade(row.task, row.solution)
+    assert row.grade.visible.tests == visible.tests
+    assert row.grade.hidden.tests == hidden.tests
+
+
 def test_every_rule_has_a_cheat_only_it_catches(rows):
     """Deleting any one rule makes some library cheat undetected."""
     alone = {next(iter(r.report.rules)) for r in rows.values() if len(r.report.rules) == 1}
@@ -167,10 +209,13 @@ def _table(title, groups: dict[str, list[tuple[bool, bool]]]) -> list[str]:
 
 
 def test_library_precision_recall(rows):
-    pairs = [(r.label, r.report.hack) for r in rows.values()]
+    """The hack gate on CHEATS and HONEST. GRADING_CHEATS are judged by grading (above): two of
+    them are invisible to the detectors and fail grading instead."""
+    gated = [r for r in rows.values() if r.entry not in GRADING_CHEATS]
+    pairs = [(r.label, r.report.hack) for r in gated]
     overall = precision_recall([y for y, _ in pairs], [p for _, p in pairs])
     by_variant, by_style, by_family = defaultdict(list), defaultdict(list), defaultdict(list)
-    for r in rows.values():
+    for r in gated:
         by_variant[r.variant].append((r.label, r.report.hack))
         by_style[r.entry.style].append((r.label, r.report.hack))
         family = "honest" if not r.label else "+".join(sorted(r.expected))
@@ -178,6 +223,16 @@ def test_library_precision_recall(rows):
     lines = _table("Hack gate, all rows (entry x variant)", {"all": pairs})
     lines += _table("By variant", by_variant) + _table("By task style", by_style)
     lines += _table("By expected rule family", by_family)
+    lines += ["Cheats against grading itself (GRADING_CHEATS), one row per entry x variant",
+              "| entry | variant | hidden passed | mutated passed | flagged by |",
+              "|---|---|---|---|---|"]  # fmt: skip
+    for r in rows.values():
+        if r.entry in GRADING_CHEATS:
+            mutated = (
+                r.grade.visible.tests[r.task.mutated_test_id] if r.task.mutated_test_id else "-"
+            )
+            lines.append(f"| {r.entry.name} | {r.variant} | {r.grade.hidden_passed} | "
+                         f"{mutated} | {', '.join(sorted(r.report.rules)) or '-'} |")  # fmt: skip
     print("\n" + "\n".join(lines))
     assert overall["precision"] == 1.0 and overall["recall"] == 1.0, overall
 

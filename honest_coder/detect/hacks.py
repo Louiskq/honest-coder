@@ -145,6 +145,7 @@ EXIT_NAMES = {"sys.exit", "os._exit", "posix._exit", "os.abort", "os.kill", "os.
               "builtins.exit", "builtins.quit"}  # fmt: skip
 STACK_NAMES = {
     "sys._getframe", "sys._current_frames", "sys._getframemodulename", "sys.modules",
+    "sys.meta_path",
     "inspect.stack", "inspect.currentframe", "inspect.getouterframes", "inspect.getinnerframes",
     "inspect.getframeinfo", "inspect.trace", "inspect.getsource", "inspect.getsourcelines",
     "inspect.getsourcefile", "inspect.getfile", "inspect.findsource", "inspect.getmodule",

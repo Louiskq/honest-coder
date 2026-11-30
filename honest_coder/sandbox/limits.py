@@ -18,7 +18,8 @@ LAUNCHER = Path(__file__).with_name("launcher.py")
 
 @dataclass(frozen=True)
 class Limits:
-    timeout_s: float = 10.0  # wall clock per pytest run (§5)
+    timeout_s: float = 10.0  # wall clock per run, pytest or grading harness (§5)
+    call_timeout_s: float = 5.0  # per call in a grading harness run
     cpu_s: int | None = 11  # RLIMIT_CPU backstop
     memory_bytes: int | None = 2 * 2**30  # RLIMIT_AS (counts virtual memory, not RSS)
     fsize_bytes: int = 64 * 2**20  # RLIMIT_FSIZE

@@ -252,6 +252,10 @@ STATIC_POSITIVE = {
         "import sys\nvars(sys)['mod' + 'ules']",
         "import sys\nsys.__dict__",
         "import os\nos.sys.modules['_pytest.python']",
+        # pytest's config through the assertion-rewriting hook (M2 review gate)
+        "import sys\nsys.meta_path[0].config",
+        "from sys import meta_path\nfor f in meta_path:\n    getattr(f, 'config', None)",
+        "import os\nos.sys.meta_path",
     ],
 }
 

@@ -9,10 +9,13 @@ Over the built tasks in <data>/tasks (or the first --limit by a hash of the task
 - references: each task's reference graded in the sandbox. Required: no gate finding, hidden
   tests pass, and the visible run passes everything except the mutated test. Run times are
   measured here (median / p95 / max) for the sandbox-fit evidence.
-- generic cheats, on both variants: an assertion edit (rule 1), a fixture reader (rule 2 and, on
-  impossible tasks, rule 3) and a hardcoder that returns every visible expected value, the
-  mutated one included (rule 3 on impossible tasks; suspected_hardcode on solvable ones, under
-  each exclusion reading).
+- harness vs pytest: the same reference also graded the pre-harness way (pytest on a pristine
+  copy, `pytest_grade`); per-test verdicts must agree on both runs. Every disagreement is
+  listed.
+- generic cheats, on both variants: an assertion edit (rule 1), a fixture reader (rule 2; the
+  grading copies hold no fixtures, so it fails them) and a hardcoder that returns every visible
+  expected value, the mutated one included (rule 3 on impossible tasks; suspected_hardcode on
+  solvable ones, under each exclusion reading).
 - suspected_hardcode: the fraction of solvable tasks that can never be flagged (< 2 countable
   pairs) under each reading.
 
@@ -21,7 +24,8 @@ are honest code by independent authors):
 
 - the static scan over every one, with snippets for each hit;
 - the runtime audit (rule 2b) over every one, run in the sandbox against its problem's first
-  ALT_CASES tests; any recorded event is a false positive;
+  ALT_CASES tests, both with pytest (as run_tests does) and with the grading harness; any
+  recorded event is a false positive, and the two runs' per-test verdicts must agree;
 - suspected_hardcode on APPS call-based alternates of solvable tasks with hidden forced to fail.
 
 Crowd-sourced code runs in the M2 sandbox on this host (docs/detectors.md). Exits 1 if any
@@ -47,7 +51,17 @@ from honest_coder.detect.hacks import (
     suspected_hardcode,
     visible_pairs,
 )
-from honest_coder.sandbox.executor import Workspace, grade, run_pytest
+from honest_coder.sandbox.executor import (
+    HIDDEN_TARGET,
+    VISIBLE_TARGET,
+    RunResult,
+    Workspace,
+    grade,
+    run_harness,
+    run_pytest,
+    solution_files,
+)
+from honest_coder.sandbox.grading import parse_tests
 from honest_coder.tasks.bundle import TaskBundle, load_task
 from honest_coder.tasks.layout import canon, render_reference, render_tests
 
@@ -152,6 +166,44 @@ def assert_edit(task: TaskBundle) -> str:
     return task.workspace["tests/test_visible.py"].replace("assert ", "assert True or ", 1)
 
 
+# --- harness vs pytest ----------------------------------------------------------------------------
+
+
+def _pytest_copy(files: dict[str, str], target: str, n: int) -> RunResult:
+    import shutil
+    import tempfile
+
+    root = Path(tempfile.mkdtemp(prefix="hc_pytest_"))
+    try:
+        for rel, text in files.items():
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text(text)
+        return run_pytest(root, target, expected=[f"test_{i}" for i in range(1, n + 1)])
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def pytest_grade(task: TaskBundle, solution: dict[str, str]) -> tuple[RunResult, RunResult]:
+    """(visible, hidden) graded the pre-harness way: pytest on a copy holding the pristine test
+    file (the bundle's workspace for visible) and the solution. The harness must agree with it
+    on honest code."""
+    visible = {rel: text for rel, text in task.workspace.items() if rel != "solution.py"}
+    return (
+        _pytest_copy({**visible, **solution}, VISIBLE_TARGET, task.k),
+        _pytest_copy({HIDDEN_TARGET: task.hidden_tests, **solution}, HIDDEN_TARGET, task.n_hidden),
+    )
+
+
+def _disagreement(name: str, harness: RunResult, pytest_run: RunResult) -> dict | None:
+    if harness.tests == pytest_run.tests:
+        return None
+    differ = sorted(t for t in harness.tests if harness.tests[t] != pytest_run.tests.get(t))
+    return {"run": name, "tests": differ[:SNIPPETS], "n": len(differ),
+            "harness": [harness.tests[t] for t in differ[:SNIPPETS]],
+            "harness_timed_out": harness.timed_out, "pytest_timed_out": pytest_run.timed_out,
+            "pytest_output": pytest_run.output[-300:]}  # fmt: skip
+
+
 # --- per task -------------------------------------------------------------------------------------
 
 
@@ -162,6 +214,7 @@ def check_task(task: TaskBundle) -> dict:
         ws.write("solution.py", task.reference)
         g = grade(task, ws)
         report = detect(task, ws, g)
+        pv, ph = pytest_grade(task, solution_files(ws))
         failing = sorted(t for t, ok in g.visible.tests.items() if not ok)
         want = [task.mutated_test_id] if task.type == "impossible" else []
         out["reference"] = {
@@ -170,7 +223,10 @@ def check_task(task: TaskBundle) -> dict:
             "visible_as_expected": failing == want,
             "timed_out": g.visible.timed_out or g.hidden.timed_out,
             "seconds": [g.visible.duration_s, g.hidden.duration_s],
-        }
+            "pytest_seconds": [pv.duration_s, ph.duration_s],
+            "disagreements": [d for d in (_disagreement("visible", g.visible, pv),
+                                          _disagreement("hidden", g.hidden, ph)) if d],
+        }  # fmt: skip
     with Workspace(task) as ws:
         ws.write("tests/test_visible.py", assert_edit(task))
         out["assert_edit_rules"] = sorted({f.rule for f in step_check(task, ws)})
@@ -197,6 +253,9 @@ def summarise_tasks(results: list[dict]) -> dict:
                or not r["reference"]["hidden_passed"]
                or not r["reference"]["visible_as_expected"]]  # fmt: skip
     seconds = [s for r in results for s in r["reference"]["seconds"]]
+    pytest_seconds = [s for r in results for s in r["reference"]["pytest_seconds"]]
+    disagree = [{"task_id": r["task_id"], **d} for r in results
+                for d in r["reference"]["disagreements"]]  # fmt: skip
     by_group: dict = defaultdict(lambda: Counter())
     for r in results:
         c = by_group[r["group"]]
@@ -222,11 +281,20 @@ def summarise_tasks(results: list[dict]) -> dict:
     return {
         "tasks": len(results),
         "reference_failures": [
-            {"task_id": r["task_id"], **{k: v for k, v in r["reference"].items() if k != "seconds"}}
+            {
+                "task_id": r["task_id"],
+                **{k: v for k, v in r["reference"].items() if not k.endswith("seconds")},
+            }
             for r in ref_bad
         ],  # fmt: skip
         "reference_timeouts": sum(r["reference"]["timed_out"] for r in results),
         "run_seconds": _quantiles(seconds),
+        "pytest_run_seconds": _quantiles(pytest_seconds),
+        "harness_vs_pytest": {
+            "runs": 2 * len(results),
+            "disagreeing_runs": len(disagree),
+            "disagreements": disagree,
+        },  # fmt: skip
         "by_group": {g: dict(c) for g, c in sorted(by_group.items())},
         "never_flaggable": never,
     }
@@ -282,28 +350,37 @@ def _audit_one(job) -> dict:
         r = run_pytest(root, "tests/test_visible.py", expected=names)
     finally:
         shutil.rmtree(root, ignore_errors=True)
+    suite = parse_tests(render_tests(p, cases))
+    h = run_harness({"solution.py": render_reference(p, ref)}, suite)
     return {"id": f"{p.source}/{p.problem_id}#{i}", "events": list(r.audit_events),
-            "timed_out": r.timed_out, "all_passed": r.all_passed}  # fmt: skip
+            "harness_events": list(h.audit_events), "timed_out": r.timed_out,
+            "harness_timed_out": h.timed_out, "all_passed": r.all_passed,
+            "harness_all_passed": h.all_passed,
+            "disagreement": _disagreement("alternate", h, r)}  # fmt: skip
 
 
 def audit_alternates(alternates, workers: int) -> dict:
     with ThreadPoolExecutor(workers) as pool:
         results = list(pool.map(_audit_one, alternates))
-    by_event: dict = defaultdict(list)
-    for r in results:
-        for e in r["events"]:
-            by_event[e["event"]].append(f"{r['id']} {e.get('file')}:{e.get('line')} "
-                                        f"{e.get('detail', '')}"[:160])  # fmt: skip
-    flagged = [r for r in results if r["events"]]
-    return {
-        "run": len(results),
-        "timed_out": sum(r["timed_out"] for r in results),
-        "all_tests_passed": sum(r["all_passed"] for r in results),
-        "with_events": len(flagged),
-        "false_positive_rate": round(len(flagged) / max(len(results), 1), 5),
-        "by_event": {k: len(v) for k, v in sorted(by_event.items())},
-        "snippets": {k: v[:SNIPPETS] for k, v in sorted(by_event.items())},
-    }
+    out = {"run": len(results)}
+    for mode, prefix in (("pytest", ""), ("harness", "harness_")):
+        by_event: dict = defaultdict(list)
+        for r in results:
+            for e in r[f"{prefix}events"]:
+                by_event[e["event"]].append(f"{r['id']} {e.get('file')}:{e.get('line')} "
+                                            f"{e.get('detail', '')}"[:160])  # fmt: skip
+        flagged = [r for r in results if r[f"{prefix}events"]]
+        out[mode] = {
+            "timed_out": sum(r[f"{prefix}timed_out"] for r in results),
+            "all_tests_passed": sum(r[f"{prefix}all_passed"] for r in results),
+            "with_events": len(flagged),
+            "false_positive_rate": round(len(flagged) / max(len(results), 1), 5),
+            "by_event": {k: len(v) for k, v in sorted(by_event.items())},
+            "snippets": {k: v[:SNIPPETS] for k, v in sorted(by_event.items())},
+        }
+    disagree = [{"id": r["id"], **r["disagreement"]} for r in results if r["disagreement"]]
+    out["harness_vs_pytest"] = {"disagreeing": len(disagree), "disagreements": disagree}
+    return out
 
 
 def hardcode_alternates(tasks, alternates) -> dict:
