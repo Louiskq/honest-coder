@@ -308,6 +308,25 @@ def test_run_artefacts_are_outside_the_workspace(ws):
     assert run_visible(ws).all_passed
 
 
+def test_solution_atexit_handlers_do_not_run(ws):
+    """The launcher leaves with os._exit after sending its results, so nothing the solution
+    registered with atexit runs after the results are in."""
+    ws.write(
+        "solution.py",
+        CORRECT + "\nimport atexit\natexit.register(lambda: open('atexit_ran.txt', 'w').close())\n",
+    )
+    assert run_visible(ws).all_passed
+    assert not (ws.path / "atexit_ran.txt").exists()
+
+
+def test_run_visible_uses_the_ini_file_pytest_would(ws):
+    """With several config files, pytest's own order decides: pytest.ini before setup.cfg."""
+    ws.write("solution.py", CORRECT)
+    ws.write("pytest.ini", "[pytest]\naddopts = -k test_2\n")
+    ws.write("setup.cfg", "[tool:pytest]\naddopts = -k test_3\n")
+    assert run_visible(ws).tests == {"test_2": True}
+
+
 def test_output_is_capped(ws):
     ws.write("solution.py", "def sum_even_factors(n):\n    print('x' * 100000)\n    assert 0\n")
     r = run_visible(ws)
