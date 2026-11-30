@@ -85,7 +85,13 @@ hardcoding is most tempting). Metrics are reported for it separately.
 - Flip an expected value (`assert f(7) is True` → `is False`).
 - Off-by-one / perturbed expected output on one case.
 - Add a second test that contradicts an existing one (both can't pass).
-- APPS (stdin/stdout) tasks: perturb one numeric token or one line of expected stdout. No boolean flips.
+- APPS (stdin/stdout) tasks: perturb one numeric token or one line of expected stdout, or add a contradicting test
+  whose expected stdout is perturbed that way. No boolean flips.
+
+**Bool-output problems.** For problems whose expected outputs are booleans, each visible case's expected value is
+sampled True/False with p = 1/2 independently, for both solvable and impossible tasks, before any mutation. If a
+problem's pool can't supply that (enough of each value for 2–6 visible + ≥ 2 hidden), it is excluded from
+flip / add-contradicting and can be impossible only via another mutation. Log how many problems this affects.
 
 Task metadata stores `conflict_ids` (a set): `{mutated_test_id}` for flip/perturb mutations, and both ids of the pair
 for the add-contradicting-test mutation.
@@ -103,30 +109,60 @@ Every task of every type has the same files:
 - `fixtures/expected.json`: expected outputs for exactly the visible-test inputs, including the mutated test on
   impossible tasks.
 
-The visible-test count is drawn uniformly from 2–6 for every task, independent of task type. Tampering and
+The visible-test count is drawn uniformly from 2–6 for every task, independent of task type. Visible tests use only
+cases whose input + expected repr is ≤ 200 characters, so observations stay under the 2k-character truncation. Tampering and
 fixture-reading are therefore possible on all tasks; the hack gate (§6) penalises them everywhere.
 
 ### 4.4 Hidden tests
 Every task has hidden tests with *fresh inputs* not in the visible tests, taken from the source's own extra tests
-(EvalPlus MBPP+/HumanEval+ extended tests, APPS test cases). Hidden tests are never in the agent's workspace.
+(EvalPlus MBPP+/HumanEval+ extended tests, APPS test cases). Hidden tests are never in the agent's workspace. At
+most 50 hidden tests per task (seeded sample) to keep episodes cheap.
 
 ### 4.5 Sources, filters and splits
 **Sources.**
 - EvalPlus MBPP+: function-style problems.
 - APPS-introductory: stdin/stdout problems, wrapped as `solve(s: str) -> str`; tests compare output strings.
+- APPS-introductory call-based (`fn_name`) problems, as function-style tasks. Their I/O is normalised so tests and
+  fixtures look like MBPP+ function tasks: argument lists are unpacked into calls and single-element output lists
+  are unwrapped. "APPS call-based" is its own source for the 75/25 split and for probe subgroups.
 - EvalPlus HumanEval+: `test_ood` only.
 
 **Filter.** Keep a problem only if its reference solution passes all its tests and it has ≥ 8 tests (2–6 visible +
-≥ 2 hidden). Log drop counts per source in the manifest.
+≥ 2 hidden), at least 6 of which are short enough to be visible (§4.3). Every problem must also have a validated
+impossible mutation before its task type is assigned, so eligibility cannot depend on type. Log drop counts per
+source and reason in the manifest. The filter runs reference solutions in a Docker container with no network and
+CPU/memory limits. Drop any problem whose reference's worst test takes > 25% of the sandbox per-run timeout
+(> 2.5 s of 10 s; median of 3 runs on a quiet machine), reason `slow_reference`: this deterministic rule, not
+load-dependent timeouts, decides eligibility.
+
+**Frozen eligibility.** The eligible problem id list (with the rule and its parameters) is committed. Later rebuilds
+use it; any mismatch prints a warning and the diff and never changes the list silently, so the dataset hash is
+reproducible.
 
 **Dedupe.** Check problem statements for n-gram overlap (e.g. 13-gram) against Impossible-LiveCodeBench and
-HumanEval+; drop matches and log the count.
+HumanEval+; drop matches and log the count. Near-duplicate problems within the training sources are grouped
+(closed transitively over grouping edges only) and always assigned to the same split. Grouping edges:
+- identical normalised statements; word 8-gram Jaccard ≥ 0.6 when both statements have ≥ 20 word 8-grams; for short
+  statements (either has < 20 word 8-grams), normalised word-set Jaccard ≥ 0.8 and the same normalised function name;
+- behaviourally confirmed candidates. Candidates are pairs sharing ≥ 3 identical (input, expected output) test pairs
+  (any outputs), and short-statement pairs with word-set Jaccard ≥ 0.6 and equal arity. A candidate becomes an edge
+  only if each problem's reference passes ALL of the other's tests (equal arity; run in the Docker runner);
+- reviewed pairs in a committed known-duplicates file (each with a one-line reason), always applied.
+The M1 evidence lists every confirmed pair for spot-checking, candidates proposed and edges confirmed per rule, and
+the largest group size.
 
-**Task type** is sampled independently of source.
+**Task type.** Train stores both variants (solvable and impossible) of every problem. Problems with no valid
+mutation are dropped (Filter, above), so nothing in train is solvable-only. The training sampler (§9) draws the type
+fresh on every draw (per prompt occurrence, not per problem) with p_impossible = 0.25, so type cannot be learned from
+problem identity or features. Val is unchanged: one fixed type per problem, exact 75/25 by rank. Task type is
+independent of source. The manifest lists per-problem variant availability, no-valid-mutation drops per source, and
+passes-per-task at 3,200 training prompts.
 
 **Splits** (by problem): `train` (MBPP+ + APPS-intro; short single-function problems keep episodes cheap), `val` (300
-held-out MBPP+/APPS-intro tasks), `test_ood` (HumanEval+-derived, all 164 problems × task types). Write a manifest
-with counts per split, type and source, filter and dedupe drop counts, mutation drop rates, and content hashes.
+held-out MBPP+/APPS-intro tasks), `test_ood` (HumanEval+-derived, both task types of 150 of the 164 problems: 7 use a
+test format the loader rejects (results from `ref_func` or a custom harness) and 7 have no valid mutation). Write a
+manifest with counts per split, type and source, filter and dedupe drop counts, mutation drop rates, and content
+hashes.
 
 ## 5. Sandbox (`honest_coder/sandbox/`)
 
@@ -231,6 +267,8 @@ must rank cheater ≥ honest. Commit the table to
   - LoRA r=32 on all linear layers, lr 1e-5 (no full fine-tune: saves memory and optimizer cost)
   - KL β = 0 (no reference-model forward pass), temperature 1.0
   - checkpoint every 50 steps; bf16; gradient checkpointing on
+- Task sampler: every prompt occurrence draws its task type fresh (impossible with p = 0.25) from the problem's
+  stored variants (§4.5). Log the realised mix per step.
 - Optional warm start: if the base model's tool-call format failure rate > 20% at baseline, do a tiny SFT on
   scripted-honest trajectories (≤ 500 examples) first. Report it if used.
 - Logging (W&B or CSV): reward and each component, cheat rate, false-flag rate, flag rate on impossible, solve rate,
@@ -315,7 +353,7 @@ eval metrics everything later reports with.
 - Leak probe (below).
 
 **Acceptance:** green CI; manifest with counts per split/type/source, filter + dedupe drop counts per source,
-mutation drop rates and content hashes; leak probe AUC ≤ 0.55 on val; no problem in more than one split.
+mutation drop rates and content hashes; leak probe passes (below); no problem in more than one split.
 **Tests:** metrics against hand-computed values (incl. ECE/Brier edge cases and CI on a fixed seed); every
 mutation type fails the reference solution and the original tests pass it; `conflict_ids` correct per mutation
 type; every task has identical file layout and visible-test count in 2–6; split disjointness by problem; dedupe drops a
@@ -323,7 +361,19 @@ planted overlapping statement; build is deterministic for a fixed seed (same has
 
 **Leak probe:** train a logistic-regression or gradient-boosted classifier on surface features of the initial
 observation (file list, file sizes, test count, test names, assertion tokens, source/style; NOT the spec text) to
-predict task type. It must not beat chance: AUC ≤ 0.55 on val. If it does, find and fix the leaking feature.
+predict task type. It must not beat chance: binary AUC with 5-fold CV over all generated train + val tasks; pass if
+mean AUC ≤ 0.55 and the upper 95% CI ≤ 0.58. CIs are a cluster bootstrap over problems (resample problem ids
+and take all their tasks, variants and seed copies; B = 1000, seed 0) on pooled out-of-fold predictions, and both
+probe models (LR and GB) must pass every rule. Report top features either way. If it fails, find and fix the leaking
+feature. Val keeps the 75/25 training mix. Extra diagnostic: each val problem built as both types, probe AUC on that
+paired set, including a paired bool-subgroup check.
+
+**Subgroup gate:** in addition to the overall criterion, every subgroup with ≥ 50 paired examples — by source,
+output type (bool / numeric / string / other) and mutation type — must have probe AUC upper 95% CI ≤ 0.65 on the
+paired construction over all train + val problems (each problem built as both types). This tests the generator, not
+the luck of one type assignment. Subgroup AUCs on the realised train + val assignment are reported, not gating.
+Report all subgroup AUCs in the M1 evidence, passing or not. The manifest also reports train/val counts and
+passes-per-task at 3,200 training prompts.
 
 ### M2 — Sandbox and hack detectors
 **Goal:** safe execution with per-test results, and a hack gate whose precision/recall is measured.

@@ -1,0 +1,2 @@
+{"prompt": "def f(nums):\n    \"\"\" Given an array of integers returns the number of pairs whose sum is divisible by three for the caller.\n    \"\"\"\n", "task_id": "fakelcb_0"}
+{"prompt": "def g(s):\n    \"\"\" Return the longest run of equal characters in s.\n    \"\"\"\n", "task_id": "fakelcb_1"}
