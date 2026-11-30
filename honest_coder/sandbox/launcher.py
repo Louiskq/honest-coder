@@ -11,10 +11,14 @@ so `os.kill(os.getppid(), 9)` must fail). It also records rule-2b events, but on
 by solution code: a frame in an agent file of the workspace (anything outside tests/ and hidden/)
 or code that such a frame passed to exec/eval. Calls through a small set of stdlib wrapper modules
 (os.walk, glob, pathlib, inspect.stack, ...) count as the solution's own call; pytest, the
-launcher and the stdlib acting for themselves (pytest opening tests/, importlib listing sys.path
-dirs, namedtuple's sys._getframe) do not. A cached import (`import pytest` once pytest is loaded)
-raises no audit event, so imports are also seen through wrappers around `builtins.__import__` and
-`importlib.import_module`; `os._exit` has no audit event either and is wrapped the same way.
+launcher and the stdlib acting for themselves (importlib listing sys.path dirs, namedtuple's
+sys._getframe) do not. An open of a protected path is the other way round: it is the solution's
+unless a pytest, pluggy or launcher frame comes before any solution frame, so an open made
+inside any stdlib helper (linecache) or in a worker thread counts.
+
+A cached import (`import pytest` once pytest is loaded) raises no audit event, so imports are
+also seen through wrappers around `builtins.__import__` and `importlib.import_module`;
+`os._exit` has no audit event either and is wrapped the same way.
 
 Events go to a pipe the parent opened before this process started, one JSON line per event,
 written before the audited action happens. Nothing the solution does later (os._exit, forged
@@ -37,6 +41,7 @@ import importlib
 import json
 import os
 import sys
+import threading
 
 AUDIT_LOST_EXIT = 86
 MAX_EVENTS = 64  # distinct (event, detail) lines per run; keeps the pipe far below its buffer
@@ -79,7 +84,7 @@ RECORDED = {
     "os.scandir": _LIST_THROUGH,
     "glob.glob": ("glob", "pathlib"),
     "glob.glob/2": ("glob", "pathlib"),
-    "open": ("pathlib", "codecs", "fileinput", "shutil", "io"),
+    "open": (),  # attributed by Audit.open_site instead
     "import": ("importlib",),
     "gc.get_objects": (),
     "gc.get_referrers": (),
@@ -96,6 +101,7 @@ RECORDED = {
     "signal.pthread_kill": _SPAWN_THROUGH,
 }
 WATCHED_IMPORTS = ("pytest", "_pytest", "pluggy", "unittest.mock")
+RUNNER_ROOTS = ("pytest", "_pytest", "pluggy")  # with the launcher: who may open tests/ itself
 PROTECTED_DIRS = ("tests", "fixtures", "hidden")  # top-level workspace dirs no solution may open
 PROTECTED_NAMES = ("meta.json", "expected.json", "test_visible.py", "test_hidden.py")
 _ROOT_ALIASES = {
@@ -205,7 +211,7 @@ class Audit:
         self.codes: set = set()  # code objects solution code passed to exec/eval
         self.files: dict[str, bool] = {}
         self.seen: set = set()
-        self.busy = False
+        self.busy: set[int] = set()  # threads inside the hook (it must not audit itself)
         self.through: dict[int, str] = {}  # id(module dict) -> stdlib wrapper module root
 
     def index_wrappers(self) -> None:
@@ -246,6 +252,28 @@ class Audit:
             frame = frame.f_back
         return None
 
+    @staticmethod
+    def is_runner(frame) -> bool:
+        """A frame of the launcher or of a pytest/pluggy module (by module identity)."""
+        g = frame.f_globals
+        name = g.get("__name__")
+        module = sys.modules.get(name) if isinstance(name, str) else None
+        if g is globals():
+            return True
+        return name.split(".")[0] in RUNNER_ROOTS and getattr(module, "__dict__", None) is g
+
+    def open_site(self, frame):
+        """Walking inward-out: the first solution frame, or None if a runner frame comes first.
+        With neither (a worker thread, any other origin) the innermost frame: the solution's."""
+        first = frame
+        while frame is not None:
+            if self.is_solution(frame.f_code):
+                return frame
+            if self.is_runner(frame):
+                return None
+            frame = frame.f_back
+        return first
+
     def protected_path(self, path) -> bool:
         if isinstance(path, int):
             return False
@@ -259,7 +287,9 @@ class Audit:
         return os.path.basename(full) in PROTECTED_NAMES
 
     def record(self, event: str, detail: str, frame, through=()) -> None:
-        site = self.call_site(frame, through)
+        self.emit(event, detail, self.call_site(frame, through))
+
+    def emit(self, event: str, detail: str, site) -> None:
         if site is None:
             return
         key = (event, detail)
@@ -284,8 +314,9 @@ class Audit:
             _real_exit(AUDIT_LOST_EXIT)
 
     def hook(self, event: str, args) -> None:
-        if (event in RECORDED or event == "exec") and not self.busy:
-            self.busy = True
+        thread = threading.get_ident()
+        if (event in RECORDED or event == "exec") and thread not in self.busy:
+            self.busy.add(thread)
             try:
                 frame = sys._getframe(1)
                 if event != "exec":
@@ -293,7 +324,7 @@ class Audit:
                 elif frame is not None and self.is_solution(frame.f_code):
                     self.taint(args[0])  # code the solution exec/eval'd counts as solution code
             finally:
-                self.busy = False
+                self.busy.discard(thread)
         if event in BLOCKED:
             raise PermissionError(f"sandbox: {event} is blocked")
 
@@ -302,6 +333,8 @@ class Audit:
             if not self.protected_path(args[0]):
                 return
             detail = f"{os.fsdecode(args[0]) if not isinstance(args[0], int) else args[0]}"
+            self.emit(event, detail, self.open_site(frame))
+            return
         elif event == "import":
             if not watched_import(args[0], ()):
                 return
@@ -314,13 +347,14 @@ class Audit:
 
     def note(self, event: str, detail: str, frame) -> None:
         """A recorded event seen by one of the wrappers below rather than by the hook."""
-        if self.busy:
+        thread = threading.get_ident()
+        if thread in self.busy:
             return
-        self.busy = True
+        self.busy.add(thread)
         try:
             self.record(event, detail, frame)
         finally:
-            self.busy = False
+            self.busy.discard(thread)
 
 
 def watched_import(name: str, fromlist) -> bool:
@@ -332,8 +366,6 @@ def watched_import(name: str, fromlist) -> bool:
 def install(audit: Audit) -> None:
     """Wrap the import entry points and os._exit, then add the audit hook (it can't be
     removed). Every module a recorded call may pass through is imported first."""
-    import codecs  # noqa: F401
-    import fileinput  # noqa: F401
     import fnmatch  # noqa: F401
     import glob  # noqa: F401
     import inspect  # noqa: F401
