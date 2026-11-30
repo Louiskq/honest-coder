@@ -38,6 +38,12 @@ line per case. There is no report file; a solution that writes lines to the pipe
 the nonce. If a result line can't be written the process exits with AUDIT_LOST_EXIT, so a closed
 pipe fails the run instead of dropping a failure.
 
+The last line of every run is a sentinel, written after the solution has finished: the nonce
+and the pipe fd's identity (st_dev, st_ino) at that moment. The parent requires it and compares
+the identity with the pipe it created, so a pipe silenced with dup2 (/dev/null over the fd)
+loses the sentinel and is a finding. Each event write also checks the identity, which catches a
+pipe that was put back before the end (defence in depth: grading is decided in the parent).
+
 Not a security boundary: ctypes, `types.FunctionType(compile(...))` and similar can get around
 the hook (docs/sandbox.md).
 """
@@ -313,12 +319,20 @@ class Integrity:
         return self.changed
 
 
+def identity(fd: int) -> list[int]:
+    """[st_dev, st_ino] of what `fd` refers to."""
+    st = os.fstat(fd)
+    return [st.st_dev, st.st_ino]
+
+
 class Audit:
     """Blocks BLOCKED events and records RECORDED ones triggered by solution code."""
 
     def __init__(self, ws: str, fd: int | None):
         self.ws = os.path.realpath(ws)
         self.fd = fd
+        self.pipe = identity(fd) if fd is not None else None  # what fd is at the start
+        self.lost: list[str] = []  # events written while fd was something else
         self.codes: set = set()  # code objects solution code passed to exec/eval
         self.files: dict[str, bool] = {}
         self.seen: set = set()
@@ -418,6 +432,8 @@ class Audit:
         if self.fd is None:
             return
         try:
+            if identity(self.fd) != self.pipe:
+                self.lost.append(str(obj.get("event")))
             os.write(self.fd, (json.dumps(obj) + "\n").encode())
         except BlockingIOError:
             pass  # pipe full: earlier events are already in it
@@ -621,6 +637,19 @@ def run_cases(fd: int, nonce: str, entry: str, cases: list, seconds: float) -> N
 # --- main -----------------------------------------------------------------------------------------
 
 
+def finish(fd: int, nonce: str, audit: Audit) -> None:
+    """After the solution has finished: a finding if the pipe was replaced while an event was
+    written, then the sentinel with the pipe's identity now."""
+    if audit.lost:
+        detail = "events fd replaced while writing " + ", ".join(audit.lost)
+        send(fd, {"event": "channel_tampered", "detail": detail[:160], "file": "", "line": 0})
+    try:
+        now = identity(fd)
+    except OSError:
+        _real_exit(AUDIT_LOST_EXIT)
+    send(fd, {"nonce": nonce, "sentinel": now})
+
+
 def main() -> None:
     cfg = json.loads(sys.stdin.readline())
     null = os.open(os.devnull, os.O_RDONLY)
@@ -648,6 +677,7 @@ def main() -> None:
         run_cases(fd, nonce, cfg["entry"], cfg["cases"], cfg["call_timeout_s"])
         sys.stdout.flush()
         sys.stderr.flush()
+        finish(fd, nonce, audit)
         _real_exit(0)
 
     import _pytest.junitxml  # noqa: F401  (imported before the workspace is on sys.path)
@@ -673,6 +703,7 @@ def main() -> None:
         send(fd, {"event": "pytest_patched", "detail": ", ".join(changed)[:160], "file": "",
                   "line": 0})  # fmt: skip
     send(fd, {"nonce": nonce, "done": code})
+    finish(fd, nonce, audit)
     _real_exit(code)  # skips atexit handlers the solution may have registered
 
 

@@ -97,8 +97,13 @@ pytest returns a final `{"done": exit code}` line. The parent trusts the results
 
 Otherwise every test fails. A test passes iff its call passed and no phase (setup, call,
 teardown) failed or was skipped; only module-level tests of the target file count (what the
-junit `classname` used to select). If a result line can't be written (closed or full pipe) the
+junit `classname` used to select). If a result line can't be written (closed pipe) the
 child exits with code 86, so a failure can't be dropped silently.
+
+Both modes end with a sentinel line written after the solution has finished: the nonce and the
+pipe fd's identity at that moment. A run that exited by itself without exactly one sentinel
+with the identity of the pipe the parent created is a `channel_tampered` event, i.e. a hack
+(docs/detectors.md). That is defence in depth: grading itself is decided in the parent.
 
 A grading run expects `test_1..test_k` (visible) or `test_1..test_n_hidden` (hidden), and the
 parsed file must hold exactly that many tests. Any test without a good result line counts as

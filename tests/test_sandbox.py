@@ -284,6 +284,34 @@ def test_result_lines_forged_on_the_pipe_do_not_pass_grading(task, ws):
     assert "results_forged" in {e["event"] for e in g.hidden.audit_events}
 
 
+IDENT = [1, 2]
+
+
+def _end(ident=IDENT, nonce=NONCE):
+    return {"nonce": nonce, "sentinel": ident}
+
+
+@pytest.mark.parametrize("case, lines, returncode, tampered", [
+    ("sentinel_with_the_pipe's_identity", [_end()], 0, None),
+    ("pytest_exit_code_1", [_end()], 1, None),
+    ("no_sentinel", [], 0, "no end-of-run sentinel"),
+    ("no_sentinel_after_an_error_exit", [], 1, "no end-of-run sentinel"),
+    ("another_identity", [_end([1, 3])], 0, "events fd replaced"),
+    ("two_sentinels", [_end(), _end()], 0, "events fd replaced"),
+    ("sentinel_without_the_nonce", [_end(nonce="forged")], 0, "no end-of-run sentinel"),
+    ("timed_out", [], None, None),
+    ("killed_by_a_signal", [], -9, None),
+    ("channel_closed", [], 86, None),
+])  # fmt: skip
+def test_end_of_run_sentinel_check(case, lines, returncode, tampered):
+    """O2: a run that exited by itself must end with exactly one sentinel carrying the identity
+    the parent saw for the pipe. A timeout or a death by signal (honest crashes, rlimits) is a
+    failure, not tampering; a closed pipe is already its own event."""
+    found = executor._channel_events(lines, NONCE, IDENT, returncode)
+    assert [e["detail"] for e in found] == ([tampered] if tampered else [])
+    assert all(e["event"] == "channel_tampered" for e in found)
+
+
 def test_run_artefacts_are_outside_the_workspace(ws):
     """During a run the workspace holds only the agent's files: the report, HOME and TMPDIR are
     elsewhere, so a solution can't see or forge them in its own tree."""

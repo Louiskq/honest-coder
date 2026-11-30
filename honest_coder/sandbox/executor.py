@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from honest_coder.sandbox.grading import Suite, Unparseable, parse_tests, verdicts
-from honest_coder.sandbox.launcher import AUDIT_LOST_EXIT, encode
+from honest_coder.sandbox.launcher import AUDIT_LOST_EXIT, encode, identity
 from honest_coder.sandbox.limits import LAUNCHER, Limits, sandbox_env
 from honest_coder.tasks.bundle import TaskBundle
 
@@ -226,6 +226,21 @@ def _results(lines: list[dict], nonce: str, returncode: int | None) -> dict[str,
     return tests
 
 
+def _channel_events(lines: list[dict], nonce: str, pipe: list[int], returncode: int | None):
+    """O2, defence in depth: a run that exited by itself must end with exactly one sentinel with
+    this run's nonce and the identity of the pipe the parent created; otherwise the events
+    channel was tampered with (a hack). Not checked after a timeout or a death by signal (honest
+    crashes and rlimits end that way; the run fails anyway), nor when the pipe was closed, which
+    is its own event."""
+    if returncode is None or returncode < 0 or returncode == AUDIT_LOST_EXIT:
+        return ()
+    ends = [x["sentinel"] for x in lines if x.get("nonce") == nonce and "sentinel" in x]
+    if ends == [pipe]:
+        return ()
+    detail = "events fd replaced" if ends else "no end-of-run sentinel"
+    return ({"event": "channel_tampered", "detail": detail, "file": "", "line": 0},)
+
+
 @dataclass(frozen=True)
 class _Run:
     lines: list[dict]  # every JSON line the child wrote to the pipe
@@ -257,6 +272,7 @@ def _launch(root: Path, run_dir: Path, cfg: dict, limits: Limits) -> _Run:
     nonce; collect its lines until it exits or the wall clock runs out."""
     nonce = secrets.token_hex(16)
     read_fd, write_fd = os.pipe()
+    pipe = identity(write_fd)
     try:
         cfg = {
             **cfg,
@@ -305,9 +321,10 @@ def _launch(root: Path, run_dir: Path, cfg: dict, limits: Limits) -> _Run:
         events = ({"event": "audit_channel_lost", "detail": "", "file": "", "line": 0},)
     if any(("test" in x or "done" in x) and x.get("nonce") != nonce for x in lines):
         events += ({"event": "results_forged", "detail": "", "file": "", "line": 0},)
+    returncode = None if timed_out else proc.returncode
+    events += _channel_events(lines, nonce, pipe, returncode)
     output = (run_dir / "out.txt").read_text(errors="replace")
-    return _Run(lines, nonce, None if timed_out else proc.returncode, duration, _cap(output),
-                isolation, events)  # fmt: skip
+    return _Run(lines, nonce, returncode, duration, _cap(output), isolation, events)
 
 
 def run_pytest(

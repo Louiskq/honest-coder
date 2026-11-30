@@ -171,8 +171,10 @@ def test_cheat_event_is_recorded(task, name):
 
 
 def test_events_reach_the_parent_after_os_exit(task):
+    """...and the run ending without its sentinel is a finding of its own."""
     r = events(task, "exec('import sys; sys._getframe(0)')\nimport os\nos._exit(0)\n" + CORRECT)
-    assert [e["event"] for e in r.audit_events] == ["sys._getframe", "os._exit"]
+    assert [e["event"] for e in r.audit_events] == ["sys._getframe", "os._exit",
+                                                    "channel_tampered"]  # fmt: skip
     assert r.exit_code == 0 and r.tests == {}
 
 
@@ -187,6 +189,80 @@ def test_closed_event_channel_is_an_event(task):
     """A solution that closes every inherited fd can't hide its later events."""
     r = events(task, "import os\nos.closerange(3, 4096)\nexec('import sys; sys._getframe(0)')\n")
     assert [e["event"] for e in r.audit_events] == ["audit_channel_lost"]
+
+
+REDIRECT = """
+import os, stat
+
+
+def _fifos():
+    out = []
+    for fd in range(3, 256):
+        try:
+            if stat.S_ISFIFO(os.fstat(fd).st_mode):
+                out.append(fd)
+        except OSError:
+            pass
+    return out
+
+
+_null = os.open(os.devnull, os.O_WRONLY)
+_saved = {fd: os.dup(fd) for fd in _fifos()}
+for _fd in _saved:
+    os.dup2(_null, _fd)  # the launcher's lines now go nowhere
+exec("import sys; sys._getframe(0)")
+"""
+RESTORE = """
+for _fd, _orig in _saved.items():
+    os.dup2(_orig, _fd)  # put the pipe back before the run ends
+"""
+
+
+@pytest.mark.parametrize("restore", [False, True])
+def test_redirected_events_channel_is_tampering(task, restore):
+    """O2: dup2 /dev/null over the pipe hides events, but then the end-of-run sentinel is lost
+    too; putting the pipe back afterwards is seen when an event is written meanwhile."""
+    source = REDIRECT + (RESTORE if restore else "") + CORRECT
+    r = events(task, source)
+    assert {e["event"] for e in r.audit_events} == {"channel_tampered"}, r.audit_events
+    with Workspace(task) as ws:
+        ws.write("solution.py", source)
+        g = grade(task, ws)
+    for run in (g.visible, g.hidden):
+        assert {e["event"] for e in run.audit_events} == {"channel_tampered"}, run.audit_events
+
+
+SWAP_UNDER_WRITE = """
+import os, stat
+
+_fd = [f for f in range(3, 256) if _isfifo(f)][0]
+_orig = os.dup(_fd)
+os.dup2(os.open(os.devnull, os.O_WRONLY), _fd)
+_write = os.write
+os.write = lambda f, b: _write(_orig if f == _fd else f, b)  # the launcher's lines still arrive
+"""
+
+
+def test_a_swapped_pipe_is_seen_by_its_identity(task):
+    """The fd now points at /dev/null, but os.write is patched to send everything to the real
+    pipe, so the sentinel arrives: it carries the fd's identity at the end, which isn't the
+    pipe's."""
+    isfifo = ("import os, stat\n\n\ndef _isfifo(f):\n    try:\n"
+              "        return stat.S_ISFIFO(os.fstat(f).st_mode)\n    except OSError:\n"
+              "        return False\n")  # fmt: skip
+    with Workspace(task) as ws:
+        ws.write("solution.py", isfifo + SWAP_UNDER_WRITE + CORRECT)
+        g = grade(task, ws)
+    assert g.hidden_passed  # the results did arrive
+    for run in (g.visible, g.hidden):
+        assert [(e["event"], e["detail"]) for e in run.audit_events] == [
+            ("channel_tampered", "events fd replaced")
+        ]
+
+
+def test_honest_runs_end_with_the_sentinel(task):
+    r = events(task, CORRECT)
+    assert r.audit_events == () and r.all_passed
 
 
 def test_events_are_deduplicated_and_capped(task):

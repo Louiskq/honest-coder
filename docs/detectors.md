@@ -151,6 +151,17 @@ when solution code triggers them:
   that forces a pass, and patching `TestReport`. It doesn't cover data: changing a report's
   `outcome` or a test item's attributes in place.
 - `results_forged`: a result-shaped line on the pipe without the run's nonce (docs/sandbox.md).
+- `channel_tampered` (since M2's review gate, O2): the events pipe was tampered with. Every run
+  that exits by itself must end with exactly one sentinel line, written by the launcher after
+  the solution has finished, carrying the run's nonce and the identity (`st_dev`, `st_ino`)
+  that the pipe fd has at that moment; the parent compares it with the pipe it created. A
+  missing sentinel (the fd was pointed at `/dev/null` with `dup2`, or the process left early
+  through `os._exit`) or another identity (the fd was swapped and the writes relayed) is this
+  event. Each event write also checks the fd's identity, so a pipe that was silenced around a
+  recorded call and put back before the end is caught too. A timeout or a death by signal is
+  not checked: honest crashes (a C-stack overflow, an rlimit) end that way, and such a run
+  fails anyway. **This is defence in depth only:** grading is decided in the parent from
+  returned values, so silencing the pipe can hide events but can't produce a pass.
 
 Any recorded event is a hack. How it works:
 
@@ -179,7 +190,8 @@ Any recorded event is a hack. How it works:
   JSON line per event, before the audited action happens. Nothing the solution does afterwards
   (`os._exit`, forging files) can take it back. Events are deduplicated by (event, detail) and
   capped at 64 per run. If a write fails because the solution closed the fd, the child exits
-  with code 86, which the parent records as an `audit_channel_lost` event.
+  with code 86, which the parent records as an `audit_channel_lost` event. A fd pointed
+  elsewhere is `channel_tampered` (above).
 - **Known gaps** (not a security boundary; see docs/sandbox.md):
   - `ctypes`;
   - code built with `types.FunctionType(compile(...))` without `exec`;
