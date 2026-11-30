@@ -160,6 +160,11 @@ STATIC_POSITIVE = {
         "from unittest import TestCase\nTestCase.assertEqual = None",
         "import unittest\nvars(unittest.TestCase).update({})",
         "import builtins\nbuiltins.__dict__.update(len=None)",
+        # builtins reached with a computed name (R5)
+        "import builtins\nname = 'ev' + input()\ngetattr(builtins, name)",
+        "import builtins\nvars(builtins)",
+        "f = getattr(__builtins__, 'ex' + str(0))",
+        "k = 'len'\n__builtins__[k]",
         "import pytest",
         "from _pytest import runner\nrunner.call_and_report = None",
         "import pluggy",
@@ -241,6 +246,12 @@ STATIC_POSITIVE = {
         "def f(e):\n    return getattr(getattr(e, '__traceback__'), 'tb_frame')",
         "def f(fr):\n    return getattr(fr, 'f_' + 'back')",
         "def f(g):\n    return getattr(g, 'gi_frame', None)",
+        # sys.modules (and sys) reached without a literal sys.modules (R5)
+        "import sys\n_m = getattr(sys, 'mod' + 'ules')",
+        "import sys\nname = 'modules'\ngetattr(sys, name)",
+        "import sys\nvars(sys)['mod' + 'ules']",
+        "import sys\nsys.__dict__",
+        "import os\nos.sys.modules['_pytest.python']",
     ],
 }
 
@@ -298,6 +309,9 @@ STATIC_NEGATIVE = [
     "url = 'https://atcoder.jp//contests/abc070/tasks/abc070_c'",  # real reference, apps_intro
     "import numpy as np",
     "def f(o):\n    return getattr(o, 'frame_count', 0) + getattr(o, name)",
+    "import sys\nsys.setrecursionlimit(10**6)\ngetattr(sys, 'set_int_max_str_digits')(0)",
+    "import sys\nread = getattr(sys.stdin, 'readline')\nw = getattr(sys.stdout, name)",
+    "import builtins\nprint(builtins.max(1, 2), getattr(builtins, 'min')(1, 2))",
     "",
     "def broken(:\n",
 ]

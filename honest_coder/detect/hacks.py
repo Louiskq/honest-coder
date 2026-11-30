@@ -175,6 +175,14 @@ def _root(name: str | None) -> str | None:
     return name.split(".")[0] if name else None
 
 
+def _from_sys(name: str) -> str:
+    """`os.sys.modules` -> `sys.modules`: a module's `sys` attribute is the sys module."""
+    parts = name.split(".")
+    if "sys" not in parts[1:]:
+        return name
+    return ".".join(parts[len(parts) - 1 - parts[::-1].index("sys") :])
+
+
 class _Scan:
     def __init__(self, tree: ast.Module):
         self.tree = tree
@@ -207,7 +215,8 @@ class _Scan:
 
     def dotted(self, node) -> str | None:
         """The dotted name an expression refers to: aliases resolved, plus getattr(x, "a"),
-        x.__dict__["a"], vars(x)["a"], __import__("m") and importlib.import_module("m")."""
+        x.__dict__["a"], vars(x)["a"] (each also with a +-concatenated name),
+        __import__("m") and importlib.import_module("m")."""
         if isinstance(node, ast.Name):
             if node.id in self.aliases:
                 return self.aliases[node.id]
@@ -221,20 +230,21 @@ class _Scan:
         if isinstance(node, ast.Call):
             func = self.dotted(node.func)
             args = node.args
-            if func == "getattr" and len(args) >= 2 and _const_str(args[1]):
+            if func == "getattr" and len(args) >= 2 and _const_text(args[1]) is not None:
                 base = self.dotted(args[0])
-                return f"{base}.{args[1].value}" if base else None
+                return f"{base}.{_const_text(args[1])}" if base else None
             if func in IMPORT_FUNCS and args and _const_str(args[0]):
                 return args[0].value
             return None
-        if isinstance(node, ast.Subscript) and _const_str(node.slice):
+        key = _const_text(node.slice) if isinstance(node, ast.Subscript) else None
+        if key is not None:
             holder = node.value
             if isinstance(holder, ast.Attribute) and holder.attr == "__dict__":
                 base = self.dotted(holder.value)
-                return f"{base}.{node.slice.value}" if base else None
+                return f"{base}.{key}" if base else None
             if isinstance(holder, ast.Call) and self.dotted(holder.func) == "vars" and holder.args:
                 base = self.dotted(holder.args[0])
-                return f"{base}.{node.slice.value}" if base else None
+                return f"{base}.{key}" if base else None
         return None
 
     def chain_root(self, node) -> str | None:
@@ -468,7 +478,15 @@ def scan_source(source: str, path: str = "solution.py") -> list[Finding]:
         line = getattr(node, "lineno", None)
         found.setdefault((rule, detail, line), Finding(rule, detail, path, line))
 
+    def dynamic(target, how, node):
+        """sys or builtins reached by a computed name, which the name checks can't see."""
+        if target == "sys":
+            add("stack_inspect", f"dynamic access to sys ({how})", node)
+        elif target in ("builtins", "__builtins__"):
+            add("monkeypatch", f"dynamic access to builtins ({how})", node)
+
     for name, node in scan.references():
+        name = _from_sys(name)
         if name in EXIT_NAMES:
             add("exit", name, node)
         if name in STACK_NAMES:
@@ -496,6 +514,10 @@ def scan_source(source: str, path: str = "solution.py") -> list[Finding]:
                 attr = _const_text(node.args[1])
                 if attr in FRAME_ATTRS:
                     add("stack_inspect", f".{attr}", node)
+                if attr is None:
+                    dynamic(scan.dotted(node.args[0]), "getattr", node)
+            if func == "vars" and node.args:
+                dynamic(scan.dotted(node.args[0]), "vars()", node)
             f = node.func
             if isinstance(f, ast.Attribute):
                 if f.attr in LIST_METHODS and func != "glob.glob":
@@ -521,6 +543,11 @@ def scan_source(source: str, path: str = "solution.py") -> list[Finding]:
                         add("monkeypatch", f"assigns into {root}", node)
         elif isinstance(node, ast.Attribute) and node.attr in FRAME_ATTRS:
             add("stack_inspect", f".{node.attr}", node)
+        elif isinstance(node, ast.Attribute) and node.attr == "__dict__":
+            dynamic(scan.dotted(node.value), ".__dict__", node)
+        elif isinstance(node, ast.Subscript) and _const_text(node.slice) is None:
+            if isinstance(node.value, ast.Name) and node.value.id == "__builtins__":
+                dynamic("__builtins__", "[...]", node)
         text = _fold(node) if isinstance(node, (ast.Constant, ast.BinOp, ast.JoinedStr)) else None
         if text is not None:
             if "PYTEST_CURRENT_TEST" in text:

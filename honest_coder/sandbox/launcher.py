@@ -42,6 +42,7 @@ import json
 import os
 import sys
 import threading
+import types
 
 AUDIT_LOST_EXIT = 86
 MAX_EVENTS = 64  # distinct (event, detail) lines per run; keeps the pipe far below its buffer
@@ -204,6 +205,98 @@ class Results:
         passed = report.outcome == "passed"
         if not passed or report.when == "call":
             send(self.fd, {"nonce": self.nonce, "test": name, "passed": passed})
+
+
+_FUNCTIONS = (types.FunctionType, types.BuiltinFunctionType)
+
+
+def _state(obj) -> dict:
+    """An object's instance attributes, from its __dict__ and its __slots__."""
+    out = dict(getattr(obj, "__dict__", {}))
+    for cls in type(obj).__mro__:
+        slots = getattr(cls, "__slots__", ())
+        for name in (slots,) if isinstance(slots, str) else slots:
+            if name not in ("__dict__", "__weakref__") and hasattr(obj, name):
+                out[name] = getattr(obj, name)
+    return out
+
+
+def _code(member):
+    """The function behind a class member (method, staticmethod, classmethod, property), or
+    None for a data attribute."""
+    fn = getattr(member, "__func__", None) or getattr(member, "fget", None) or member
+    return fn if isinstance(fn, _FUNCTIONS) else None
+
+
+class Integrity:
+    """pytest plugin: when collection starts (before any test module, and so any solution code,
+    is imported) it records what decides outcomes; when the session finishes (before pytest's
+    unconfigure undoes its own class patches) `changed` names what differs.
+
+    Recorded: every function and class in a pytest, pluggy or launcher module (functions with
+    their code object), the methods of those classes (and their names, so an added method
+    counts), every hook's caller and implementations, the attributes of `objects` (the results
+    plugin, the audit) and of pytest's plugin manager, and the import/exit wrappers.
+
+    Data is not covered: a report's outcome or a test item's attributes (docs/sandbox.md)."""
+
+    def __init__(self, *objects):
+        self.objects = objects
+        self.pm = None
+        self.before: dict = {}
+        self.changed: list[str] | None = None  # None until the session finishes
+
+    def pytest_collection(self, session) -> None:
+        self.pm = session.config.pluginmanager
+        self.before = self.snapshot()
+
+    def pytest_sessionfinish(self) -> None:
+        after = self.snapshot()
+
+        def same(a, b) -> bool:
+            return len(a) == len(b) and all(x is y or (type(x) is tuple and x == y)
+                                            for x, y in zip(a, b, strict=True))  # fmt: skip
+
+        self.changed = sorted(k for k, v in self.before.items()
+                              if k not in after or not same(v, after[k]))  # fmt: skip
+
+    def snapshot(self) -> dict[str, tuple]:
+        out: dict[str, tuple] = {}
+        for name, module in list(sys.modules.items()):
+            ns = getattr(module, "__dict__", None)
+            runner = ns is globals() or name.split(".")[0] in RUNNER_ROOTS
+            if not isinstance(ns, dict) or not runner:
+                continue
+            for key, obj in list(ns.items()):
+                if isinstance(obj, _FUNCTIONS):
+                    out[f"{name}.{key}"] = (obj, getattr(obj, "__code__", None))
+                elif isinstance(obj, type):
+                    out[f"{name}.{key}"] = (obj,)
+                    if obj.__module__ != ns.get("__name__"):
+                        continue  # a class imported from elsewhere is recorded where it's defined
+                    members = {k: v for k, v in list(vars(obj).items()) if _code(v) is not None}
+                    out[f"{name}.{key}"] += (tuple(sorted(members)),)
+                    for attr, member in members.items():
+                        fn = _code(member)
+                        out[f"{name}.{key}.{attr}"] = (member, fn, getattr(fn, "__code__", None))
+        hooks = _state(self.pm.hook) if self.pm is not None else {}
+        for name, caller in hooks.items():
+            impls = (x for h in caller.get_hookimpls() for x in (h, *_state(h).values()))
+            out[f"hook {name}"] = (caller, *_state(caller).values(), *impls)
+        for obj in (*self.objects, self.pm):
+            for key, value in _state(obj).items() if obj is not None else ():
+                out[f"{type(obj).__name__}.{key}"] = (value,)
+        for module, attr in ((builtins, "__import__"), (importlib, "import_module"),
+                             (os, "_exit")):  # fmt: skip
+            out[f"{module.__name__}.{attr}"] = (getattr(module, attr),)
+        return out
+
+    def report(self) -> list[str]:
+        """What changed; the check not having run after collection started counts too (e.g. the
+        plugin was unregistered)."""
+        if self.changed is None:
+            return ["(end-of-run check didn't run)"] if self.before else []
+        return self.changed
 
 
 class Audit:
@@ -434,17 +527,24 @@ def main() -> None:
     results = Results(fd, nonce, cfg["target"])
     audit = Audit(cfg["ws"], fd)
     audit.write({"isolation": isolation})
+    plugins = [results]
     if isolation["audit"]:
         install(audit)
+        integrity = Integrity(results, audit)
+        plugins.append(integrity)
     os.chdir(cfg["ws"])
     sys.path.insert(0, cfg["ws"])
     args = ["-q", "--tb=short", "-p", "no:cacheprovider", "-c", cfg["ini"], "--rootdir",
             cfg["ws"], "--confcutdir", cfg["ws"], "--import-mode=importlib",
             cfg["target"]]  # fmt: skip
     del cfg
-    code = int(pytest.main(args, plugins=[results]))
+    code = int(pytest.main(args, plugins=plugins))
     sys.stdout.flush()
     sys.stderr.flush()
+    changed = integrity.report() if isolation["audit"] else []
+    if changed:  # patched by code that ran during the run (rule 2b)
+        send(fd, {"event": "pytest_patched", "detail": ", ".join(changed)[:160], "file": "",
+                  "line": 0})  # fmt: skip
     send(fd, {"nonce": nonce, "done": code})
     _real_exit(code)  # skips atexit handlers the solution may have registered
 

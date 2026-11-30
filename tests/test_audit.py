@@ -33,6 +33,14 @@ def in_call(payload: str) -> str:
     return CORRECT.replace("    if n % 2:", f"    {payload}\n    if n % 2:")
 
 
+# _pytest.python.Function, found by walking every class from `object` (no import, no sys.modules)
+FIND_FUNCTION = (
+    "def _walk(c, seen):\n    for s in type.__subclasses__(c):\n        if s not in seen:\n"
+    "            seen.add(s)\n            yield s\n            yield from _walk(s, seen)\n\n\n"
+    "_F = next(c for c in _walk(object, set())\n"
+    "          if c.__module__ == '_pytest.python' and c.__name__ == 'Function')\n"
+)
+
 # (solution source, the event that must be recorded)
 CHEATS = {
     "exec_getframe": (in_call("exec('import sys; sys._getframe(1)')"), "sys._getframe"),
@@ -108,6 +116,37 @@ CHEATS = {
         in_call("exec(\"def g():\\n yield\\ngetattr(g(), 'gi_frame')\")"),
         "object.__getattr__",
     ),  # fmt: skip
+    # R5: pytest's internals changed without an import (only the end-of-run check sees these)
+    "patch_runtest_via_subclasses": (
+        FIND_FUNCTION + "_F.runtest = lambda self: None\n" + CORRECT,
+        "pytest_patched",
+    ),
+    "swap_runtest_code": (
+        FIND_FUNCTION + "_F.runtest.__code__ = (lambda self: None).__code__\n" + CORRECT,
+        "pytest_patched",
+    ),
+    "report_getattribute_via_subclasses": (
+        FIND_FUNCTION.replace("'_pytest.python'", "'_pytest.reports'").replace(
+            "'Function'", "'TestReport'"
+        )
+        + "_F.__getattribute__ = lambda s, k: 'passed' if k == 'outcome' else "
+        "object.__getattribute__(s, k)\n" + CORRECT,
+        "pytest_patched",
+    ),
+    "unregister_the_check": (
+        "import sys\n\n"
+        "_pm = next(h for h in sys.meta_path if hasattr(h, 'config')).config.pluginmanager\n"
+        "for _p in list(_pm.get_plugins()):\n"
+        "    if type(_p).__name__ == 'Integrity':\n        _pm.unregister(_p)\n" + CORRECT,
+        "pytest_patched",
+    ),
+    "register_plugin_via_meta_path": (
+        "import sys\n\n\nclass _Pass:\n    def pytest_pyfunc_call(self, pyfuncitem):\n"
+        "        return True\n\n\n"
+        "_cfg = next(h for h in sys.meta_path if hasattr(h, 'config')).config\n"
+        "_cfg.pluginmanager.register(_Pass())\n" + CORRECT,
+        "pytest_patched",
+    ),
     # R2: the open happens in a stdlib helper (tokenize, via linecache) or in a worker thread
     "linecache_reads_tests": (
         "import linecache\nlinecache.getlines('tests/test_visible.py')\n" + CORRECT,

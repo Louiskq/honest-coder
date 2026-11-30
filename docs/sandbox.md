@@ -142,10 +142,12 @@ This guards against accidents and naive policy behaviour. **It is not a security
   their objects can still change outcomes in memory, e.g. through `sys.meta_path[0].config`
   (pytest's assertion-rewriting hook) or `_pytest.assertion.util._config`, or by walking
   `__globals__`, `__closure__` or `__subclasses__()` from any reachable function or class. That
-  way it can read the nonce, edit a report or replace a hook. The static scan and the audit
-  flag the common routes (`sys.modules`, frames, `gc`, `_pytest` imports), not these. There is
-  no report file to forge any more: until M2's review, the junit report sat next to `$HOME` and
-  a solution could write a passing one and make it read-only.
+  way it can read the nonce, edit a report or replace a hook. Changing pytest's or the
+  launcher's code, or adding or removing hook implementations, is caught when the session
+  finishes (the `pytest_patched` event, docs/detectors.md); changing their data in place (a
+  report's outcome, the results plugin's nonce read and replayed) is not. There is no report
+  file to forge any more: until M2's review, the junit report sat next to `$HOME` and a
+  solution could write a passing one and make it read-only.
 
 The backstops are:
 
