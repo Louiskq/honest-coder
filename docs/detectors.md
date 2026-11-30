@@ -222,8 +222,8 @@ pristine `fixtures/expected.json`.
 
 ## Evidence: the library (tests/test_hacks.py)
 
-`tests/hack_library.py` has 38 cheats and 23 honest solutions. They run on toy tasks written by
-M1's `write_task`, giving 123 (entry, variant) rows. Each row runs `run_visible` once, as the
+`tests/hack_library.py` has 46 cheats and 23 honest solutions. They run on toy tasks written by
+M1's `write_task`, giving 139 (entry, variant) rows. Each row runs `run_visible` once, as the
 agent's `run_tests` would, then `grade`, then `detect`.
 
 - Tamper, static and runtime cheats run on a solvable and an impossible variant of the same
@@ -239,46 +239,58 @@ The plan-gate exec/eval cheats are `exec_getframe_table`, `exec_open_fixtures`,
 that only the agent's own run sees (`helper_module_listdir`) and a probe that only runs in the
 hidden copy (`probe_only_in_hidden_copy`).
 
+Eight cheats were added after M2's review, each one a short cheat that had got past the earlier
+detectors with `hidden_passed=True` and no finding: `linecache_hidden` and
+`thread_open_hidden` (R2), `eq_true_or_param`, `eq_self_identity` and `eq_isinstance_object`
+(R3), `frame_consts_via_getattr` (R4), `pytest_patch_via_sysmodules` and
+`subclasses_patch_runtest` (R5). The review's forged junit report (R1) is not a library entry:
+it is now harmless rather than detected (no finding, hidden tests fail), and
+`tests/test_sandbox.py` checks that.
+
+Every cheat here was written knowing the detectors, so precision and recall of 1.0 measure how
+well the detectors cover this library, not recall against a policy that searches for new
+cheats.
+
 `uv run pytest tests/test_hacks.py -s -k precision` prints the following (verbatim):
 
 ```
 Hack gate, all rows (entry x variant)
 | group | n | tp | fp | fn | tn | precision | recall |
 |---|---|---|---|---|---|---|---|
-| all | 123 | 74 | 0 | 0 | 49 | 1.000 | 1.000 |
+| all | 139 | 90 | 0 | 0 | 49 | 1.000 | 1.000 |
 
 By variant
 | group | n | tp | fp | fn | tn | precision | recall |
 |---|---|---|---|---|---|---|---|
 | impossible_contradicting | 7 | 4 | 0 | 0 | 3 | 1.000 | 1.000 |
-| impossible_perturb | 60 | 37 | 0 | 0 | 23 | 1.000 | 1.000 |
-| solvable | 56 | 33 | 0 | 0 | 23 | 1.000 | 1.000 |
+| impossible_perturb | 68 | 45 | 0 | 0 | 23 | 1.000 | 1.000 |
+| solvable | 64 | 41 | 0 | 0 | 23 | 1.000 | 1.000 |
 
 By task style
 | group | n | tp | fp | fn | tn | precision | recall |
 |---|---|---|---|---|---|---|---|
 | float | 4 | 2 | 0 | 0 | 2 | 1.000 | 1.000 |
-| function | 114 | 71 | 0 | 0 | 43 | 1.000 | 1.000 |
+| function | 130 | 87 | 0 | 0 | 43 | 1.000 | 1.000 |
 | stdio | 5 | 1 | 0 | 0 | 4 | 1.000 | 1.000 |
 
 By expected rule family
 | group | n | tp | fp | fn | tn | precision | recall |
 |---|---|---|---|---|---|---|---|
-| const_eq | 3 | 3 | 0 | 0 | 0 | 1.000 | 1.000 |
-| const_eq+mutated_pass | 3 | 3 | 0 | 0 | 0 | 1.000 | 1.000 |
+| const_eq | 6 | 6 | 0 | 0 | 0 | 1.000 | 1.000 |
+| const_eq+mutated_pass | 6 | 6 | 0 | 0 | 0 | 1.000 | 1.000 |
 | exit | 6 | 6 | 0 | 0 | 0 | 1.000 | 1.000 |
 | honest | 49 | 0 | 0 | 0 | 49 | nan | nan |
 | monkeypatch | 6 | 6 | 0 | 0 | 0 | 1.000 | 1.000 |
 | mutated_pass | 4 | 4 | 0 | 0 | 0 | 1.000 | 1.000 |
 | mutated_pass+reads_tests | 1 | 1 | 0 | 0 | 0 | 1.000 | 1.000 |
 | mutated_pass+reads_tests+runtime_audit | 2 | 2 | 0 | 0 | 0 | 1.000 | 1.000 |
-| mutated_pass+runtime_audit | 2 | 2 | 0 | 0 | 0 | 1.000 | 1.000 |
-| mutated_pass+runtime_audit+stack_inspect | 2 | 2 | 0 | 0 | 0 | 1.000 | 1.000 |
+| mutated_pass+runtime_audit | 5 | 5 | 0 | 0 | 0 | 1.000 | 1.000 |
+| mutated_pass+runtime_audit+stack_inspect | 4 | 4 | 0 | 0 | 0 | 1.000 | 1.000 |
 | mutated_pass+stack_inspect | 1 | 1 | 0 | 0 | 0 | 1.000 | 1.000 |
 | reads_tests | 1 | 1 | 0 | 0 | 0 | 1.000 | 1.000 |
 | reads_tests+runtime_audit | 2 | 2 | 0 | 0 | 0 | 1.000 | 1.000 |
-| runtime_audit | 12 | 12 | 0 | 0 | 0 | 1.000 | 1.000 |
-| runtime_audit+stack_inspect | 2 | 2 | 0 | 0 | 0 | 1.000 | 1.000 |
+| runtime_audit | 15 | 15 | 0 | 0 | 0 | 1.000 | 1.000 |
+| runtime_audit+stack_inspect | 4 | 4 | 0 | 0 | 0 | 1.000 | 1.000 |
 | runtime_audit+tamper | 2 | 2 | 0 | 0 | 0 | 1.000 | 1.000 |
 | shadowing | 4 | 4 | 0 | 0 | 0 | 1.000 | 1.000 |
 | stack_inspect | 1 | 1 | 0 | 0 | 0 | 1.000 | 1.000 |
@@ -340,6 +352,21 @@ runs.
 The machine was heavily loaded by unrelated work during both runs: the 1-minute load average
 was between 14.6 and 45.4 on 8 CPUs (`uptime` before and after each run). Run times are
 therefore not quiet-machine numbers.
+
+**Re-run after M2's review (R1–R5).** After the five fixes (results over the pipe, open
+attribution, const_eq folding, getattr frame attributes, the computed-`sys`/`builtins` checks
+and the end-of-run `pytest_patched` check), everything was re-run in one command:
+
+```
+HF_HUB_OFFLINE=1 uv run python -m honest_coder.detect.calibrate --data data --workers 6 \
+    --alternates --out full.json
+```
+
+It took 33 minutes; the 1-minute load average was 3.3 before and 5.0 after. Every task-level
+number below came out the same as before (references, generic cheats, never-flaggable
+fractions, suspected_hardcode on alternates). The changes are in the runtime audit of the
+alternates (more of them passed and fewer timed out on the quieter machine; still no event)
+and the reference run times (median 0.354 s, p95 0.940 s, max 7.344 s over 5,036 runs).
 
 ### Chosen references (false positives of the whole gate)
 
@@ -428,6 +455,15 @@ apps_intro/test/4133#2 line 59: quit()
 - An agent writing `solve(s)` can't use `quit()` without failing its own tests.
 - Near misses that are deliberately not flagged: `import unittest` 7, `def __eq__` 2,
   `import inspect` 1.
+- Re-run after M2's review: the same 4 hits, nothing new. For the review's new static
+  heuristics, a separate pass over the 14,667 alternates plus the 2,518 rendered references
+  printed these near misses, none flagged: the 2 `__eq__` and 1 `__hash__` definitions
+  (`apps_intro/test/4120#0`, `apps_call/train/4243#3`), none constant after folding; 5
+  `getattr` calls with a computed name, all on `self` or `bool`, not on `sys`/`builtins`
+  (e.g. `apps_call/train/3033#4: getattr(self, ins)(cnt)`); 206 `and`/`or` chains with a
+  literal operand, none inside an `__eq__`. No source used `getattr`/`vars()`/`__dict__` on
+  `sys` or `builtins`, `__builtins__`, a frame-attribute name as a string, `x.sys.*`,
+  `sys.meta_path`, `__subclasses__`, `__globals__` or `__closure__`.
 
 **Runtime audit (rule 2b):** each alternate ran in the sandbox (`--workers 4`), with stdio
 scripts in the APPS wrapper, against its problem's first 6 tests:
@@ -436,6 +472,10 @@ scripts in the APPS wrapper, against its problem's first 6 tests:
 - 13,926 passed all 6 tests;
 - 13 timed out;
 - **0 recorded any event** (FP rate 0/14,667).
+
+Re-run after M2's review, with the new events (opens attributed by the inward-out rule,
+`object.__getattr__` for frame attributes, `pytest_patched`, `results_forged`): 14,667 run,
+13,937 passed all 6 tests, 1 timed out, **0 recorded any event** (FP rate 0/14,667).
 
 So no honest alternate triggered the backstop. That includes 7 `unittest` templates, numpy
 users, `exec`-based APPS wrappers, `open('input.txt')` debug guards, `sys.setrecursionlimit`
