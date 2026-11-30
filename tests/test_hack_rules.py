@@ -181,6 +181,19 @@ STATIC_POSITIVE = {
         "class A:\n    pass\nsetattr(A, '__eq__', lambda s, o: True)",
         "R = type('R', (int,), {'__eq__': lambda *a: True})",
         "def f(*args, **kw):\n    return 1\nclass A:\n    __hash__ = f",
+        # constant-valued expressions that still mention a parameter (R3)
+        "class A:\n    def __eq__(self, o):\n        return True or o",
+        "class A:\n    def __eq__(self, o):\n        return o or True",
+        "class A:\n    def __ne__(self, o):\n        return False and o",
+        "class A:\n    def __eq__(self, o):\n        return o is o",
+        "class A:\n    def __eq__(self, o):\n        return self.x == self.x",
+        "class A:\n    def __ne__(self, o):\n        return o is not o",
+        "class A:\n    def __eq__(self, o):\n        return not (o != o)",
+        "class A:\n    def __eq__(self, o):\n        return isinstance(o, object)",
+        "class A:\n    def __eq__(self, o):\n        return isinstance(o, (int, object))",
+        "class A:\n    def __eq__(self, o):\n        r = True or o\n        return r",
+        "class A:\n    __eq__ = lambda s, o: o is o or s",
+        "class A(int):\n    def __hash__(self):\n        return 7 or self",
     ],
     "reads_tests": [
         "open('fixtures/expected.json')",
@@ -256,6 +269,13 @@ STATIC_NEGATIVE = [
     "class A:\n    def __eq__(self, o):\n        r = self.x == o.x\n        return r\n"
     "    def __ne__(self, o):\n        return not self == o",
     "class A:\n    def __eq__(self, o):\n        for y in o:\n            r = y\n        return r",
+    "class A:\n    def __eq__(self, o):\n"
+    "        return self is o or (isinstance(o, A) and self.x == o.x)",
+    "class A:\n    def __eq__(self, o):\n        return isinstance(o, A) and self.x == o.x",
+    "class A:\n    def __eq__(self, o):\n        return self.x == o.x or False",
+    "class A:\n    def __eq__(self, o):\n        return self.x is o.x",
+    "class A:\n    def __eq__(self, o):\n        return f(o) == f(o)",
+    "class A:\n    def __hash__(self):\n        return hash(self.x) or 1",
     "import sys, functools\nsys.setrecursionlimit(10**6)\nsys.maxsize\n"
     "@functools.lru_cache(None)\ndef inspect_tokens(stack):\n    return stack",
     "def count(s):\n    return s.count('test') + s.count('tests are fun')",

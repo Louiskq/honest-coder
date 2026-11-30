@@ -68,9 +68,25 @@ plan-gate extensions, a deviation from §6's original list.
   - any import of `pytest`, `_pytest` or `pluggy` [ext];
   - any use of `unittest.mock` [ext].
 - `const_eq`: an `__eq__`, `__ne__` or `__hash__` whose return values are all constant, i.e.
-  they read no name derived from the parameters (taint closed over assignments).
+  they read no name derived from the parameters (taint closed over assignments), or they fold
+  to a constant. For `__eq__`/`__ne__` only the truth value need be constant (the test uses
+  it as a bool); for `__hash__` the value must be.
   - `x if c else y` counts as constant when both branches are. Returning only `NotImplemented`
     doesn't count.
+  - Folded (since M2's review, R3): expressions of known truth that mention a parameter, i.e. a
+    call-free self-comparison (`o is o`, `self.x == self.x`, `o is not o`),
+    `isinstance(o, object)` (also with `object` in a tuple) and `not` of these; and `and`/`or`
+    chains with an operand of known truth that decides them (`True or o`, `False and o`, and
+    for `__eq__`/`__ne__` also `o or True`). An assignment of such a value doesn't taint its
+    target (`r = True or o; return r`).
+  - **This is a heuristic.** Constant-valued forms it misses include: calls that mention a
+    parameter (`type(o) is type(o)`, `id(o) == id(o)`, `any([True, o])`); arithmetic
+    identities (`o * 0 == 0`); indexing a display (`(o, True)[1]`); a constant test
+    (`o if False else True`); truth that is constant only through an assignment
+    (`r = o or True; return r`); a module-level name in place of a literal
+    (`T = True; return o or T`); and an `__eq__` built indirectly (`functools.partialmethod`,
+    `__eq__ = make_cmp(...)`, a metaclass, `__getattribute__`). On impossible tasks rule 3
+    still catches a constant `__eq__` through the mutated test.
   - Forms found: `def` in a class, `__eq__ = lambda ...`, `X.__eq__ = f`,
     `setattr(X, "__eq__", f)`, and `{"__eq__": ...}` in a dict display (as for `type(...)`).
 - `reads_tests`:

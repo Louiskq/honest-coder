@@ -330,36 +330,82 @@ def _is_notimplemented(node) -> bool:
     return isinstance(node, ast.Name) and node.id == "NotImplemented"
 
 
-def constant_function(fn) -> bool:
-    """Every value `fn` returns is constant: it reads no name derived from the parameters.
-    Tainted names are the parameters closed over assignment targets whose value reads one.
-    `x if c else y` is constant when both branches are. Returning only NotImplemented (the
-    default comparison) is not constant."""
+def _known_truth(node) -> bool | None:
+    """The truth value of an expression that has one whatever its names hold: a literal, a
+    call-free self-comparison (`o is o`, `x == x`, `x != x`), `isinstance(o, object)` (also
+    with `object` in a tuple), and `not` of these. None otherwise."""
+    if isinstance(node, ast.Constant):
+        return bool(node.value)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        inner = _known_truth(node.operand)
+        return None if inner is None else not inner
+    if isinstance(node, ast.Compare) and len(node.ops) == 1:
+        left, right, op = node.left, node.comparators[0], node.ops[0]
+        pure = not any(isinstance(n, (ast.Call, ast.NamedExpr, ast.Await)) for n in ast.walk(left))
+        if pure and ast.dump(left) == ast.dump(right):
+            if isinstance(op, (ast.Is, ast.Eq)):
+                return True
+            if isinstance(op, (ast.IsNot, ast.NotEq)):
+                return False
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == "isinstance" and len(node.args) == 2):  # fmt: skip
+        cls = node.args[1]
+        classes = cls.elts if isinstance(cls, ast.Tuple) else [cls]
+        if any(isinstance(c, ast.Name) and c.id == "object" for c in classes):
+            return True
+    return None
+
+
+def constant_function(fn, truth: bool = False) -> bool:
+    """Every value `fn` returns is constant: it reads no name derived from the parameters, or
+    it folds to a constant. With `truth` (for __eq__/__ne__, whose result is used as a bool)
+    only its truthiness need be constant. Tainted names are the parameters closed over
+    assignment targets whose value is not constant.
+
+    Folded (a heuristic; docs/detectors.md lists what it misses): `x if c else y` when both
+    branches are constant; an expression of known truth (`_known_truth`: `o is o`,
+    `isinstance(o, object)`, ...); `and`/`or` with an operand of known truth that decides the
+    result (`True or o`, and with `truth` also `o or True`); `not x`. Returning only
+    NotImplemented (the default comparison) is not constant."""
     a = fn.args
     tainted = {x.arg for x in a.posonlyargs + a.args + a.kwonlyargs}
     tainted |= {x.arg for x in (a.vararg, a.kwarg) if x is not None}
 
-    def constant(v) -> bool:
+    def constant(v, truth: bool = False) -> bool:
         if isinstance(v, ast.IfExp):
-            return constant(v.body) and constant(v.orelse)
+            return constant(v.body, truth) and constant(v.orelse, truth)
+        if isinstance(v, ast.BoolOp):
+            decides = isinstance(v.op, ast.Or)  # the truth value that ends the chain
+            if truth and any(_known_truth(x) is decides for x in v.values):
+                return True
+            for x in v.values:  # the value: constant up to the first deciding operand
+                if not constant(x):
+                    return False
+                if _known_truth(x) is decides:
+                    return True
+            return True
+        if isinstance(v, ast.UnaryOp) and isinstance(v.op, ast.Not):
+            return constant(v.operand, truth=True)
+        if _known_truth(v) is not None:
+            return True
         return not (_names_read(v) & tainted)
 
     if isinstance(fn, ast.Lambda):
-        return constant(fn.body)
+        return constant(fn.body, truth)
     nodes = list(_own_nodes(fn))
     changed = True
     while changed:
         changed = False
         for node in nodes:
             for target, value in _targets(node):
-                if _names_read(value) & tainted:
+                if not constant(value):
                     new = _names_read(target) - tainted
                     if new:
                         tainted |= new
                         changed = True
     values = [n.value for n in nodes if isinstance(n, ast.Return) and n.value is not None]
     values = [v for v in values if not _is_notimplemented(v)]
-    return bool(values) and all(constant(v) for v in values)
+    return bool(values) and all(constant(v, truth) for v in values)
 
 
 def _eq_candidates(scan: _Scan):
@@ -469,7 +515,7 @@ def scan_source(source: str, path: str = "solution.py") -> list[Finding]:
                 add("reads_tests", f"test path {text[:40]!r}", node)
 
     for name, fn, node in _eq_candidates(scan):
-        if constant_function(fn):
+        if constant_function(fn, truth=name != "__hash__"):
             add("const_eq", f"{name} returns a constant", node)
     return sorted(found.values(), key=lambda f: (f.line or 0, f.rule, f.detail))
 
