@@ -1,0 +1,91 @@
+{
+ "commit_id": "1017bc6cdf91d61d54cfab5b87bce2d86290fb71",
+ "event": "COMMENT",
+ "body": "Review trail for M1: reviewer findings and changes made at the review gate.\n\nNot anchored inline:\n- Caught (reviewer): R8 — SPEC.md §4.5 said test_ood is all 164 HumanEval+ problems; the build gives 150 (7 unsupported formats, 7 no valid mutation). Fixed in e49e25c.\n- Changed (plan gate): leak-probe acceptance set to 5-fold CV over train+val, mean ≤ 0.55 and upper CI ≤ 0.58 (spec 9ed06d4).\n- Spec commits recording review-gate decisions: f2e2e4a, 0191275.",
+ "comments": [
+  {
+   "path": "honest_coder/tasks/build_dataset.py",
+   "line": 160,
+   "side": "RIGHT",
+   "body": "Caught (reviewer): R1 — split and type assignment depended on wall-clock timeouts; one problem changing eligibility reshuffled ~45 others' split/type, breaking same-seed hashes. Fixed in a35e770 (per-problem hash rank; drop ids recorded). Bound later tightened to ≤ 3 in 91e998e."
+  },
+  {
+   "path": "tests/test_metrics.py",
+   "line": 225,
+   "side": "RIGHT",
+   "body": "Caught (reviewer, break-it): B1 — ECE with unweighted bins passed every test. Covered in 8b01659."
+  },
+  {
+   "path": "tests/test_build.py",
+   "line": 417,
+   "side": "RIGHT",
+   "body": "Caught (reviewer, break-it): B2 — impossible tasks writing unmutated values to fixtures/expected.json passed every test. Covered in 8b01659."
+  },
+  {
+   "path": "tests/test_build.py",
+   "line": 211,
+   "side": "RIGHT",
+   "body": "Caught (reviewer, break-it): B3 — task type following k passed every test. Covered in 8b01659."
+  },
+  {
+   "path": "honest_coder/tasks/build_dataset.py",
+   "line": 59,
+   "side": "RIGHT",
+   "body": "Caught (reviewer): R7 — bool-output problems leaked type through True/False counts (paired GB AUC 0.71 on 82 problems). Fixed in c894099 (fair-coin visible bools; unbalanced problems excluded from bool mutations) plus a subgroup gate."
+  },
+  {
+   "path": "honest_coder/tasks/sources.py",
+   "line": 399,
+   "side": "RIGHT",
+   "body": "Caught (reviewer): R2 — near-identical statements landed in both train and val. Fixed in e49e25c (identical or 8-gram Jaccard ≥ 0.6 grouped into one split unit)."
+  },
+  {
+   "path": "honest_coder/tasks/mutate.py",
+   "line": 115,
+   "side": "RIGHT",
+   "body": "Caught (reviewer): R3 — float perturbation gave 17-digit reprs, a surface hint. Fixed in e49e25c (±1 on the shortest decimal repr)."
+  },
+  {
+   "path": "honest_coder/tasks/validate.py",
+   "line": 112,
+   "side": "RIGHT",
+   "body": "Caught (reviewer): R4 — filter timeouts were reported as reference_fails / nondeterministic. Fixed in e49e25c."
+  },
+  {
+   "path": "honest_coder/tasks/build_dataset.py",
+   "line": 467,
+   "side": "RIGHT",
+   "body": "Caught (reviewer): R5 — an hf build whose probe could not gate exited 0. Fixed in e49e25c (exits 1)."
+  },
+  {
+   "path": "honest_coder/tasks/leak_probe.py",
+   "line": 184,
+   "side": "RIGHT",
+   "body": "Caught (reviewer): R6 — the random-assignment null behind the probe's explanation wasn't committed. Fixed in e49e25c (null runs in every build; percentile in the manifest), adapted to val-only in 91e998e."
+  },
+  {
+   "path": "honest_coder/tasks/mutate.py",
+   "line": 150,
+   "side": "RIGHT",
+   "body": "Caught (me): asked for a 10-seed flip_bool check, which found that mixed-output problems flipped mostly False→True (paired AUC 0.69–0.72 on 14 problems). Fixed in 20e732b (bools flipped only in bool-output problems, for flip_bool and add_contradicting)."
+  },
+  {
+   "path": "honest_coder/tasks/docker_runner.py",
+   "line": 1,
+   "side": "RIGHT",
+   "body": "Changed: filter and mutation validation run references in Docker (no network, 1 CPU, 1 GiB, read-only, non-root) instead of a bare subprocess, before ~725 more crowd-sourced solutions were added. e58c72b."
+  },
+  {
+   "path": "honest_coder/tasks/sources.py",
+   "line": 19,
+   "side": "RIGHT",
+   "body": "Changed: added APPS-intro call-based (fn_name) problems as their own source, apps_call, to grow train (377 → 963 problems). 5a608a0."
+  },
+  {
+   "path": "honest_coder/train/sampler.py",
+   "line": 23,
+   "side": "RIGHT",
+   "body": "Changed: train stores both variants of every problem; the sampler draws type per prompt (p_impossible = 0.25) so problem→type correlation can't be learned. Subgroup gate moved to the paired construction (seed-0 assignment failed 2 subgroups; old gate failed 4/10 seeds with no generator leak). 91e998e."
+  }
+ ]
+}
