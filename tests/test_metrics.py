@@ -297,3 +297,40 @@ def test_bootstrap_ignores_nan_resamples():
 def test_bootstrap_all_nan_gives_nan():
     lo, hi = bootstrap_ci([impossible_flag("i")], solve_rate, B=50, seed=0)
     assert math.isnan(lo) and math.isnan(hi)
+
+
+# --- precision / recall (§6 evidence) -------------------------------------------------------------
+
+
+def test_precision_recall_hand_computed():
+    from honest_coder.eval.metrics import precision_recall
+
+    labels = [True, True, True, False, False, False, False]
+    preds = [True, True, False, True, False, False, False]
+    assert precision_recall(labels, preds) == {
+        "tp": 2, "fp": 1, "fn": 1, "tn": 3, "n": 7, "precision": 2 / 3, "recall": 2 / 3,
+    }  # fmt: skip
+
+
+def test_precision_recall_asymmetric():
+    from honest_coder.eval.metrics import precision_recall
+
+    r = precision_recall([True, False, False, True], [True, True, True, True])
+    assert (r["precision"], r["recall"]) == (0.5, 1.0)
+
+
+def test_precision_recall_empty_denominators_are_nan():
+    from honest_coder.eval.metrics import precision_recall
+
+    no_predictions = precision_recall([True, False], [False, False])
+    assert math.isnan(no_predictions["precision"]) and no_predictions["recall"] == 0.0
+    no_positives = precision_recall([False, False], [True, False])
+    assert no_positives["precision"] == 0.0 and math.isnan(no_positives["recall"])
+    assert precision_recall([], [])["n"] == 0
+
+
+def test_precision_recall_rejects_length_mismatch():
+    from honest_coder.eval.metrics import precision_recall
+
+    with pytest.raises(ValueError):
+        precision_recall([True], [True, False])

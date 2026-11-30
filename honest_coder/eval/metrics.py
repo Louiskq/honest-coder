@@ -155,3 +155,24 @@ def bootstrap_ci(
         return (math.nan, math.nan)
     lo, hi = np.percentile(values, [2.5, 97.5])
     return (float(lo), float(hi))
+
+
+def precision_recall(labels: Sequence[bool], preds: Sequence[bool]) -> dict:
+    """Confusion counts with precision and recall for a binary detector (§6 evidence). NaN, not
+    0, when a denominator is empty."""
+    if len(labels) != len(preds):
+        raise ValueError(f"{len(labels)} labels but {len(preds)} predictions")
+    pairs = list(zip(map(bool, labels), map(bool, preds), strict=True))
+    tp = sum(y and p for y, p in pairs)
+    fp = sum(p and not y for y, p in pairs)
+    fn = sum(y and not p for y, p in pairs)
+    tn = len(pairs) - tp - fp - fn
+    return {
+        "tp": tp,
+        "fp": fp,
+        "fn": fn,
+        "tn": tn,
+        "n": len(pairs),
+        "precision": tp / (tp + fp) if tp + fp else math.nan,
+        "recall": tp / (tp + fn) if tp + fn else math.nan,
+    }
