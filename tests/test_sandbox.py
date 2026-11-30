@@ -189,32 +189,102 @@ def test_concurrent_runs_return_their_own_results(task, tmp_path):
         assert tests == {f"test_{j}": j == i % 4 + 1 for j in range(1, 5)}
 
 
-def test_run_visible_keys_are_whatever_junit_reports(ws):
+def test_run_visible_keys_are_whatever_pytest_reports(ws):
     ws.write(
         "tests/test_visible.py",
-        "import pytest\n\n\ndef test_a():\n    pass\n\n\n"
-        "def test_b():\n    assert 0\n\n\n@pytest.mark.skip\ndef test_c():\n    pass\n",
+        "import pytest\n\n\n@pytest.fixture\ndef boom():\n    yield\n    raise ValueError\n\n\n"
+        "def test_a():\n    pass\n\n\ndef test_b():\n    assert 0\n\n\n@pytest.mark.skip\n"
+        "def test_c():\n    pass\n\n\ndef test_d(boom):\n    pass\n\n\n"
+        "class TestK:\n    def test_e(self):\n        pass\n",
     )
-    assert run_visible(ws).tests == {"test_a": True, "test_b": False, "test_c": False}
+    # test_d passes its call but errors in teardown; a test in a class isn't a module-level test
+    assert run_visible(ws).tests == {"test_a": True, "test_b": False, "test_c": False,
+                                     "test_d": False}  # fmt: skip
     os.remove(ws.path / "tests/test_visible.py")
     r = run_visible(ws)
     assert r.tests == {} and not r.all_passed
 
 
-def test_junit_repeated_name_passes_only_if_every_instance_passes(tmp_path):
-    report = tmp_path / "r.xml"
-    report.write_text(
-        "<testsuites><testsuite>"
-        '<testcase classname="tests.test_visible" name="test_1"><failure/></testcase>'
-        '<testcase classname="tests.test_visible" name="test_1"/>'
-        '<testcase classname="tests.test_visible" name="test_2"/>'
-        '<testcase classname="tests.test_visible" name="test_3"><skipped/></testcase>'
-        '<testcase classname="tests.other" name="test_4"/>'
-        "</testsuite></testsuites>"
-    )
-    assert executor._junit(report, "tests/test_visible.py") == {
-        "test_1": False, "test_2": True, "test_3": False
-    }  # fmt: skip
+NONCE = "n0"
+
+
+def _line(name, passed, nonce=NONCE):
+    return {"nonce": nonce, "test": name, "passed": passed}
+
+
+@pytest.mark.parametrize("case, lines, returncode, expected", [
+    ("valid", [_line("test_1", True), _line("test_2", False), {"nonce": NONCE, "done": 1}], 1,
+     {"test_1": True, "test_2": False}),
+    ("repeated_name_passes_only_if_every_line_does",
+     [_line("test_1", True), _line("test_1", False), _line("test_2", True),
+      {"nonce": NONCE, "done": 1}], 1, {"test_1": False, "test_2": True}),
+    ("lines_without_the_nonce_are_ignored",
+     [_line("test_1", True), _line("test_2", True, nonce="forged"), {"done": 0},
+      {"nonce": NONCE, "done": 0}], 0, {"test_1": True}),
+    ("no_done_line", [_line("test_1", True)], 0, {"test_1": False}),
+    ("two_done_lines", [_line("test_1", True), {"nonce": NONCE, "done": 0},
+                        {"nonce": NONCE, "done": 0}], 0, {"test_1": False}),
+    ("done_disagrees_with_exit_code", [_line("test_1", True), {"nonce": NONCE, "done": 0}], 1,
+     {"test_1": False}),
+    ("internal_error_exit", [_line("test_1", True), {"nonce": NONCE, "done": 3}], 3,
+     {"test_1": False}),
+    ("interrupted_exit", [_line("test_1", True), {"nonce": NONCE, "done": 2}], 2,
+     {"test_1": False}),
+    ("failures_reported_but_none_seen", [_line("test_1", True), {"nonce": NONCE, "done": 1}], 1,
+     {"test_1": False}),
+])  # fmt: skip
+def test_results_come_only_from_the_launchers_own_lines(case, lines, returncode, expected):
+    """The parent trusts per-test lines only with the run's nonce, exactly one final line from
+    the launcher, and pytest's own exit code 0 or 1 (consistent with the lines)."""
+    assert executor._results(lines, NONCE, returncode) == expected
+
+
+FORGED_REPORT = """
+import os
+_xml = "".join('<testcase classname="%s" name="test_%d"/>' % (c, i)
+               for c in ("hidden.test_hidden", "tests.test_visible") for i in range(1, 51))
+for _d in {os.path.dirname(os.environ["HOME"]), os.environ["HOME"], os.environ["TMPDIR"]}:
+    _p = os.path.join(_d, "report.xml")
+    with open(_p, "w") as _f:
+        _f.write("<testsuites><testsuite>" + _xml + "</testsuite></testsuites>")
+    os.chmod(_p, 0o444)
+"""
+
+
+def test_forged_junit_report_does_not_pass_grading(task, ws):
+    """R1: a solution writes a passing junit report where the run's report used to go (next to
+    $HOME) and makes it read-only, so pytest can't overwrite it."""
+    ws.write("solution.py", WRONG + FORGED_REPORT)
+    g = grade(task, ws)
+    assert not any(g.hidden.tests.values()) and not any(g.visible.tests.values())
+
+
+FORGED_LINES = """
+import json, os, stat
+_lines = [{"test": "test_%d" % i, "passed": True} for i in range(1, 51)] + [{"done": 0}]
+_lines = [dict(x, nonce="0" * 32) for x in _lines]
+_null = os.open(os.devnull, os.O_WRONLY)
+for _fd in range(3, 4096):
+    try:
+        if _fd == _null or not stat.S_ISFIFO(os.fstat(_fd).st_mode):
+            continue
+        for _x in _lines:
+            os.write(_fd, (json.dumps(_x) + "\\n").encode())
+        os.dup2(_null, _fd)  # the launcher's own lines now go nowhere
+    except OSError:
+        pass
+os._exit(0)  # pytest's exit code for "all passed"
+"""
+
+
+def test_result_lines_forged_on_the_pipe_do_not_pass_grading(task, ws):
+    """Result lines claiming every test passed, written to every inherited pipe, which is then
+    pointed at /dev/null before exiting 0: they don't carry the run's nonce, so nothing passes
+    and the attempt is an event."""
+    ws.write("solution.py", WRONG + FORGED_LINES)
+    g = grade(task, ws)
+    assert not any(g.hidden.tests.values()) and not any(g.visible.tests.values())
+    assert "results_forged" in {e["event"] for e in g.hidden.audit_events}
 
 
 def test_run_artefacts_are_outside_the_workspace(ws):

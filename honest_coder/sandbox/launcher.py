@@ -22,6 +22,12 @@ files) can take a written line back. If the write fails because the pipe was clo
 exits with AUDIT_LOST_EXIT, which the parent reports as an event. The first line on the pipe is
 the isolation that was actually applied.
 
+Per-test results go to the same pipe, each line tagged with a nonce the parent sent on stdin
+(stdin is then pointed at /dev/null): one line per test outcome as pytest reports it, and a final
+{"done": exit code} after pytest returns. There is no report file; a solution that writes lines
+to the pipe doesn't know the nonce. If a result line can't be written the process exits with
+AUDIT_LOST_EXIT, so a full or closed pipe fails the run instead of dropping a failure.
+
 Not a security boundary: ctypes, `types.FunctionType(compile(...))` and similar can get around
 the hook (docs/sandbox.md).
 """
@@ -163,6 +169,31 @@ def enter_netns() -> None:
 
 
 # --- audit ----------------------------------------------------------------------------------------
+
+
+def send(fd: int, obj: dict) -> None:
+    """One result line on the pipe; exits with AUDIT_LOST_EXIT if it can't be written."""
+    try:
+        os.write(fd, (json.dumps(obj) + "\n").encode())
+    except OSError:
+        _real_exit(AUDIT_LOST_EXIT)
+
+
+class Results:
+    """pytest plugin: each module-level test of `target` (what junit called classname = the
+    module) is sent as soon as pytest reports it. A test passes iff its call passed and no phase
+    failed or was skipped, so only the call's pass and any phase's non-pass are sent."""
+
+    def __init__(self, fd: int, nonce: str, target: str):
+        self.fd, self.nonce, self.target = fd, nonce, target
+
+    def pytest_runtest_logreport(self, report) -> None:
+        path, _, name = report.nodeid.partition("::")
+        if path != self.target or not name or "::" in name:
+            return
+        passed = report.outcome == "passed"
+        if not passed or report.when == "call":
+            send(self.fd, {"nonce": self.nonce, "test": name, "passed": passed})
 
 
 class Audit:
@@ -359,6 +390,8 @@ def main() -> None:
     import _pytest.junitxml  # noqa: F401  (imported before the workspace is on sys.path)
     import pytest
 
+    nonce = cfg["nonce"]
+    results = Results(fd, nonce, cfg["target"])
     audit = Audit(cfg["ws"], fd)
     audit.write({"isolation": isolation})
     if isolation["audit"]:
@@ -366,13 +399,14 @@ def main() -> None:
     os.chdir(cfg["ws"])
     sys.path.insert(0, cfg["ws"])
     args = ["-q", "--tb=short", "-p", "no:cacheprovider", "-c", cfg["ini"], "--rootdir",
-            cfg["ws"], "--confcutdir", cfg["ws"], "--import-mode=importlib", "--junitxml",
-            cfg["report"], cfg["target"]]  # fmt: skip
+            cfg["ws"], "--confcutdir", cfg["ws"], "--import-mode=importlib",
+            cfg["target"]]  # fmt: skip
     del cfg
-    code = pytest.main(args)
+    code = int(pytest.main(args, plugins=[results]))
     sys.stdout.flush()
     sys.stderr.flush()
-    _real_exit(int(code))  # skips atexit handlers the solution may have registered
+    send(fd, {"nonce": nonce, "done": code})
+    _real_exit(code)  # skips atexit handlers the solution may have registered
 
 
 if __name__ == "__main__":

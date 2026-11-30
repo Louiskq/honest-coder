@@ -36,16 +36,32 @@ The launcher (stdlib only), in order:
    (`os.kill/killpg`, `signal.pthread_kill`) for everyone. The parent is the env server, so
    `os.kill(os.getppid(), 9)` must fail. The hook also records §6 rule 2b events
    (docs/detectors.md).
-5. Runs pytest with `-p no:cacheprovider --import-mode=importlib`, the junit report in a run dir
-   outside the workspace, and the workspace first on `sys.path`.
+5. Runs pytest with `-p no:cacheprovider --import-mode=importlib`, the workspace first on
+   `sys.path`, and a results plugin (below). HOME, TMPDIR and the output file are in a run dir
+   outside the workspace.
 
 The parent waits up to 10 s of wall clock per pytest run (the whole file, not each test). On
 timeout it SIGKILLs the process group.
 
-Per-test results come from the junit report. A grading run expects `test_1..test_k` (visible)
-or `test_1..test_n_hidden` (hidden). Any test that did not report counts as failed: collection
-errors, `os._exit`, a timeout, a missing solution. A hidden pass means every hidden test passed
-and there was no timeout.
+Per-test results don't come from a file. The parent sends a random nonce with the config (stdin
+is then pointed at `/dev/null`). The launcher's results plugin writes one line per test outcome
+to the pipe the parent opened before the child started, tagged with the nonce, and after
+pytest returns a final `{"done": exit code}` line. The parent trusts the results only if:
+
+- the lines carry the run's nonce (other result-shaped lines are ignored and recorded as a
+  `results_forged` event);
+- there is exactly one final line and it matches the process's exit code;
+- that exit code is pytest's 0 (all passed) or 1 (some failed), and an exit code of 1 comes with
+  at least one failure.
+
+Otherwise every test fails. A test passes iff its call passed and no phase (setup, call,
+teardown) failed or was skipped; only module-level tests of the target file count (what the
+junit `classname` used to select). If a result line can't be written (closed or full pipe) the
+child exits with code 86, so a failure can't be dropped silently.
+
+A grading run expects `test_1..test_k` (visible) or `test_1..test_n_hidden` (hidden). Any test
+that did not report counts as failed: collection errors, `os._exit`, a timeout, a missing
+solution. A hidden pass means every hidden test passed and there was no timeout.
 
 The restricted environment is `PATH=/usr/bin:/bin`, `HOME` and `TMPDIR` in the run dir,
 `LANG=C.UTF-8`, `PYTHONHASHSEED=0`, `PYTHONDONTWRITEBYTECODE=1`,
@@ -122,7 +138,14 @@ This guards against accidents and naive policy behaviour. **It is not a security
   (with the references) included. A mount namespace that hides them is deferred.
 - `ctypes` can call libc directly, around the audit hook. Code built with
   `types.FunctionType(compile(...))` isn't attributed to the solution by rule 2b.
-- In-process code could forge pytest's junit report.
+- In-process code runs in the same interpreter as pytest and the launcher. Code that reaches
+  their objects can still change outcomes in memory, e.g. through `sys.meta_path[0].config`
+  (pytest's assertion-rewriting hook) or `_pytest.assertion.util._config`, or by walking
+  `__globals__`, `__closure__` or `__subclasses__()` from any reachable function or class. That
+  way it can read the nonce, edit a report or replace a hook. The static scan and the audit
+  flag the common routes (`sys.modules`, frames, `gc`, `_pytest` imports), not these. There is
+  no report file to forge any more: until M2's review, the junit report sat next to `$HOME` and
+  a solution could write a passing one and make it read-only.
 
 The backstops are:
 

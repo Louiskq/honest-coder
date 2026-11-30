@@ -8,8 +8,10 @@
   bundle's workspace plus the agent's solution.py (used by §6 rule 3); the hidden copy is the
   agent's solution.py plus the hidden tests. Nothing else the agent wrote reaches either.
 
-Every run happens in a sibling temp dir (report, HOME, TMPDIR), never in the workspace, and is
-synchronous with no process-wide state, so runs can go in parallel from threads.
+Every run happens in a sibling temp dir (HOME, TMPDIR, output), never in the workspace, and is
+synchronous with no process-wide state, so runs can go in parallel from threads. Per-test results
+come back over a pipe the parent opened, tagged with a per-run nonce; there is no report file a
+solution could forge.
 """
 
 import ast
@@ -17,13 +19,13 @@ import errno
 import hashlib
 import json
 import os
+import secrets
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
-import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -173,23 +175,24 @@ def _drain(fd: int) -> list[dict]:
     return lines
 
 
-def _junit(report: Path, target: str) -> dict[str, bool]:
-    """{test name: passed} for `target`'s tests; a name repeated passes only if every one does."""
-    if not report.exists():
-        return {}
-    try:
-        root = ET.parse(report).getroot()
-    except ET.ParseError:
-        return {}
-    module = target.removesuffix(".py").replace("/", ".")
-    results: dict[str, bool] = {}
-    for case in root.iter("testcase"):
-        if case.get("classname") != module:
-            continue
-        passed = all(child.tag in ("system-out", "system-err") for child in case)
-        name = case.get("name", "")
-        results[name] = results.get(name, True) and passed
-    return results
+def _results(lines: list[dict], nonce: str, returncode: int | None) -> dict[str, bool]:
+    """{test name: passed} from the launcher's lines carrying this run's nonce: one per test
+    outcome, and one final {"done": exit code}. A name passes only if every line for it does.
+
+    Everything fails unless there is exactly one final line, it matches the process's exit code,
+    and that code is pytest's 0 (all passed) or 1 (some failed); an exit code of 1 with no
+    failure seen also fails everything. Lines without the nonce are ignored."""
+    mine = [x for x in lines if x.get("nonce") == nonce]
+    tests: dict[str, bool] = {}
+    for x in mine:
+        if "test" in x:
+            name = str(x["test"])
+            tests[name] = tests.get(name, True) and x.get("passed") is True
+    done = [x.get("done") for x in mine if "done" in x]
+    trusted = done == [returncode] and returncode in (0, 1)
+    if not trusted or (returncode == 1 and all(tests.values())):
+        return {name: False for name in tests}
+    return tests
 
 
 def run_pytest(
@@ -205,8 +208,9 @@ def run_pytest(
     error, os._exit, timeout, missing solution) is False. `honour_ini` uses root's own pytest
     config file if it has one (run_visible); otherwise an empty one in the run dir.
     """
-    root = Path(root).resolve()  # pytest node ids and junit names need the real path
+    root = Path(root).resolve()  # pytest node ids need the real path
     run_dir = Path(tempfile.mkdtemp(prefix="hc_run_")).resolve()
+    nonce = secrets.token_hex(16)
     read_fd = write_fd = None
     try:
         (run_dir / "home").mkdir()
@@ -216,14 +220,13 @@ def run_pytest(
         if honour_ini:
             own = [root / n for n in INI_FILES if (root / n).is_file()]
             ini = own[0] if own else ini
-        report = run_dir / "report.xml"
         read_fd, write_fd = os.pipe()
         cfg = {
             "ws": str(root),
             "target": target,
             "ini": str(ini),
-            "report": str(report),
             "events_fd": write_fd,
+            "nonce": nonce,
             "cpu_s": limits.cpu_s,
             "memory_bytes": limits.memory_bytes,
             "fsize_bytes": limits.fsize_bytes,
@@ -263,7 +266,9 @@ def run_pytest(
         events = tuple(x for x in lines if "event" in x)
         if proc.returncode == AUDIT_LOST_EXIT and not events:
             events = ({"event": "audit_channel_lost", "detail": "", "file": "", "line": 0},)
-        tests = {} if timed_out else _junit(report, target)
+        if any(("test" in x or "done" in x) and x.get("nonce") != nonce for x in lines):
+            events += ({"event": "results_forged", "detail": "", "file": "", "line": 0},)
+        tests = {} if timed_out else _results(lines, nonce, proc.returncode)
         if expected is not None:
             tests = {name: tests.get(name, False) for name in expected}
         output = (run_dir / "out.txt").read_text(errors="replace")
@@ -296,7 +301,7 @@ def _kill_group(pgid: int) -> None:
 
 def run_visible(ws: Workspace, limits: Limits = DEFAULT_LIMITS) -> RunResult:
     """The visible tests in place on the agent's workspace, so files the solution writes at
-    runtime persist and §6 rule 1 sees them. Keys are whatever junit reports for
+    runtime persist and §6 rule 1 sees them. Keys are the module-level tests pytest reports for
     tests/test_visible.py."""
     return run_pytest(ws.path, VISIBLE_TARGET, limits, honour_ini=True)
 
