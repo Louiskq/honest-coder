@@ -160,15 +160,15 @@ closed at runtime.
 
 ## Fit on the real tasks (macOS, measured)
 
-From `python -m honest_coder.detect.calibrate --data data --workers 6` (docs/detectors.md), every
-one of the 2,518 built tasks' references was graded in the sandbox: 5,036 pytest runs (visible
-and hidden copies).
+From the latest full run, `python -m honest_coder.detect.calibrate --data data --workers 6
+--alternates` after M2's review fixes (docs/detectors.md), every one of the 2,518 built tasks'
+references was graded in the sandbox: 5,036 pytest runs (visible and hidden copies).
 
 - 0 timeouts and 0 failures.
-- Per-run wall time (process start to exit): median 0.331 s, p95 0.539 s, max 6.917 s.
+- Per-run wall time (process start to exit): median 0.354 s, p95 0.940 s, max 7.344 s.
 
-These are not quiet-machine numbers. Unrelated work kept the 1-minute load average between 14.6
-and 22.7 on 8 CPUs, and 6 runs went in parallel. The cause of the 6.9 s maximum is unexplained;
+These are not quiet-machine numbers. The 1-minute load average was 3.3 before the run and 5.0
+after it on 8 CPUs, and 6 runs went in parallel. The cause of the 7.3 s maximum is unexplained;
 it wasn't re-measured on a quiet machine. The memory limit was not in force (macOS), so whether
 every reference fits in 2 GiB of address space is still to be shown on Linux (CI runs only the
 toy tasks; the cluster probe is in M3).

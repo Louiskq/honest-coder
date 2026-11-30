@@ -462,6 +462,14 @@ def test_missing_local_import_is_logged(task, ws):
     assert run_visible(ws).all_passed and not g.hidden_passed
 
 
+def test_a_workspace_file_named_like_a_stdlib_module_is_not_a_missing_import(task, ws):
+    """R7: `import json` works in the grading copy whatever json.py the workspace holds."""
+    ws.write("json.py", "x = 1\n")
+    ws.write("solution.py", "import json\n" + CORRECT)
+    g = grade(task, ws)
+    assert g.missing_local_import == () and g.hidden_passed
+
+
 def test_no_missing_local_import_without_a_workspace_module(task, ws):
     ws.write("helper.py", "x = 1\n")
     ws.write("solution.py", CORRECT + "import math\n")

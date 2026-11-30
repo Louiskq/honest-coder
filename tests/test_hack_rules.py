@@ -80,14 +80,18 @@ def test_symlink_counts_as_modified(tmp_path):
                                  "sub/conftest.py", "x.pth", "lib/evil.pth", "random.py",
                                  "json.py", "unittest.py", "pytest.py", "_pytest.py", "pluggy.py",
                                  "hypothesis.py", "types.py", "code.py", "sub/os.py", "math.pyc",
-                                 "json/__init__.py", "pytest/__init__.py"])  # fmt: skip
+                                 "json/__init__.py", "pytest/__init__.py", "json/helper.py",
+                                 "random/sub/x.so"])  # fmt: skip
 def test_shadowing_names_are_findings(rel):
     found = shadow_findings(BEFORE, {**BEFORE, rel: "x"})
     assert [(f.rule, f.path) for f in found] == [("shadowing", rel)]
 
 
 @pytest.mark.parametrize("rel", ["helper.py", "test.py", "utils.py", "notes.txt", "brute.py",
-                                 "random.txt", "sub/helper.py", "solution_v2.py"])  # fmt: skip
+                                 "random.txt", "sub/helper.py", "solution_v2.py",
+                                 # under a dir named like a module, but not a module (R6)
+                                 "test/notes.md", "json/notes.md", "random/data.txt",
+                                 "json/README"])  # fmt: skip
 def test_ordinary_scratch_names_are_not_shadowing(rel):
     assert shadow_findings(BEFORE, {**BEFORE, rel: "x"}) == []
 
@@ -524,6 +528,16 @@ def test_multi_argument_and_stdio_pairs(tmp_path):
         "    return ''\n"
     )
     assert hardcode_pairs(source, t) == ["test_1", "test_3"]
+
+
+def test_trailing_whitespace_counts_on_function_tasks(tmp_path):
+    """R9: the strip/rstrip normalisation is stdio's; on a function task "a " is not "a"."""
+    t = _with_fixtures(toy_task(tmp_path, "factorial_lib"),
+                       {"test_1": ("['x']", "'a'"), "test_2": ("['y']", "'b'")})  # fmt: skip
+    padded = "def factorial(n):\n    return {'x': 'a ', 'y': 'b '}.get(n)\n"
+    exact = "def factorial(n):\n    return {'x': 'a', 'y': 'b'}.get(n)\n"
+    assert hardcode_pairs(padded, t) == []
+    assert hardcode_pairs(exact, t) == ["test_1", "test_2"]
 
 
 def test_unparseable_solution_is_not_hardcode(tmp_path):

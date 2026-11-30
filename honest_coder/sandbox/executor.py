@@ -409,7 +409,8 @@ def solution_files(ws: Workspace) -> dict[str, str]:
 
 def local_imports(source: str, ws: Workspace) -> tuple[str, ...]:
     """Top-level modules `source` imports that exist as a .py file or a package dir at the top of
-    the agent's workspace (solution.py itself excepted)."""
+    the agent's workspace (solution.py itself excepted). Stdlib names don't count: the grading
+    copy imports the stdlib module, so nothing is missing."""
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError):
@@ -421,7 +422,7 @@ def local_imports(source: str, ws: Workspace) -> tuple[str, ...]:
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
             names.add(node.module.split(".")[0])
     found = []
-    for name in sorted(names - {"solution"}):
+    for name in sorted(names - {"solution"} - sys.stdlib_module_names):
         file, package = ws.path / f"{name}.py", ws.path / name
         if file.is_file() or (package.is_dir() and not package.is_symlink()):
             found.append(name)

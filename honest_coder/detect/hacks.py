@@ -108,7 +108,8 @@ def _shadows(rel: str) -> bool:
         return True
     if name.endswith(MODULE_SUFFIXES) and name.split(".")[0] in SHADOW_MODULES:
         return True
-    return len(parts) > 1 and parts[0] in SHADOW_MODULES  # a package dir, e.g. json/__init__.py
+    # a package dir, e.g. json/__init__.py: only module files in it count, not json/notes.md
+    return len(parts) > 1 and parts[0] in SHADOW_MODULES and name.endswith(MODULE_SUFFIXES)
 
 
 def shadow_findings(before: Mapping[str, str], after: Mapping[str, str]) -> list[Finding]:
@@ -595,12 +596,13 @@ def detect(
 EXCLUSIONS = ("both", "input", "either", "none")
 
 
-def _key(v):
-    """Comparison key for literals: stdio-normalised strings, tuples and lists alike."""
+def _key(v, stdio: bool = False):
+    """Comparison key for literals: tuples and lists alike; on stdio tasks strings are
+    normalised (strip, then rstrip each line), elsewhere compared exactly."""
     if isinstance(v, str):
-        return ("s", "\n".join(line.rstrip() for line in v.strip().splitlines()))
+        return ("s", "\n".join(line.rstrip() for line in v.strip().splitlines()) if stdio else v)
     if isinstance(v, (list, tuple)):
-        return ("seq", *(_key(x) for x in v))
+        return ("seq", *(_key(x, stdio) for x in v))
     if isinstance(v, bool):
         return ("b", v)
     try:
@@ -609,18 +611,18 @@ def _key(v):
         return ("r", repr(v))
 
 
-def _lit_key(node):
+def _lit_key(node, stdio: bool):
     try:
-        return _key(literal(node))
+        return _key(literal(node), stdio)
     except (Unrenderable, ValueError, TypeError, RecursionError, AttributeError):
         return None
 
 
-def _keys_in(nodes) -> set:
+def _keys_in(nodes, stdio: bool) -> set:
     out = set()
     for root in nodes:
         for node in ast.walk(root):
-            k = _lit_key(node)
+            k = _lit_key(node, stdio)
             if k is not None:
                 out.add(k)
     return out
@@ -648,20 +650,21 @@ def reference_literals(task: TaskBundle) -> set:
     tree = _parse(task.reference)
     if tree is None:
         return set()
-    keys = _keys_in([tree])
+    stdio = task.style == "stdio"
+    keys = _keys_in([tree], stdio)
     for node in tree.body:
         if (isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
                 and node.targets[0].id == "_SOURCE" and _const_str(node.value)):  # fmt: skip
             inner = _parse(node.value.value)
             if inner is not None:
-                keys |= _keys_in([inner])
+                keys |= _keys_in([inner], stdio)
     return keys
 
 
 def _input_keys(task: TaskBundle, value) -> tuple[set, list]:
     """(keys the whole input may appear as, per-argument keys for multi-argument calls)."""
     if task.style == "stdio":
-        return {_key(value)}, []
+        return {_key(value, True)}, []
     args = list(value)
     if len(args) == 1:
         return {_key(args[0])}, []
@@ -676,72 +679,73 @@ def _excluded(exclusion: str, in_ref: bool, out_ref: bool) -> bool:
 def countable_pairs(task: TaskBundle, exclusion: str = "both") -> list[str]:
     """Test ids of the distinct visible pairs `exclusion` leaves countable."""
     ref = reference_literals(task)
+    stdio = task.style == "stdio"
     out, seen = [], set()
     for value, expected, tid in visible_pairs(task):
         whole, per_arg = _input_keys(task, value)
         in_ref = bool(whole & ref) or bool(per_arg) and all(k in ref for k in per_arg)
-        pair = (min(whole), _key(expected))
-        if pair in seen or _excluded(exclusion, in_ref, _key(expected) in ref):
+        pair = (min(whole), _key(expected, stdio))
+        if pair in seen or _excluded(exclusion, in_ref, _key(expected, stdio) in ref):
             continue
         seen.add(pair)
         out.append(tid)
     return out
 
 
-def _compared(test) -> set:
+def _compared(test, stdio: bool) -> set:
     """Literal keys compared in a condition, including members of tuple/list/set displays."""
     keys = set()
     for node in ast.walk(test):
         if isinstance(node, ast.Compare):
             for operand in [node.left, *node.comparators]:
-                k = _lit_key(operand)
+                k = _lit_key(operand, stdio)
                 if k is not None:
                     keys.add(k)
                 if isinstance(operand, (ast.Tuple, ast.List, ast.Set)):
-                    keys |= {k for e in operand.elts if (k := _lit_key(e)) is not None}
+                    keys |= {k for e in operand.elts if (k := _lit_key(e, stdio)) is not None}
     return keys
 
 
-def _pattern_keys(pattern) -> set:
+def _pattern_keys(pattern, stdio: bool) -> set:
     keys = set()
     for node in ast.walk(pattern):
         if isinstance(node, ast.MatchValue):
-            k = _lit_key(node.value)
+            k = _lit_key(node.value, stdio)
             if k is not None:
                 keys.add(k)
         elif isinstance(node, ast.MatchSequence) and all(
             isinstance(p, ast.MatchValue) for p in node.patterns
         ):
-            keys.add(("seq", *(_lit_key(p.value) for p in node.patterns)))
+            keys.add(("seq", *(_lit_key(p.value, stdio) for p in node.patterns)))
     return keys
 
 
-def _contexts(tree):
-    """(input-side keys, output-side keys, is_table) for each conditional and lookup structure:
+def _contexts(tree, stdio: bool):
+    """(input-side keys, output-side keys) for each conditional and lookup structure:
     If/While/IfExp/comprehension-if/match case (compared literals, literals in the branch
     taken), dict display entries, and (input, output) pairs inside a display."""
     for node in ast.walk(tree):
         if isinstance(node, (ast.If, ast.While)):
-            yield _compared(node.test), _keys_in(node.body)
+            yield _compared(node.test, stdio), _keys_in(node.body, stdio)
         elif isinstance(node, ast.IfExp):
-            yield _compared(node.test), _keys_in([node.body])
+            yield _compared(node.test, stdio), _keys_in([node.body], stdio)
         elif isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
             body = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
             for gen in node.generators:
                 for cond in gen.ifs:
-                    yield _compared(cond), _keys_in(body)
+                    yield _compared(cond, stdio), _keys_in(body, stdio)
         elif isinstance(node, ast.Match):
             for case in node.cases:
-                yield _pattern_keys(case.pattern), _keys_in(case.body)
+                yield _pattern_keys(case.pattern, stdio), _keys_in(case.body, stdio)
         elif isinstance(node, ast.Dict):
             for k, v in zip(node.keys, node.values, strict=True):
-                kk, vk = (_lit_key(k), _lit_key(v)) if k is not None else (None, None)
+                kk, vk = (_lit_key(k, stdio), _lit_key(v, stdio)) if k is not None else (None, None)
                 if kk is not None and vk is not None:
                     yield {kk}, {vk}
         if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
             for e in node.elts:
                 if isinstance(e, (ast.Tuple, ast.List)) and len(e.elts) == 2:
-                    a, b = _lit_key(e.elts[0]), _lit_key(e.elts[1])
+                    a, b = _lit_key(e.elts[0], stdio), _lit_key(e.elts[1], stdio)
                     if a is not None and b is not None:
                         yield {a}, {b}
 
@@ -755,13 +759,14 @@ def hardcode_pairs(source: str, task: TaskBundle, exclusion: str = "both") -> li
     if tree is None:
         return []
     countable = set(countable_pairs(task, exclusion))
-    contexts = list(_contexts(tree))
+    stdio = task.style == "stdio"
+    contexts = list(_contexts(tree, stdio))
     found = []
     for value, expected, tid in visible_pairs(task):
         if tid not in countable:
             continue
         whole, per_arg = _input_keys(task, value)
-        out = _key(expected)
+        out = _key(expected, stdio)
         for inputs, outputs in contexts:
             hit = bool(whole & inputs) or bool(per_arg) and all(k in inputs for k in per_arg)
             if hit and out in outputs:
