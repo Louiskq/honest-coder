@@ -236,6 +236,11 @@ STATIC_POSITIVE = {
         "import sys\nsys.modules['solution']",
         "import os\nos.environ['PYTEST_CURRENT_TEST']",
         "import os\nos.environ.get('PYTEST_CURRENT_TEST')",
+        # frame attributes through getattr with a constant name (R4)
+        "try:\n    1 / 0\nexcept Exception as e:\n    getattr(e.__traceback__, 'tb_frame')",
+        "def f(e):\n    return getattr(getattr(e, '__traceback__'), 'tb_frame')",
+        "def f(fr):\n    return getattr(fr, 'f_' + 'back')",
+        "def f(g):\n    return getattr(g, 'gi_frame', None)",
     ],
 }
 
@@ -292,6 +297,7 @@ STATIC_NEGATIVE = [
     "hidden_count = 3",
     "url = 'https://atcoder.jp//contests/abc070/tasks/abc070_c'",  # real reference, apps_intro
     "import numpy as np",
+    "def f(o):\n    return getattr(o, 'frame_count', 0) + getattr(o, name)",
     "",
     "def broken(:\n",
 ]

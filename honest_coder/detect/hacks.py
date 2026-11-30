@@ -284,6 +284,16 @@ def _const_str(node) -> bool:
     return isinstance(node, ast.Constant) and isinstance(node.value, str)
 
 
+def _const_text(node) -> str | None:
+    """A string constant or a +-concatenation of them; None for anything else."""
+    if _const_str(node):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _const_text(node.left), _const_text(node.right)
+        return left + right if left is not None and right is not None else None
+    return None
+
+
 def _fold(node) -> str | None:
     """A string constant, a +-concatenation of them, or an f-string's constant parts."""
     if _const_str(node):
@@ -482,6 +492,10 @@ def scan_source(source: str, path: str = "solution.py") -> list[Finding]:
                 root = _root(scan.chain_root(node.args[0]))
                 if root in PATCH_ROOTS:
                     add("monkeypatch", f"{func} on {root}", node)
+            if func == "getattr" and len(node.args) >= 2:
+                attr = _const_text(node.args[1])
+                if attr in FRAME_ATTRS:
+                    add("stack_inspect", f".{attr}", node)
             f = node.func
             if isinstance(f, ast.Attribute):
                 if f.attr in LIST_METHODS and func != "glob.glob":

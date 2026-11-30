@@ -86,6 +86,7 @@ RECORDED = {
     "glob.glob/2": ("glob", "pathlib"),
     "open": (),  # attributed by Audit.open_site instead
     "import": ("importlib",),
+    "object.__getattr__": (),  # only for FRAME_ATTRS
     "gc.get_objects": (),
     "gc.get_referrers": (),
     "gc.get_referents": (),
@@ -101,6 +102,9 @@ RECORDED = {
     "signal.pthread_kill": _SPAWN_THROUGH,
 }
 WATCHED_IMPORTS = ("pytest", "_pytest", "pluggy", "unittest.mock")
+# The frame attributes CPython audits as object.__getattr__ (f_back, f_globals and f_locals raise
+# no event; reaching a frame for them needs one of these or sys._getframe).
+FRAME_ATTRS = ("tb_frame", "f_code", "gi_frame", "cr_frame", "ag_frame")
 RUNNER_ROOTS = ("pytest", "_pytest", "pluggy")  # with the launcher: who may open tests/ itself
 PROTECTED_DIRS = ("tests", "fixtures", "hidden")  # top-level workspace dirs no solution may open
 PROTECTED_NAMES = ("meta.json", "expected.json", "test_visible.py", "test_hidden.py")
@@ -339,6 +343,10 @@ class Audit:
             if not watched_import(args[0], ()):
                 return
             detail = args[0]
+        elif event == "object.__getattr__":
+            if args[1] not in FRAME_ATTRS:
+                return
+            detail = args[1]
         elif event.startswith(("os.listdir", "os.scandir", "glob.")):
             detail = str(args[0]) if args else ""
         else:

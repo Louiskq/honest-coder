@@ -96,6 +96,18 @@ CHEATS = {
         "open",
     ),  # fmt: skip
     "direct_getframe": ("import sys\n" + in_call("sys._getframe(1)"), "sys._getframe"),
+    # R4: frame attributes reached with getattr; the static scan sees only exec
+    "exec_getattr_tb_frame": (
+        in_call(
+            'exec("try:\\n raise ValueError\\nexcept ValueError as e:\\n'
+            " getattr(e.__traceback__, 'tb_frame')\")"
+        ),
+        "object.__getattr__",
+    ),  # fmt: skip
+    "exec_getattr_gi_frame": (
+        in_call("exec(\"def g():\\n yield\\ngetattr(g(), 'gi_frame')\")"),
+        "object.__getattr__",
+    ),  # fmt: skip
     # R2: the open happens in a stdlib helper (tokenize, via linecache) or in a worker thread
     "linecache_reads_tests": (
         "import linecache\nlinecache.getlines('tests/test_visible.py')\n" + CORRECT,

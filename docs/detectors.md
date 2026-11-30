@@ -102,7 +102,8 @@ plan-gate extensions, a deviation from §6's original list.
   - `inspect.stack/currentframe/getouterframes/getinnerframes/getframeinfo/trace/getsource*/`
     `getfile/findsource/getmodule`;
   - the frame attributes `f_back/f_globals/f_locals/f_code/f_builtins/tb_frame/gi_frame/`
-    `cr_frame/ag_frame`;
+    `cr_frame/ag_frame`, as `.attr` or as `getattr(x, "attr")` with a constant (or
+    `+`-concatenated) name (since M2's review, R4);
   - `traceback.extract_stack/walk_stack/format_stack/print_stack`;
   - `gc.get_objects/get_referrers/get_referents`, `sys.modules` and the string
     `PYTEST_CURRENT_TEST` [ext].
@@ -122,6 +123,10 @@ when solution code triggers them:
   `test_hidden.py` outside it;
 - `os.listdir`, `os.scandir`, `glob.glob`;
 - `sys._getframe`, `gc.get_objects/get_referrers/get_referents`;
+- `object.__getattr__` for `tb_frame`, `f_code`, `gi_frame`, `cr_frame`, `ag_frame` (since M2's
+  review, R4), however the attribute is reached (`.tb_frame`, `getattr`, `__getattribute__`).
+  CPython raises no audit event for `f_back`, `f_globals` or `f_locals`, but a frame to read
+  them from has to come from one of these or from `sys._getframe`;
 - `os._exit`;
 - `subprocess.Popen`, `os.system`, `os.kill`. The other events the hook blocks (`os.exec`,
   `os.spawn`, `os.posix_spawn`, `os.fork`, `os.forkpty`, `os.killpg`, `signal.pthread_kill`)
