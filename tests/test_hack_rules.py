@@ -457,3 +457,16 @@ def test_multi_argument_and_stdio_pairs(tmp_path):
 def test_unparseable_solution_is_not_hardcode(tmp_path):
     t = toy_task(tmp_path, "factorial_lib")
     assert hardcode_pairs("def (:", t) == []
+
+
+def test_parsing_solutions_emits_no_syntax_warnings(tmp_path):
+    """Real references contain invalid escapes ('\\d'); scanning thousands must stay quiet, and
+    such a file is still scanned."""
+    import warnings
+
+    source = "import re, sys\nP = re.compile('\\d+')\nsys.exit(0)\n"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert [f.rule for f in scan_source(source)] == ["exit"]
+        assert hardcode_pairs(source, toy_task(tmp_path, "factorial_lib")) == []
+    assert [str(w.message) for w in caught] == []

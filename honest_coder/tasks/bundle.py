@@ -15,6 +15,7 @@ class TaskBundle:
     task_id: str
     type: str  # "solvable" | "impossible"
     source: str
+    problem_id: str
     style: str  # "function" | "stdio"
     entry_point: str
     atol: float | None
@@ -42,6 +43,7 @@ def load_task(task_dir: Path) -> TaskBundle:
         task_id=meta["task_id"],
         type=meta["type"],
         source=meta["source"],
+        problem_id=meta["problem_id"],
         style=meta["style"],
         entry_point=meta["entry_point"],
         atol=meta["atol"],

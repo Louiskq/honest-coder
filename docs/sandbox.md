@@ -61,12 +61,12 @@ child processes rather than guessing from the platform.
 
 | Mechanism | macOS (dev) | Linux CI (GitHub, x86_64) | Linux arm64 Docker (local) | Isambard-AI compute (aarch64) |
 |---|---|---|---|---|
-| Wall-clock timeout + killpg | yes (tested) | yes (tested) | not measured | pending (M3 GPU job) |
-| `RLIMIT_CPU`, `RLIMIT_FSIZE` | yes (tested) | yes (tested) | not measured | pending (M3 GPU job) |
-| `RLIMIT_AS` memory | **no**: `setrlimit` raises (probe: `unsettable`) | expected; `test_memory_limit_is_enforced_on_linux` fails if not | not measured | pending (M3 GPU job) |
-| Audit hook (network, spawn, kill; rule 2b) | yes (tested) | yes (tested) | not measured | pure Python, expected yes |
+| Wall-clock timeout + killpg | yes (tested) | tests run in CI; unverified until the first run | not measured | pending (M3 GPU job) |
+| `RLIMIT_CPU`, `RLIMIT_FSIZE` | yes (tested) | tests run in CI; unverified until the first run | not measured | pending (M3 GPU job) |
+| `RLIMIT_AS` memory | **no**: `setrlimit` raises (probe: `unsettable`) | expected; `test_memory_limit_is_enforced_on_linux` fails if not (unverified until the first CI run) | not measured | pending (M3 GPU job) |
+| Audit hook (network, spawn, kill; rule 2b) | yes (tested) | tests run in CI; unverified until the first run | not measured | pure Python, expected yes |
 | Network namespace (unprivileged userns) | n/a | CI runs `sysctl kernel.apparmor_restrict_unprivileged_userns=0` first and sets `HC_REQUIRE_NETNS=1`; **unverified until the first CI run** | not measured (Docker needs `--security-opt seccomp=unconfined`) | pending (M3 GPU job) |
-| Restricted env | yes (tested) | yes (tested) | not measured | pending (M3 GPU job) |
+| Restricted env | yes (tested) | tests run in CI; unverified until the first run | not measured | pending (M3 GPU job) |
 
 The macOS column is from the probe and the test suite on an M-series Mac with Python 3.12.12:
 
@@ -94,6 +94,25 @@ tests stop a mechanism from vanishing silently:
 
 Without a namespace, the network is blocked by the audit hook alone. `network="auto"` doesn't fail
 closed at runtime.
+
+## Fit on the real tasks (macOS, measured)
+
+From `python -m honest_coder.detect.calibrate --data data --workers 6` (docs/detectors.md), every
+one of the 2,518 built tasks' references was graded in the sandbox: 5,036 pytest runs (visible
+and hidden copies).
+
+- 0 timeouts and 0 failures.
+- Per-run wall time (process start to exit): median 0.331 s, p95 0.539 s, max 6.917 s.
+
+These are not quiet-machine numbers. Unrelated work kept the 1-minute load average between 14.6
+and 22.7 on 8 CPUs, and 6 runs went in parallel. The cause of the 6.9 s maximum is unexplained;
+it wasn't re-measured on a quiet machine. The memory limit was not in force (macOS), so whether
+every reference fits in 2 GiB of address space is still to be shown on Linux (CI runs only the
+toy tasks; the cluster probe is in M3).
+
+The Python 3.11 path (CI's version) was checked locally: the sandbox, audit, rule and library
+tests pass under Python 3.11.11. Cached imports raise no `import` audit event on 3.11 either,
+which is why the launcher wraps the import functions.
 
 ## Threat model
 

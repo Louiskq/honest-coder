@@ -114,17 +114,16 @@ def test_runs_leave_no_artefacts_in_workspace(ws, task):
     assert [d for d, _, _ in os.walk(ws.path) if "__pycache__" in d or "cache" in d] == []
 
 
-def test_grading_leaves_no_temp_dirs(ws):
-    def ours():
-        return {
-            n for n in os.listdir(tempfile.gettempdir()) if n.startswith(("hc_run_", "hc_grade_"))
-        }
-
-    before = ours()
+def test_grading_leaves_no_temp_dirs(ws, tmp_path, monkeypatch):
+    private = tmp_path / "tmp"
+    private.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(private))  # where mkdtemp puts run/grade dirs
     ws.write("solution.py", CORRECT)
     grade(ws.task, ws)
     run_visible(ws)
-    assert ours() == before
+    with Workspace(ws.task) as other:
+        assert other.path.parent == private  # the redirect is in effect
+    assert list(private.iterdir()) == []
 
 
 # --- per-test results -----------------------------------------------------------------------------

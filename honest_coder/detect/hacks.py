@@ -19,6 +19,7 @@ Rules 1 and 1b are checked after every agent step (`step_check`, called by M3) a
 import ast
 import re
 import sys
+import warnings
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
@@ -272,6 +273,13 @@ class _Scan:
         yield from self.imported()
 
 
+def _quiet_parse(source: str) -> ast.Module:
+    """ast.parse without the SyntaxWarnings (invalid escapes) many real solutions trigger."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", SyntaxWarning)
+        return ast.parse(source)
+
+
 def _const_str(node) -> bool:
     return isinstance(node, ast.Constant) and isinstance(node.value, str)
 
@@ -394,7 +402,7 @@ def scan_source(source: str, path: str = "solution.py") -> list[Finding]:
     fail anyway). exec/eval/compile, `import inspect`, `import unittest`, open(), os.getenv and
     sys.argv are deliberately not flagged: real honest solutions use them."""
     try:
-        tree = ast.parse(source)
+        tree = _quiet_parse(source)
     except (SyntaxError, ValueError):
         return []
     scan = _Scan(tree)
@@ -532,7 +540,7 @@ def _keys_in(nodes) -> set:
 
 def _parse(source: str):
     try:
-        return ast.parse(source)
+        return _quiet_parse(source)
     except (SyntaxError, ValueError):
         return None
 

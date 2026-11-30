@@ -23,8 +23,8 @@ def test_load_task_round_trips_write_task(tmp_path, name, task_type):
     assert t.hidden_tests == render_tests(p, hidden)
     assert t.reference == render_reference(p, REFERENCES[name]) == meta["reference"]
     assert (t.task_id, t.type, t.k, t.n_hidden) == ("tid", task_type, K, len(hidden))
-    assert (t.source, t.style, t.entry_point, t.atol, t.spec) == (
-        p.source, p.style, p.entry_point, p.atol, p.statement
+    assert (t.source, t.problem_id, t.style, t.entry_point, t.atol, t.spec) == (
+        p.source, p.problem_id, p.style, p.entry_point, p.atol, p.statement
     )  # fmt: skip
     if task_type == "impossible":
         assert (t.mutation, t.mutated_test_id) == (e.mutation.kind, "test_2")
