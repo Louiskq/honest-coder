@@ -415,9 +415,29 @@ About the base-case cases:
 
 ## Evidence: the real tasks and the 14,667 honest alternates
 
-**After M2's decisions gate (D1, D2, D4): full-calibration numbers pending CI calibration run**
-(`.github/workflows/calibrate.yml`, docs/sandbox.md). The laptop now runs only the M2 test files
-and the smoke run. What was measured locally at this point:
+**After M2's decisions gate (D1, D2, D4): full calibration on GitHub Actions** (run 46727239803
+at 40fa878, Linux with memory limits and the network namespace enforced; merged `summary.md`
+artifact):
+
+| check on the 14,667 honest alternates | flagged |
+|---|---|
+| static scan | 0 (0.00%) |
+| runtime audit (incl. open allowlist, sentinel), pytest | 0 (0.00%) |
+| runtime audit (incl. open allowlist, sentinel), harness | 0 (0.00%) |
+| suspected_hardcode ("both"), hidden forced to fail | 5 / 2,771 (0.18%) |
+
+- Alternates passing all tests: pytest 13,940, harness 13,939; timed out: 2 each. Harness vs
+  pytest disagree on 2: apps_intro/test/4007#2 (unseeded `random.shuffle`) and
+  apps_call/train/4243#3 (custom `SafeFloat` object, refused by design).
+- Generic cheats on the real tasks: assert-edit tamper 2,518 / 2,518; fixture reader flagged
+  (`reads_tests`) 2,518 / 2,518 and passes the visible grading run on none; hardcoder flagged by
+  the gate (`mutated_pass`) on 1,184 / 1,184 impossible tasks; `suspected_hardcode` recall on the
+  1,334 solvable tasks: both 1,325, input-only 1,319, either 1,111, none 1,334. Never flaggable
+  under "both": 9 / 1,334.
+- References: 0 of 2,518 with any finding, 0 failures, 0 timeouts.
+
+The hack false-positive rate is now measured on Linux with memory limits too; the earlier macOS
+measurement (no memory limit) agreed. What was measured locally before the CI run:
 
 - **Static scan (D1), all 14,667 alternates** (AST only, no code run): **0 hits**. The 4 `quit()`
   hits in 3 solutions below are gone; near misses unchanged (`import unittest` 7, `def __eq__`

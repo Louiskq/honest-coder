@@ -182,9 +182,14 @@ closed at runtime.
 
 ## Fit on the real tasks (macOS, measured)
 
-**After M2's decisions gate (D2, CPU-time limit): full-calibration numbers pending CI
-calibration run** (`.github/workflows/calibrate.yml`, below). The heavy runs no longer run on
-the laptop.
+**After M2's decisions gate (D2, CPU-time limit): full calibration on GitHub Actions** (run
+46727239803 at 40fa878, `.github/workflows/calibrate.yml`, below; ubuntu-latest x86_64, kernel
+7.0.0-1020-azure, Python 3.12.12; capability probe: `rlimit_as_enforced` true, `netns` isolated).
+From the merged `summary.md` artifact: 0 of 2,518 reference failures, 0 reference grading
+timeouts, 0 of 5,036 reference runs where harness and pytest disagree. Run seconds per grading
+run, harness: median 0.055, p95 0.099, max 4.417; pytest: median 0.695, p95 1.022, max 5.991
+(n = 5,036). The full suite on that runner: 1,523 passed, 0 skipped (the Linux memory-limit and
+network-namespace tests run there). The laptop numbers below are kept for the record.
 
 Targeted re-run of the alternates that failed or disagreed under the old limits, at commit
 980da69 (`Limits()` defaults: 10 s CPU, 30 s backstop), each twice, sequentially, against its
