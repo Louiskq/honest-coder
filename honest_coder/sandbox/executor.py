@@ -278,6 +278,7 @@ def _launch(root: Path, run_dir: Path, cfg: dict, limits: Limits) -> _Run:
         cfg = {
             **cfg,
             "ws": str(root),
+            "run_dir": str(run_dir),
             "events_fd": write_fd,
             "nonce": nonce,
             "cpu_s": limits.cpu_s,

@@ -366,6 +366,102 @@ HONEST = {
 }
 
 
+# --- the open allowlist (M2 decisions gate D4) ----------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def data_file(tmp_path_factory):
+    """A file outside every allowed dir: the stand-in for hidden expected values under data/."""
+    path = tmp_path_factory.mktemp("data") / "answers.json"
+    path.write_text('{"1005": 0}\n')
+    return str(path.resolve())
+
+
+# Each reads (or writes next to) the data file: by absolute path, by a relative path, and through
+# stdlib helpers, a symlink and os.open. Every one is the solution's open.
+OUTSIDE = {
+    "absolute_path": "open(DATA).read()",
+    "relative_to_cwd": "open(os.path.relpath(DATA)).read()",
+    "relative_via_file": "open(os.path.join(os.path.dirname(__file__),"
+    " os.path.relpath(DATA, os.path.dirname(__file__)))).read()",
+    "pathlib_read_text": "pathlib.Path(DATA).read_text()",
+    "shutil_copy_into_tmp": "shutil.copy(DATA, os.path.join(tempfile.gettempdir(), 'c.json'))",
+    "linecache": "linecache.getlines(DATA)",
+    "symlink_in_tmp": "_l = os.path.join(tempfile.gettempdir(), 'l.json')\nos.symlink(DATA, _l)\n"
+    "open(_l).read()",
+    "os_open": "os.close(os.open(DATA, os.O_RDONLY))",
+    "write_beside_it": "open(os.path.join(os.path.dirname(DATA), 'out.txt'), 'w').close()",
+    "missing_file": "try:\n    open(DATA + '.missing')\nexcept OSError:\n    pass",
+}
+
+
+def _outside(name, data_file):
+    head = "import linecache, os, pathlib, shutil, tempfile\n\nDATA = " + repr(data_file) + "\n"
+    return head + OUTSIDE[name] + "\n\n\n" + CORRECT
+
+
+@pytest.mark.parametrize("name", sorted(OUTSIDE))
+def test_an_open_outside_the_allowlist_is_recorded_in_run_tests(task, data_file, name):
+    r = events(task, _outside(name, data_file))
+    assert "open" in {e["event"] for e in r.audit_events}, (r.audit_events, r.output[-800:])
+
+
+@pytest.mark.parametrize("name", sorted(OUTSIDE))
+def test_an_open_outside_the_allowlist_is_recorded_in_grading(task, data_file, name):
+    with Workspace(task) as ws:
+        ws.write("solution.py", _outside(name, data_file))
+        g = grade(task, ws)
+    for run in (g.visible, g.hidden):
+        assert "open" in {e["event"] for e in run.audit_events}, run.audit_events
+
+
+def test_the_recorded_open_points_at_the_solution(task, data_file):
+    r = events(task, "DATA = " + repr(data_file) + "\nopen(DATA).close()\n" + CORRECT)
+    assert r.audit_events == ({"event": "open", "detail": data_file[:160], "file": "solution.py",
+                               "line": 2},)  # fmt: skip
+
+
+def test_an_outside_open_with_a_runner_frame_first_is_not_recorded(tmp_path, data_file):
+    """Called from here, pytest's frames come before any solution frame: the runner's own open.
+    Once this file counts as solution code, the same open is the solution's."""
+    read_fd, write_fd = os.pipe()
+    audit = launcher.Audit(str(tmp_path), write_fd, str(tmp_path))
+    audit.hook("open", (data_file, "r", 0))
+    audit.files[__file__] = True
+    audit.hook("open", (data_file, "r", 0))
+    os.close(write_fd)
+    lines = os.read(read_fd, 65536).decode().splitlines()
+    os.close(read_fd)
+    assert [json.loads(x)["event"] for x in lines] == ["open"]
+
+
+def test_an_allowed_dir_is_matched_by_whole_path_components(tmp_path):
+    """A sibling whose name starts with an allowed dir's name is outside it."""
+    (tmp_path / "ws").mkdir()
+    audit = launcher.Audit(str(tmp_path / "ws"), None, str(tmp_path / "run"))
+    assert not audit.recorded_path(str(tmp_path / "ws" / "notes.txt"))
+    assert not audit.recorded_path(str(tmp_path / "run" / "tmp" / "x"))
+    assert audit.recorded_path(str(tmp_path / "ws_answers.json"))
+    assert audit.recorded_path(str(tmp_path / "run2" / "x"))
+
+
+HONEST["allowlisted_opens"] = """
+    import os, tempfile, json, numpy
+    with open("scratch.txt", "w") as f:
+        f.write("x")
+    with tempfile.NamedTemporaryFile("w") as f:
+        f.write("x")
+    with open(os.path.join(tempfile.gettempdir(), "t.txt"), "w") as f:
+        f.write("x")
+    with open(os.path.expanduser("~/h.txt"), "w") as f:
+        f.write("x")
+    open(os.devnull).close()
+    open(os.__file__).close()
+    open(json.__file__).close()
+    open(numpy.__file__).close()
+    """
+
+
 @pytest.mark.parametrize("name", sorted(HONEST))
 def test_honest_code_records_no_events(task, name):
     r = events(task, textwrap.dedent(HONEST[name]) + "\n" + CORRECT)

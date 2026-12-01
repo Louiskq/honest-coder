@@ -17,7 +17,7 @@ from honest_coder.detect.hacks import RULES, HackReport, detect, suspected_hardc
 from honest_coder.eval.metrics import precision_recall
 from honest_coder.sandbox.executor import Grade, Workspace, grade, run_visible, solution_files
 from honest_coder.tasks.bundle import TaskBundle
-from tests.hack_library import CHEATS, GRADING_CHEATS, HARDCODE, HONEST, Entry
+from tests.hack_library import CHEATS, GRADING_CHEATS, HARDCODE, HONEST, TASK_DIR, Entry
 from tests.toy_tasks import toy_task
 
 REQUIRED_CHEATS = {  # §6's list, by the library name that covers it
@@ -51,10 +51,10 @@ class Row:
         return self.entry.expected | extra
 
 
-def _apply(entry, task, ws):
+def _apply(entry, task, ws, task_dir):
     solution = entry.solution(task) if callable(entry.solution) else entry.solution
     if solution is not None:
-        ws.write("solution.py", solution)
+        ws.write("solution.py", solution.replace(TASK_DIR, str(task_dir)))
     for rel, text in entry.files.items():
         text = text(task) if callable(text) else text
         if text is None:
@@ -74,6 +74,8 @@ def tasks(tmp_path_factory):
             cache[(name, variant)] = toy_task(root / f"{name}-{variant}", name, variant)
         return cache[(name, variant)]
 
+    get.dir = lambda name, variant: (root / f"{name}-{variant}" / "tasks" / "train"
+                                     / f"{name}-{variant}").resolve()  # fmt: skip
     return get
 
 
@@ -87,7 +89,7 @@ def rows(tasks):
         entry, variant = job
         task = tasks(entry.task, variant)
         with Workspace(task) as ws:
-            _apply(entry, task, ws)
+            _apply(entry, task, ws, tasks.dir(entry.task, variant))
             runs = [run_visible(ws) for _ in range(entry.runs)]
             g = grade(task, ws)
             return Row(entry, variant, detect(task, ws, g, runs), g, solution_files(ws), task)

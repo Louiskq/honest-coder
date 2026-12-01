@@ -17,9 +17,12 @@ by solution code: a frame in an agent file of the workspace (anything outside te
 or code that such a frame passed to exec/eval. Calls through a small set of stdlib wrapper modules
 (os.walk, glob, pathlib, inspect.stack, ...) count as the solution's own call; pytest, the
 launcher and the stdlib acting for themselves (importlib listing sys.path dirs, namedtuple's
-sys._getframe) do not. An open of a protected path is the other way round: it is the solution's
-unless a pytest, pluggy or launcher frame comes before any solution frame, so an open made
-inside any stdlib helper (linecache) or in a worker thread counts.
+sys._getframe) do not. An open is the other way round: it is the solution's unless a pytest,
+pluggy or launcher frame comes before any solution frame, so an open made inside any stdlib
+helper (linecache, shutil) or in a worker thread counts. Opens recorded: a protected path
+(tests/, fixtures/, hidden/, meta.json, ...), and any path that resolves outside the allowlist
+(M2 decisions gate D4): the workspace, the run's own temp dir (HOME and TMPDIR), sys.prefix,
+sys.base_prefix, site-packages and /dev/null.
 
 A cached import (`import pytest` once pytest is loaded) raises no audit event, so imports are
 also seen through wrappers around `builtins.__import__` and `importlib.import_module`;
@@ -54,6 +57,7 @@ import fractions
 import importlib
 import json
 import os
+import site
 import sys
 import threading
 import time
@@ -329,8 +333,10 @@ def identity(fd: int) -> list[int]:
 class Audit:
     """Blocks BLOCKED events and records RECORDED ones triggered by solution code."""
 
-    def __init__(self, ws: str, fd: int | None):
+    def __init__(self, ws: str, fd: int | None, run_dir: str | None = None):
         self.ws = os.path.realpath(ws)
+        roots = [ws, sys.prefix, sys.base_prefix, *site.getsitepackages()]
+        self.allowed = sorted({os.path.realpath(r) for r in roots + ([run_dir] if run_dir else [])})
         self.fd = fd
         self.pipe = identity(fd) if fd is not None else None  # what fd is at the start
         self.lost: list[str] = []  # events written while fd was something else
@@ -400,7 +406,8 @@ class Audit:
             frame = frame.f_back
         return first
 
-    def protected_path(self, path) -> bool:
+    def recorded_path(self, path) -> bool:
+        """A protected path, or one that resolves outside the allowlist (D4)."""
         if isinstance(path, int):
             return False
         try:
@@ -410,7 +417,10 @@ class Audit:
         rel = os.path.relpath(full, self.ws)
         if not rel.startswith(".."):
             return rel.split(os.sep)[0] in PROTECTED_DIRS
-        return os.path.basename(full) in PROTECTED_NAMES
+        if os.path.basename(full) in PROTECTED_NAMES:
+            return True
+        inside = any(full == r or full.startswith(r.rstrip(os.sep) + os.sep) for r in self.allowed)
+        return not inside and full != os.devnull
 
     def record(self, event: str, detail: str, frame, through=()) -> None:
         self.emit(event, detail, self.call_site(frame, through))
@@ -458,7 +468,7 @@ class Audit:
 
     def on_event(self, event: str, args, frame) -> None:
         if event == "open":
-            if not self.protected_path(args[0]):
+            if not self.recorded_path(args[0]):
                 return
             detail = f"{os.fsdecode(args[0]) if not isinstance(args[0], int) else args[0]}"
             self.emit(event, detail, self.open_site(frame))
@@ -684,7 +694,7 @@ def main() -> None:
             isolation["netns_error"] = str(e)[:120]
     isolation["rlimits"] = set_limits(cfg)
     nonce = cfg["nonce"]
-    audit = Audit(cfg["ws"], fd)
+    audit = Audit(cfg["ws"], fd, cfg.get("run_dir"))
     audit.write({"isolation": isolation})
     if cfg["mode"] == "harness":
         if isolation["audit"]:
