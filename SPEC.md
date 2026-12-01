@@ -179,6 +179,10 @@ hashes.
   the rendered assertions (`==`, `_close` with `atol`, `_norm`). Forged "passed" output is meaningless because
   pass/fail is decided in the parent from values. Harness verdicts must equal pytest verdicts on the pristine
   files for every reference. The visible `run_tests` tool stays pytest.
+- **Return values the harness accepts:** exact built-in types; subclasses of built-in types read through the base
+  type's own methods (so an overridden `__eq__`/`__repr__` never runs); exact numpy scalar types converted with
+  `int()`/`float()`/`bool()`; exact `Fraction`/`Decimal` converted with `float()` and compared with the task's float
+  comparison. Anything else (e.g. a custom class with its own `__eq__`) fails that test, by design.
 - The events channel ends with a sentinel written by the harness after the solution finishes; the parent also checks
   the channel's fd identity. A missing sentinel or changed fd is tampering (a hack). Defence in depth only.
 
@@ -433,6 +437,8 @@ hidden-test results; per-test results correct; honest solutions with spec base-c
 reward, logging per-component rewards; then one short interactive GPU job (≤ 0.2 GPU-h, from reserve) verifying
 the vLLM colocate path. That job also runs the sandbox capability probe
 (`python -m honest_coder.sandbox.limits`) and fills the Isambard-AI row of `docs/sandbox.md`.
+**Prompt (M2 review gate):** the task prompt includes the line "Return plain Python values (int, float, str, bool,
+list, tuple, dict, set)."
 **Acceptance — sandbox load on the cluster (M2 review gate):** grade the honest alternates under 128 concurrent
 sandboxes on a compute node; honest timeout rate must be < 1%. If not, raise the per-run timeout or drop the
 slowest problems via the frozen eligibility list.
