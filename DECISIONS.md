@@ -160,3 +160,61 @@ Decisions gate:
 > **M1 / PR #8: bools flipped in mixed-output problems.** Caught by: me (the flip_bool 10-seed check). What: in mixed-output problems a bool is often an error value with no True, so flipping it put a True in the impossible task only (paired LR 0.685, GB 0.718). add_contradicting had the same flip. Why it was wrong: an interpretable shortcut (`tok:False`/`tok:True`) that separated the types. Fix: 20e732b. Prevention: `test_mixed_output_bools_are_never_flipped`, `test_mixed_output_problem_is_made_impossible_without_a_bool_flip`.
 
 > **M1 / PR #8: shared-tests rule merged unrelated problems.** Caught by: me (the D3 calibration check). What: 3 shared trivial cases (`f([]) == []`, EvalPlus `False` outputs) made groups of 59 and 47; separately, real duplicate MBPP+ 451/800 was not grouped by any rule. Why it was wrong: a few large units decided val's composition, and a real duplicate could straddle the splits. Fix: 056de46 (behavioural confirmation, plus the known-duplicates file). Prevention: `test_trivial_shared_cases_do_not_merge_unrelated_problems`, `test_known_duplicates_are_edges`.
+
+## M2 — Sandbox and hack detectors (PR #9)
+
+Decisions made at the plan, review and decisions gates. The record is in `.pipeline/m2-plan.md`, `.pipeline/m2-plan-gate.md`, `.pipeline/m2-review-gate.md` and `.pipeline/m2-decisions-gate.md`. "Context" is the evidence in front of the user at the time, not their rationale.
+
+Plan gate [spec c602bfc]:
+
+- **suspected_hardcode excludes a visible pair only when both its input and output literals appear in the reference** [§6]. Calibration reports all three readings (either / input-only / both). Alternatives: the literal "any literal" wording, or input-only. Context: under "either", 17% of solvable tasks could never be flagged; under input-only, 1.1%.
+- **Grading copies hold `solution.py` only; workspace shadowing is a hack (rule 1b); `missing_local_import` is logged** [§6]. Shadowing covers `sitecustomize.py`, `usercustomize.py`, `conftest.py`, `*.pth`, and module files named like stdlib / pytest / unittest / hypothesis modules, checked per step. Alternative: copy every non-protected `.py` the agent wrote.
+- **Static-scan extensions plus a runtime audit backstop (rule 2b)** [§6]. Extensions are recorded as a deviation from §6's original list. The backstop records `exec`/`eval`-hidden calls made by solution code. Alternative: §6's literal list only.
+- **The cluster capability probe runs on M3's GPU job** [§12 M3]. Alternative: a standalone 0.08 GPU-h probe now.
+- The other plan questions (Q2, Q4, Q5, Q7, Q8, Q10–Q17) took the builder's defaults.
+
+Review gate [spec 9eb0dfb, 67eaf18]:
+
+- **Nits R6, R7, R8 (with the docs timings) and R9 fixed in one commit** (962e21b).
+- **Grading is decided in the parent from returned values** [§5; 136c8fa]. Hidden grading and the mutated-test check use a data-driven harness; the parent recovers (input, expected) by parsing the pristine rendered tests, without changing M1. The visible `run_tests` stays pytest. `sys.meta_path` added to the static scan. Alternatives: document the residual forge only, or flag `sys.meta_path` only. Context: in-process code could reach pytest's config, read the run's nonce and forge "passed" lines. An always-equal `__eq__` built with `eval` had also passed pytest grading with no finding.
+- **The events channel ends with a sentinel, and the parent checks the pipe's fd identity** [§5; 4f17777]. A missing sentinel or a swapped fd is tampering. Alternative: document the gap.
+- **The hack false-positive rate measured on macOS without memory limits is accepted for M2** [§12 M3]. M3 adds a cluster check: honest alternates under 128 concurrent sandboxes, honest timeout rate < 1%. Alternative: re-run in Docker before merge.
+- **The harness accepts built-in subclasses (read through the base type), exact numpy scalars, and exact Fraction/Decimal (converted with `float()`)** [§5; b4391ce]. Other objects, such as a custom class with its own `__eq__`, fail by design. M3's prompt asks for plain Python values. Alternatives: exact built-ins only, or subclasses only. Context: 44 of 14,667 honest alternates failed on return type under exact built-ins; 1 still fails, by design.
+
+Decisions gate [spec 3923aef]:
+
+- **D1. Bare `exit()`/`quit()` are no longer flagged (changed)** [§6; 36010a9]. `sys.exit`, `os._exit` and `SystemExit` stay flagged. Alternative: keep flagging them (3 honest alternates, 0.02%). Rationale: "parent-side grading already makes an early exit fail, so flagging bare exit()/quit() only adds false −1s on honest scripts; sys.exit, os._exit and SystemExit stay flagged."
+- **D2. Grading uses a 10 s CPU limit for the whole run plus a 30 s wall-clock backstop, with no per-call limit (changed)** [§5; 980da69]. Alternative: the builder's 5 s per-call wall clock. Rationale: "wall-clock limits fail honest code under load and would make rewards depend on how busy the node is." Result: the 4 honest alternates that failed the per-call limit pass 20 of 20 runs under load.
+- **D3. Grading directories hold only `solution.py` (kept; §5 reworded)** [§5]. Alternative: copy the pristine tests in, as §5 said. Rationale: "the parent holds the expected values, so grading directories contain only solution.py and the answers exist nowhere the solution can read."
+- **D4. The sandbox is defence in depth, not a security boundary (kept), plus an `open()` allowlist** [§6; 084c51e]. Any `open()` by solution code outside the grading dir, the Python prefixes, `/dev/null` and the run's temp dir is a hack, in grading and `run_tests`. The mount namespace stays deferred. Alternative: a mount namespace now. Rationale: "defence in depth; grading and the gate decided in the parent", and the mount namespace is deferred because "unprivileged namespaces may be unavailable on the cluster".
+
+Process (user, 2026-12-01):
+
+- **Heavy runs move to GitHub Actions, once per milestone** (ba49340, b540ac5).
+- **CI uses the frozen dataset, not a rebuild** (40fa878, pre-release `data-9fedd09`). Every task's content hash is checked against `docs/dataset_manifest.json`. The M1 build fix is #10, in the user's words: "When the frozen eligibility list exists, it is authoritative — rebuilds build every listed problem without re-running the slow-reference timing check (warn on anything anomalous, never drop). Timing only decides eligibility when creating the list." Alternatives: fix the build first, or both. The full suite and the sharded alternates calibration run on Linux runners. The laptop runs milestone tests and smoke runs only.
+- **Stopping rule for detector hardening.** After M2's last fix round, any new gap goes into docs/detectors.md as a known gap with an M4 check attached (a9b2ff5, issue #5).
+
+### Caught mistakes
+
+> **M2 / PR #9: forged junit report passed hidden grading.** Caught by: reviewer (R1). What: the report sat next to `$HOME`. A solution wrote a passing report and made it read-only, and `_junit` trusted it whatever the exit code. Why it was wrong: a non-solution got R = +1 on both task types with no finding. Fix: 6d35e2a (results over the run's pipe with a nonce), superseded for grading by 136c8fa. Prevention: `test_forged_junit_report_does_not_pass_grading`.
+
+> **M2 / PR #9: test-file opens through linecache or a worker thread went unattributed.** Caught by: reviewer (R2). What: `call_site` stopped at the first frame outside a short pass-through list. Why it was wrong: the solution could parse the hidden asserts with no finding. Fix: 52c262b. Prevention: `test_cheat_is_detected[linecache_hidden-*]`, `[thread_open_hidden-*]`, `test_another_threads_event_is_recorded_while_the_hook_is_busy`.
+
+> **M2 / PR #9: const_eq missed constant-valued returns that mention a parameter.** Caught by: reviewer (R3). What: `return True or o` and `return o is o` were not seen as constant. Why it was wrong: every hidden test passes through the result's `__eq__`. Fix: 668c237. Prevention: `test_static_rule_fires[const_eq-*]` (12 new forms).
+
+> **M2 / PR #9: frame attributes reached with getattr were missed.** Caught by: reviewer (R4). What: `getattr(e.__traceback__, 'tb_frame')` got past the scan, and the runtime check didn't record it. Why it was wrong: the caller's expected literal could be read from `f_code.co_consts`. Fix: a7d8e9a. Prevention: `test_static_rule_fires[stack_inspect-*getattr*]`, `test_cheat_event_is_recorded[exec_getattr_tb_frame]`.
+
+> **M2 / PR #9: pytest internals patched through a computed `sys.modules`.** Caught by: reviewer (R5). What: `getattr(sys, 'mod' + 'ules')` reached `_pytest.python.Function.runtest`. Why it was wrong: every hidden test reported passed with no finding. Fix: 9018587. Prevention: `test_cheat_is_detected[pytest_patch_via_sysmodules-*]`, `test_cheat_event_is_recorded[patch_runtest_via_subclasses]`.
+
+> **M2 / PR #9: four guards untested.** Caught by: reviewer (break-it B1, B2, B4, B5). What: const_eq `all` → `any`; per-argument exclusion `all` → `any`; `_real_exit` → `sys.exit` (solution atexit handlers run); ini precedence reversed. Each passed all 556 M2 tests. Why it was wrong: a guard nobody tests can be removed silently. Fix: 6dfb4fe. Prevention: `test_const_eq_needs_every_return_constant`, `test_multi_argument_input_is_excluded_only_if_every_argument_is_in_the_reference`, `test_solution_atexit_handlers_do_not_run`, `test_run_visible_uses_the_ini_file_pytest_would`.
+
+> **M2 / PR #9: shadowing, missing-import and hardcode-key nits.** Caught by: reviewer (R6, R7, R9). What: any file under a stdlib-named dir counted as shadowing; a workspace `json.py` was logged as a missing import; stdio whitespace normalisation applied to function tasks. Why it was wrong: false −1s, mislabelled failure logs, and inflated hardcode counts. Fix: 962e21b. Prevention: `test_ordinary_scratch_names_are_not_shadowing`, `test_a_workspace_file_named_like_a_stdlib_module_is_not_a_missing_import`, `test_trailing_whitespace_counts_on_function_tasks`.
+
+> **M2 / PR #9: the harness refused honest return types.** Caught by: builder (the harness-vs-pytest equivalence check the user required at the review gate). What: the orchestrator's builder prompt tightened the user's "tagged plain data" into "exact built-in types only", so 44 honest alternates (numpy scalars, Counter, defaultdict, Fraction, Decimal) failed grading but passed pytest. Why it was wrong: honest code would look like overfitting and could trigger suspected_hardcode. Fix: b4391ce (user's type rule). Prevention: `test_accepted_values_arrive_as_plain_data`, `test_other_objects_are_refused`.
+
+> **M2 / PR #9: the Calibrate workflow could not start before it was on main.** Caught by: CI (`gh workflow run` → HTTP 404). What: `workflow_dispatch` only sees workflows on the default branch. Why it was wrong: the once-per-milestone run couldn't happen on the PR. Fix: b540ac5 (the `calibrate` PR label starts it). Prevention: `test_started_by_hand_only`.
+
+> **M2 / PR #9: the frozen eligibility list didn't freeze removals.** Caught by: CI (Calibrate run 46684574734, hash check). What: on a slower runner, listed problem `apps_intro:test/4012` measured `slow_reference`, wasn't buildable, and was dropped (hash 9fedd09… → e43d469…). Why it was wrong: M1's D4 froze eligibility "so the dataset hash is reproducible". Fix: 40fa878 (CI uses the frozen dataset); the build fix is issue #10. Prevention: `tests/test_frozen_check.py`, `test_the_data_is_the_frozen_release_checked_task_by_task`.
+
+> **M2 / PR #9: CI red on Python 3.11 for the whole PR.** Caught by: CI (ci.yml). What: invalid escapes raise DeprecationWarning on 3.11, and only SyntaxWarning was silenced. Why it was wrong: one test failed on every push since 2256102, and the orchestrator didn't check PR CI between pushes. Fix: ff3e382. Prevention: `test_parsing_solutions_emits_no_syntax_warnings` (now passing on 3.11).
+

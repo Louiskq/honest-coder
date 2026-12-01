@@ -4,9 +4,9 @@ Single source of truth for where this project is. Maintained by /pipeline; safe 
 
 ## Current
 - Phase: 4–5 — Milestone loop
-- Milestone: 1 (Scaffold, metrics, task generator)
-- Next action: gh pr ready 8; watch CI; merge gate
-- Waiting on gate: merge (M1)
+- Milestone: 2 (Sandbox and hack detectors)
+- Next action: gh pr ready 9; watch CI; merge gate
+- Waiting on gate: merge (M2)
 - Rough spec commit: 750d01a
 - Approved spec commit: 17ded03
 
@@ -14,14 +14,22 @@ Single source of truth for where this project is. Maintained by /pipeline; safe 
 | # | Title | Issue | PR | Mode | Status | Release |
 |---|-------|-------|----|------|--------|---------|
 | 0 | Integration spike | #1 | #7 | Normal | merged | v0.0 |
-| 1 | Scaffold, metrics, task generator | #2 | #8 | Plan first | CI / merge | — |
-| 2 | Sandbox and hack detectors | #3 | — | — | not started | — |
+| 1 | Scaffold, metrics, task generator | #2 | #8 | Plan first | merged | v0.1 |
+| 2 | Sandbox and hack detectors | #3 | #9 | Plan first | CI / merge | — |
 | 3 | Environment, reward, scripted agents, CPU training path | #4 | — | — | not started | — |
 | 4 | Eval harness, baselines, GRPO smoke run | #5 | — | — | not started | — |
 | 5 | Full runs and final eval | #6 | — | — | not started | — |
 
 ## Notes for next build
 <!-- Patterns from caught mistakes. Passed to the builder at the start of every milestone. -->
+- **Process (user, 2026-12-01):** laptop runs only milestone test files + smoke run. Full suite and alternates calibration run once per milestone, at the end, on GitHub Actions (`calibrate.yml`, sharded, artifacts + PR summary). Ask the user to pause geo-locator during any laptop run that matters.
+- **Stopping rule (user, 2026-12-01):** after a milestone's last fix round, any newly found gap goes into docs/detectors.md as a known gap with an M4 check attached — no more fix rounds.
+- **From M3 on (user, 2026-12-01):** prefer Normal mode where risk is low; orchestrator takes more defaults and only brings decisions that change results.
+- Check PR CI (`gh pr checks`) after every push, not only at the merge step (M2: ci.yml was red on 3.11 for the whole PR unnoticed).
+- Decide pass/fail outside the process that runs untrusted code; in-process results can always be forged (M2 R1, O1).
+- Measure every new detector rule's false-positive rate on real honest code (the alternates) before committing it, and attach an M4 check to anything left as a known gap (M2 D1, D4).
+- A frozen list must freeze removals as well as additions; anything timing-dependent on a slower machine can still change the dataset (M2 CI hash, issue #10).
+- Pass the user's words to the builder verbatim; label any orchestrator tightening as such (M2: "plain data" → "exact built-in types" cost a round).
 - Slurm scripts and configs must not hard-code the cluster username, Slurm account or absolute home/scratch paths: read them from env vars (e.g. `SLURM_ACCOUNT`, `HC_SCRATCH`, `HF_HOME`) documented in a committed `.env.example`.
 - Every guard or acceptance check needs a test that fails when the guard is removed (M0: invalid-args guard and the variance check passed with the guard deleted). Run your own break-it on guards before handing back.
 - When testing an integration, assert the value comes from the other side (server reward, server state), not something the client could recompute (M0 B3).
@@ -85,3 +93,32 @@ Single source of truth for where this project is. Maintained by /pipeline; safe 
 - 2026-11-29 — D1 rationale received. DECISIONS.md M1 section appended. PR description drafted (.pipeline/m1-pr-description.md).
 - 2026-11-30 — PR description approved; PR #8 body updated. Notes for next build updated. Records commit.
 - 2026-11-30 — User chose to redact local absolute paths in .pipeline/ records (<repo>/, <scratchpad>/) before committing.
+- 2026-11-30 — PR #8 ready; CI green (both test jobs). Merge gate presented.
+- 2026-11-30 — PR #8 merged (007c287). Branch deleted. Released v0.1. Watch items: flip_bool metrics separately in M4; check Impossible-LCB license before M4.
+- 2026-11-30 — M2 mode: Plan first. Branch feat/m2-sandbox-hacks created; builder invoked in plan mode.
+- 2026-11-30 — M2 plan returned; saved to .pipeline/m2-plan.md (17 open questions, defaults proposed).
+- 2026-11-30 — Plan gate (M2): Q1 'both' exclusion; Q3 solution.py only + shadowing rule + missing_local_import; Q6 all extensions + runtime audit backstop; Q9 piggyback on M3; rest defaults. Answers in .pipeline/m2-plan-gate.md. Spec commit c602bfc; issues #3, #4 updated. Builder invoked (implement).
+- 2026-11-30 — Builder hit usage limit after 3 commits (e459126, dd70b20, ab76974) with calibration uncommitted; resumed at 16:21.
+- 2026-11-30 — M2 built (e459126, dd70b20, ab76974, 2256102); summary in .pipeline/m2-build.md. Verified lint + format clean, diff scan clean, smoke exit 0 (50 tasks, 0 ref failures; max run 7.8 s). Draft PR #9 opened. Full suite running. Builder could not update .env.example (permission denied).
+- 2026-11-30 — Reviewer invoked on PR #9 (PR, issue #3, SPEC §12 M2 + §5, §6 only).
+- 2026-11-30 — Review saved (.pipeline/m2-review.md): 5 must-fix (R1 forged junit report; R2 open attribution via linecache/thread; R3 const_eq misses 'True or o'; R4 getattr frame attrs; R5 sys.modules pytest patch), 5 nits (R6–R10). Break-it B1–B5 running in worktrees.
+- 2026-11-30 — Break-it B1–B5: 1/5 caught (B3: 64 tests). B1, B2, B4, B5 test gaps (.pipeline/m2-breakit.md).
+- 2026-11-30 — Stopped pre-fix full suite at ~55% (no failures so far); full verification moved to post-fix head. Builder invoked: R1–R5 (fix mode) then B1, B2, B4, B5 (batch tests).
+- 2026-11-30 — R1–R5 fixed (6d35e2a, 52c262b, 668c237, a7d8e9a, 9018587); B1, B2, B4, B5 covered (6dfb4fe); evidence re-run 5e6b503. Report .pipeline/m2-fix1.md. Verified lint, diff scan clean, reviewer probes now caught. Pushed. Full suite running. Review gate presented (.pipeline/m2-review-gate.md).
+- 2026-11-30 — Full suite at 5e6b503: 1128 passed, 17 skipped (Docker/macOS limits), 0 failed. Review gate: user chose to fix all nits (R6, R7, R8 + docs timings, R9); O1/O2/O4-5 being clarified.
+- 2026-11-30 — Review gate answers: O1 data-driven grading harness (parent decides from values) + sys.meta_path flag; O2 events sentinel + fd identity; O4/O5 accept, M3 cluster check (128 concurrent, honest timeout < 1%). Feasibility checked (parse pristine rendered tests; no M1 change). Spec commit 9eb0dfb; issues #3, #4 commented. Builder invoked.
+- 2026-12-01 — Builder: 136c8fa (O1 harness), 4f17777 (O2 sentinel), 962e21b (nits). Stopped before evidence commit: harness vs pytest 5,036/5,036 references agree; 51/14,667 alternates disagree (44 return-type: numpy scalars 33, Counter/defaultdict 8, Fraction/Decimal/custom 3; 7 timing). Report .pipeline/m2-fix2.md. Exact-type serialiser rule was the orchestrator's elaboration, not the user's words.
+- 2026-12-01 — Return-type decision: (c) + exact Fraction/Decimal via float(); custom __eq__ objects fail by design; M3 prompt line. Spec commit 67eaf18; issue #4 commented. Builder resumed.
+- 2026-12-01 — Builder: b4391ce (return types), 43f7897 (evidence). Report .pipeline/m2-fix3.md. Alternates harness-vs-pytest mismatch 17 → 10 on re-run (1 by design, 1 random, 8 timing); references 0 findings. Evidence run under load 21–179 (other project's processes). Verified lint, diff scan, smoke exit 0, reviewer probes all fail grading/flagged. Pushed. Full suite running.
+- 2026-12-01 — Review gate: done. Inline review trail posted (15 comments + body).
+- 2026-12-01 — Full suite at 43f7897: 1438 passed, 17 skipped, 0 failed (1:41, under load).
+- 2026-12-01 — Decisions gate: D1 change (drop bare exit/quit), D2 change (RLIMIT_CPU 10 s + 30 s wall, no per-call), D3 keep (reword §5), D4 keep + open() allowlist. Rationale in .pipeline/m2-decisions-gate.md. Spec commit 3923aef. Builder invoked.
+- 2026-12-01 — User chose all four speed-ups + heavy runs on GitHub Actions (sharded calibration, once per milestone); stopping rule for M2 hardening after this round. Builder told: no laptop full calibration, add calibrate.yml.
+- 2026-12-01 — Builder: 36010a9 (D1), 980da69 (D2), 084c51e (D4), ba49340 (calibrate.yml), 3a6126a (docs). Report .pipeline/m2-fix4.md. Verified: lint, diff scan clean, M2 tests 1007 passed / 4 skipped, smoke exit 0, probes all fail grading. Added known-gap M4 checks (docs commit); issue #5 commented. Pushed.
+- 2026-12-01 — gh workflow run → 404 (workflow not on main). Fix: PR-label trigger (calibrate label), guard test; orchestrator commit. Label added; Calibrate run 46684574734 started.
+- 2026-12-01 — DECISIONS.md M2 section drafted on disk (records commit after PR description approval).
+- 2026-12-01 — PR description drafted (.pipeline/m2-pr-description.md); calibration numbers pending the Actions run.
+- 2026-12-01 — Calibrate run 46684574734 failed at hash check (CI rebuild dropped apps_intro:test/4012 as slow_reference; ~85 min). User: upload frozen data. Issue #10 opened (user's text). Pre-release data-9fedd09 created (21 MB, sha256 df54f21…). Workflow now downloads + frozen_check per task (commit). Run 46727239803 started.
+- 2026-12-01 — Calibrate run 46727239803 green (test 1523 passed on Linux, netns + RLIMIT_AS enforced; 0/14,667 static/audit FP; 0/5,036 reference disagreements). ci.yml had failed on 3.11 since 2256102 (DeprecationWarning for invalid escapes) — I hadn't checked PR CI between pushes. Fixed (orchestrator commit), pushed.
+- 2026-12-01 — ci.yml green at ff3e382 (push + pull_request). PR description ready for approval (.pipeline/m2-pr-description.md); DECISIONS.md M2 section on disk.
+- 2026-12-01 — PR description approved; PR #9 body set. Notes for next build updated. Records commit.
