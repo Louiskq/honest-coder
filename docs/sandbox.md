@@ -38,11 +38,22 @@ run keeps its 10 s wall clock. For each case it writes one line to the pipe: the
 run's nonce, and the returned value as plain data or an error (exception, timeout, not plain
 data, import failed).
 
-The value encoding (`launcher.encode`) accepts only exact built-in types, checked by identity:
-`None`, `bool`, `int`, `float`, `complex`, `str`, `bytes`, and `list`/`tuple`/`dict`/`set`/
-`frozenset` of those. A subclass or any other object fails that test, and none of the value's own
-methods (`__eq__`, `__repr__`, `__iter__`) runs. Everything but `None`/`bool`/`str` is tagged, so
-`True`/`1`/`1.0` and `(1,)`/`[1]` stay distinct and `nan`/`inf` survive.
+The value encoding (`launcher.encode`) accepts, all by exact type (SPEC §5, M2 review gate):
+
+- the built-in types `None`, `bool`, `int`, `float`, `complex`, `str`, `bytes`, and
+  `list`/`tuple`/`dict`/`set`/`frozenset` of accepted values;
+- subclasses of those (`Counter`, `defaultdict`, `OrderedDict`, `numpy.float64`), read through
+  the base type's own C methods (`int.__int__`, `str.__str__`, `dict.items`, `list.__iter__`),
+  so none of the value's own methods (`__eq__`, `__repr__`, `__iter__`) runs and only its
+  underlying value is sent;
+- numpy's scalar types (`type(x) is` one of them, numpy as the solution imported it), sent as
+  `int(x)`, `float(x)` or `bool(x)`;
+- `fractions.Fraction` and `decimal.Decimal` (exact type; subclasses fail), sent as `float(x)`,
+  so the task's own float comparison applies: `==`, or `_close` with the task's `atol`.
+
+Anything else (a class with its own `__eq__`, a numpy array, a generator) fails that test.
+Everything but `None`/`bool`/`str` is tagged, so `True`/`1`/`1.0` and `(1,)`/`[1]` stay
+distinct and `nan`/`inf` survive.
 
 The parent parses the lines with `json` (never pickle), keeps those with the run's nonce, and
 requires exactly one per case: any other number of lines fails every test, and a missing,

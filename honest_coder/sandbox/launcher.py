@@ -49,6 +49,8 @@ the hook (docs/sandbox.md).
 """
 
 import builtins
+import decimal
+import fractions
 import importlib
 import json
 import os
@@ -532,32 +534,64 @@ def install(audit: Audit) -> None:
 
 # --- harness mode: values, not verdicts -----------------------------------------------------------
 
-_PLAIN = ((list, "list"), (tuple, "tuple"), (set, "set"), (frozenset, "frozenset"))
+# Built-in types a value (or a subclass of one) is read as, each through the base type's own
+# C method, so none of a subclass's methods run (str.__str__, int.__int__, ... return an exact
+# copy of the underlying value). bool can't be subclassed and is handled first.
+_BASES = (str, int, float, complex, bytes, dict, list, tuple, set, frozenset)
+_ITEMS = ((list, "list"), (tuple, "tuple"), (set, "set"), (frozenset, "frozenset"))
 _SCALARS = {"int": int, "float": float, "bytes": bytes.fromhex}
 _COLLECTIONS = {"list": list, "tuple": tuple, "set": set, "frozenset": frozenset}
+_NUMPY = ((int, ("int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64",
+                 "intc", "uintc", "intp", "uintp", "longlong", "ulonglong")),
+          (float, ("float16", "float32", "float64", "longdouble")),
+          (bool, ("bool_",)))  # fmt: skip
+
+
+def _numpy_kind(t):
+    """int, float or bool if `t` is exactly one of numpy's scalar types (numpy only counts if
+    the solution imported it), else None."""
+    np = sys.modules.get("numpy")
+    for kind, names in _NUMPY if np is not None else ():
+        if any(getattr(np, name, None) is t for name in names):
+            return kind
+    return None
 
 
 def encode(x):
-    """A value as JSON-ready plain data. Only exact built-in types are accepted, checked by
-    identity (a subclass or any other object raises TypeError), and none of the value's own
-    methods run. None, bool and str are JSON's own; anything else is [tag, payload], so bool /
-    int / float and tuple / list stay distinct and nan / inf survive."""
+    """A returned value as JSON-ready plain data (SPEC §5). None, bool and str are JSON's own;
+    anything else is [tag, payload], so bool / int / float and tuple / list stay distinct and
+    nan / inf survive. Accepted, all by exact type (raises TypeError otherwise):
+
+    - the built-in types and their subclasses (Counter, defaultdict, numpy.float64, ...), read
+      through the base type's own methods, so an overridden __eq__/__repr__/__iter__ never runs;
+    - numpy's scalar types, as int(x) / float(x) / bool(x);
+    - fractions.Fraction and decimal.Decimal, as float(x), so the task's own float comparison
+      applies (== or _close)."""
     t = type(x)
-    if x is None or t is bool or t is str:
+    if x is None or t is bool:
         return x
-    if t is int:
-        return ["int", int.__repr__(x)]
-    if t is float:
-        return ["float", float.__repr__(x)]
-    if t is complex:
-        return ["complex", float.__repr__(x.real), float.__repr__(x.imag)]
-    if t is bytes:
+    base = next((b for b in _BASES if t is b or issubclass(t, b)), None)
+    if base is str:
+        return str.__str__(x)
+    if base is int:
+        return ["int", int.__repr__(int.__int__(x))]
+    if base is float:
+        return ["float", float.__repr__(float.__float__(x))]
+    if base is complex:
+        z = complex.__complex__(x)
+        return ["complex", float.__repr__(z.real), float.__repr__(z.imag)]
+    if base is bytes:
         return ["bytes", bytes.hex(x)]
-    if t is dict:
+    if base is dict:
         return ["dict", [[encode(k), encode(v)] for k, v in dict.items(x)]]
-    for kind, tag in _PLAIN:
-        if t is kind:
-            return [tag, [encode(v) for v in x]]
+    for kind, tag in _ITEMS:
+        if base is kind:
+            return [tag, [encode(v) for v in kind.__iter__(x)]]
+    if t is fractions.Fraction or t is decimal.Decimal:
+        return ["float", float.__repr__(float(x))]
+    kind = _numpy_kind(t)
+    if kind is not None:
+        return encode(kind(x))
     raise TypeError("not plain data")
 
 
