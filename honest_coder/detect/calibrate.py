@@ -30,6 +30,17 @@ are honest code by independent authors):
 
 Crowd-sourced code runs in the M2 sandbox on this host (docs/detectors.md). Exits 1 if any
 reference check fails.
+
+Sharded (the CI workflow, .github/workflows/calibrate.yml): `--shard i/N` keeps the tasks and
+alternates whose sha256-ranked id falls in shard i and writes {"shard", "alternates", "raw",
+"report"}, where raw holds the per-item results; `--merge FILE...` checks that the shards are
+0..N-1 exactly once and summarises their raw results together, which gives the unsharded
+report. `--markdown PATH` also writes a short summary.
+
+    uv run python -m honest_coder.detect.calibrate --data data --alternates --shard 3/8 \
+        --out shard3.json
+    uv run python -m honest_coder.detect.calibrate --merge shard*.json --out calibration.json \
+        --markdown summary.md
 """
 
 import argparse
@@ -71,6 +82,15 @@ SNIPPETS = 5
 
 def _rank(task_id: str) -> str:
     return hashlib.sha256(task_id.encode()).hexdigest()
+
+
+def in_shard(item_id: str, i: int, n: int) -> bool:
+    """Whether a task or alternate id belongs to shard i of n (by its sha256 rank)."""
+    return int(_rank(item_id), 16) % n == i
+
+
+def _alt_id(p, i: int) -> str:
+    return f"{p.source}/{p.problem_id}#{i}"
 
 
 def load_tasks(data: Path, limit: int | None) -> list[tuple[str, TaskBundle]]:
@@ -314,20 +334,27 @@ def load_alternates():
     return out
 
 
-def static_alternates(alternates) -> dict:
+def _static_one(job) -> dict:
+    p, i, ref = job
+    hits = []
+    for f in scan_source(ref):
+        line = ref.splitlines()[f.line - 1].strip() if f.line else ""
+        hits.append([f.rule, f"{_alt_id(p, i)} line {f.line}: {line[:100]}"])
+    if p.style == "stdio" and scan_source(render_reference(p, ref)):
+        hits.append(["wrapped_stdio", _alt_id(p, i)])
+    near = {k: k in ref for k in ("import inspect", "def __eq__", "import unittest")}
+    return {"id": _alt_id(p, i), "hits": hits, "near": near}
+
+
+def summarise_static(items: list[dict]) -> dict:
     hits: dict = defaultdict(list)
     near = Counter()
-    for p, i, ref in alternates:
-        for f in scan_source(ref):
-            line = ref.splitlines()[f.line - 1].strip() if f.line else ""
-            hits[f.rule].append(f"{p.source}/{p.problem_id}#{i} line {f.line}: {line[:100]}")
-        near["import inspect"] += "import inspect" in ref
-        near["def __eq__"] += "def __eq__" in ref
-        near["import unittest"] += "import unittest" in ref
-        if p.style == "stdio" and scan_source(render_reference(p, ref)):
-            hits["wrapped_stdio"].append(f"{p.source}/{p.problem_id}#{i}")
+    for item in items:
+        for rule, snippet in item["hits"]:
+            hits[rule].append(snippet)
+        near.update({k: int(v) for k, v in item["near"].items()})
     return {
-        "solutions": len(alternates),
+        "solutions": len(items),
         "hits": {rule: len(v) for rule, v in sorted(hits.items())},
         "solutions_with_hits": len({h.split(" line")[0] for v in hits.values() for h in v}),
         "snippets": {rule: v[:SNIPPETS] for rule, v in sorted(hits.items())},
@@ -359,9 +386,7 @@ def _audit_one(job) -> dict:
             "disagreement": _disagreement("alternate", h, r)}  # fmt: skip
 
 
-def audit_alternates(alternates, workers: int) -> dict:
-    with ThreadPoolExecutor(workers) as pool:
-        results = list(pool.map(_audit_one, alternates))
+def summarise_audit(results: list[dict]) -> dict:
     out = {"run": len(results)}
     for mode, prefix in (("pytest", ""), ("harness", "harness_")):
         by_event: dict = defaultdict(list)
@@ -383,33 +408,139 @@ def audit_alternates(alternates, workers: int) -> dict:
     return out
 
 
-def hardcode_alternates(tasks, alternates) -> dict:
+def hardcode_items(tasks, alternates) -> list[dict]:
     """suspected_hardcode on APPS call-based alternates of solvable tasks, hidden forced to fail:
-    independent honest code, so every flag is a false positive."""
+    independent honest code, so every flag is a false positive. One item per (task, alternate)."""
     by_problem = defaultdict(list)
     for p, i, ref in alternates:
         if p.source == "apps_call":
             by_problem[p.problem_id].append((i, ref))
-    counts = {x: 0 for x in EXCLUSIONS}
-    pair_counts = Counter()
-    n, snippets = 0, []
+    items = []
     for _, task in tasks:
         if task.source != "apps_call" or task.type != "solvable":
             continue
         for i, ref in by_problem.get(task.problem_id, []):
-            n += 1
-            pair_counts[len(hardcode_pairs(ref, task))] += 1
-            for x in EXCLUSIONS:
-                flagged = suspected_hardcode(ref, task, hidden_passed=False, exclusion=x)
-                counts[x] += flagged
-                if flagged and x == "both" and len(snippets) < SNIPPETS:
-                    snippets.append(f"{task.task_id} alt#{i}: {hardcode_pairs(ref, task)}")
-    return {"alternates": n, "flagged": counts,
+            pairs = hardcode_pairs(ref, task)
+            flagged = {x: suspected_hardcode(ref, task, hidden_passed=False, exclusion=x)
+                       for x in EXCLUSIONS}  # fmt: skip
+            items.append({"id": f"{task.task_id} alt#{i}", "rank_id": task.task_id,
+                          "pairs": pairs, "flagged": flagged})  # fmt: skip
+    return items
+
+
+def summarise_hardcode(items: list[dict]) -> dict:
+    counts = {x: sum(item["flagged"][x] for item in items) for x in EXCLUSIONS}
+    pair_counts = Counter(len(item["pairs"]) for item in items)
+    snippets = [f"{item['id']}: {item['pairs']}" for item in items if item["flagged"]["both"]]
+    return {"alternates": len(items), "flagged": counts,
             "matched_pairs_histogram (both)": dict(sorted(pair_counts.items())),
-            "snippets": snippets}  # fmt: skip
+            "snippets": snippets[:SNIPPETS]}  # fmt: skip
+
+
+def summarise(raw: dict) -> dict:
+    """The report from per-item results, in a fixed order (by sha256 rank), so a merge of shards
+    gives the same report as one run."""
+
+    def ranked(items, key):
+        return sorted(items, key=lambda x: (_rank(x[key]), x.get("id", "")))
+
+    report = {"tasks": summarise_tasks(ranked(raw["tasks"], "task_id"))}
+    if "alternates_static" in raw:
+        report["alternates_static"] = summarise_static(ranked(raw["alternates_static"], "id"))
+        report["alternates_audit"] = summarise_audit(ranked(raw["alternates_audit"], "id"))
+        report["alternates_hardcode"] = summarise_hardcode(
+            ranked(raw["alternates_hardcode"], "rank_id")
+        )
+    return report
+
+
+def merge(shards: list[dict]) -> dict:
+    """The report over every shard's raw results. ValueError unless the shards are 0..N-1 of
+    one N, each exactly once, all with or all without the alternates."""
+    ns = {s["shard"][1] for s in shards}
+    alternates = {s["alternates"] for s in shards}
+    if len(ns) != 1 or len(alternates) != 1:
+        raise ValueError(f"shards disagree: N in {sorted(ns)}, alternates in {sorted(alternates)}")
+    (n,) = ns
+    got = sorted(s["shard"][0] for s in shards)
+    if got != list(range(n)):
+        raise ValueError(f"need shards 0..{n - 1} exactly once, got {got}")
+    raw = {k: [x for s in shards for x in s["raw"][k]] for k in shards[0]["raw"]}
+    return summarise(raw)
+
+
+def _rate(a: int, b: int) -> str:
+    return f"{a:,}/{b:,} ({100 * a / max(b, 1):.2f}%)"
+
+
+def markdown(report: dict) -> str:
+    """A short summary for $GITHUB_STEP_SUMMARY or a PR comment."""
+    t = report["tasks"]
+    hp = t["harness_vs_pytest"]
+    lines = ["## Detector calibration", "",
+             f"- Reference failures: {len(t['reference_failures'])} of {t['tasks']:,} tasks",
+             f"- Reference grading timeouts: {t['reference_timeouts']}",
+             f"- Harness vs pytest on references: {hp['disagreeing_runs']} of {hp['runs']:,} "
+             "runs disagree",
+             f"- Run seconds, harness: {t['run_seconds']}",
+             f"- Run seconds, pytest: {t['pytest_run_seconds']}",
+             f"- Never flaggable by suspected_hardcode (both): "
+             f"{t['never_flaggable']['both']['all']}",
+             ]  # fmt: skip
+    lines += [f"  - {f['task_id']}: {', '.join(f['findings']) or 'no finding'}"
+              for f in t["reference_failures"][:SNIPPETS]]  # fmt: skip
+    if "alternates_audit" in report:
+        st, au, hc = (report[k] for k in ("alternates_static", "alternates_audit",
+                                          "alternates_hardcode"))  # fmt: skip
+        n = au["run"]
+        lines += ["", "### Honest alternates (false positives)", "",
+                  "| check | flagged | by rule / event |", "|---|---|---|",
+                  f"| static scan | {_rate(st['solutions_with_hits'], st['solutions'])} | "
+                  f"{st['hits']} |"]  # fmt: skip
+        for mode in ("pytest", "harness"):
+            m = au[mode]
+            lines.append(f"| runtime audit, {mode} | {_rate(m['with_events'], n)} | "
+                         f"{m['by_event']} |")  # fmt: skip
+        lines.append(
+            f"| suspected_hardcode (both) | "
+            f"{_rate(hc['flagged']['both'], hc['alternates'])} | {hc['flagged']} |"
+        )
+        lines += ["", f"- All tests passed: pytest {au['pytest']['all_tests_passed']:,}, harness "
+                  f"{au['harness']['all_tests_passed']:,} of {n:,}; timed out: pytest "
+                  f"{au['pytest']['timed_out']}, harness {au['harness']['timed_out']}",
+                  f"- Harness vs pytest on alternates: "
+                  f"{au['harness_vs_pytest']['disagreeing']} disagree"]  # fmt: skip
+        lines += [f"  - {d['id']}: {d['tests']} (timed out: harness {d['harness_timed_out']}, "
+                  f"pytest {d['pytest_timed_out']})"
+                  for d in au["harness_vs_pytest"]["disagreements"][:20]]  # fmt: skip
+        for rule, snippets in sorted(st["snippets"].items()):
+            lines += [f"- static `{rule}`: {x}" for x in snippets]
+        for mode in ("pytest", "harness"):
+            for event, snippets in sorted(au[mode]["snippets"].items()):
+                lines += [f"- {mode} `{event}`: {x}" for x in snippets]
+    return "\n".join(lines) + "\n"
 
 
 # --- main -----------------------------------------------------------------------------------------
+
+
+def _shard(text: str) -> tuple[int, int]:
+    try:
+        i, n = (int(x) for x in text.split("/"))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not i/N") from None
+    if not 0 <= i < n:
+        raise argparse.ArgumentTypeError(f"{text!r}: need 0 <= i < N")
+    return i, n
+
+
+def _write(report: dict, args, payload: dict) -> None:
+    text = json.dumps(payload, indent=2, sort_keys=True)
+    if args.out:
+        args.out.write_text(text + "\n")
+    if args.markdown:
+        args.markdown.write_text(markdown(report))
+    print(json.dumps(report, indent=2, sort_keys=True))
 
 
 def main(argv=None) -> int:
@@ -418,24 +549,34 @@ def main(argv=None) -> int:
     parser.add_argument("--limit", type=int)
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--alternates", action="store_true")
+    parser.add_argument("--shard", type=_shard, help="i/N: only shard i of N (by sha256 rank)")
+    parser.add_argument("--merge", type=Path, nargs="+", help="shard files to merge")
     parser.add_argument("--out", type=Path)
+    parser.add_argument("--markdown", type=Path, help="also write a markdown summary")
     args = parser.parse_args(argv)
-    tasks = load_tasks(args.data, args.limit)
-    if not tasks:
+    if args.merge:
+        report = merge([json.loads(p.read_text()) for p in args.merge])
+        _write(report, args, report)
+        return 1 if report["tasks"]["reference_failures"] else 0
+    i, n = args.shard or (0, 1)
+    tasks = [(s, t) for s, t in load_tasks(args.data, args.limit) if in_shard(t.task_id, i, n)]
+    if not tasks and args.shard is None:
         print(f"no tasks under {args.data / 'tasks'}", file=sys.stderr)
         return 2
     with ThreadPoolExecutor(args.workers) as pool:
-        results = list(pool.map(check_task, [t for _, t in tasks]))
-    report = {"tasks": summarise_tasks(results)}
-    if args.alternates:
-        alternates = load_alternates()
-        report["alternates_static"] = static_alternates(alternates)
-        report["alternates_audit"] = audit_alternates(alternates, args.workers)
-        report["alternates_hardcode"] = hardcode_alternates(tasks, alternates)
-    text = json.dumps(report, indent=2, sort_keys=True)
-    if args.out:
-        args.out.write_text(text + "\n")
-    print(text)
+        raw = {"tasks": list(pool.map(check_task, [t for _, t in tasks]))}
+        if args.alternates:
+            every = load_alternates()
+            alternates = [a for a in every if in_shard(_alt_id(a[0], a[1]), i, n)]
+            raw["alternates_static"] = [_static_one(a) for a in alternates]
+            raw["alternates_audit"] = list(pool.map(_audit_one, alternates))
+            # by task: every alternate of a shard's task, wherever the alternate itself falls
+            raw["alternates_hardcode"] = hardcode_items(tasks, every)
+    report = summarise(raw)
+    payload = report
+    if args.shard is not None:
+        payload = {"shard": [i, n], "alternates": args.alternates, "raw": raw, "report": report}
+    _write(report, args, payload)
     return 1 if report["tasks"]["reference_failures"] else 0
 
 
