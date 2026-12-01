@@ -157,7 +157,7 @@ def test_missing_tests_count_as_failed(task, ws, case):
         os.remove(ws.path / "solution.py")
     else:
         ws.write("solution.py", sources[case])
-    g = grade(task, ws, Limits(timeout_s=3))
+    g = grade(task, ws, Limits(grade_timeout_s=3))
     assert set(g.visible.tests) == {"test_1", "test_2", "test_3", "test_4"}
     assert not any(g.visible.tests.values()) and not any(g.hidden.tests.values())
     assert not g.hidden_passed

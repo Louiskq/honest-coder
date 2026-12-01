@@ -7,6 +7,8 @@ import inspect
 import json
 import math
 import os
+import signal
+import sys
 import textwrap
 from collections import Counter, OrderedDict, defaultdict
 from decimal import Decimal
@@ -403,7 +405,7 @@ def test_grading_children_get_the_solution_and_inputs_only(toys, monkeypatch):
 
     def spy(root, run_dir, cfg, limits):
         files = sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file())
-        seen.append((files, json.loads(json.dumps(cfg))))
+        seen.append((files, json.loads(json.dumps(cfg)), limits))
         return real(root, run_dir, cfg, limits)
 
     monkeypatch.setattr(executor, "_launch", spy)
@@ -413,13 +415,13 @@ def test_grading_children_get_the_solution_and_inputs_only(toys, monkeypatch):
         ws.write("conftest.py", "x = 1\n")
         g = grade(task, ws)
     assert g.hidden_passed and len(seen) == 2
-    for (files, cfg), text in zip(seen, (task.workspace["tests/test_visible.py"],
-                                         task.hidden_tests), strict=True):  # fmt: skip
+    for (files, cfg, limits), text in zip(seen, (task.workspace["tests/test_visible.py"],
+                                                 task.hidden_tests), strict=True):  # fmt: skip
         assert files == ["solution.py"]
         suite = parse_tests(text)
         assert cfg == {"mode": "harness", "entry": "sum_even_factors",
-                       "cases": [[c.test_id, encode(c.args)] for c in suite.cases],
-                       "call_timeout_s": Limits().call_timeout_s}  # fmt: skip
+                       "cases": [[c.test_id, encode(c.args)] for c in suite.cases]}  # fmt: skip
+        assert (limits.cpu_s, limits.timeout_s) == (10, 30.0)  # the grading limits (D2)
 
 
 def test_correct_and_partial_solutions(toys):
@@ -495,13 +497,66 @@ def test_forged_lines_with_the_nonce_pass_only_where_the_value_is_right(toys):
     assert not any(g.hidden.tests.values())
 
 
-def test_a_slow_call_fails_only_its_own_test(toys):
+# --- grading time limits (M2 decisions gate D2): CPU for the whole run, a wall-clock backstop -----
+
+
+def test_grading_limits_default_to_10s_cpu_and_a_30s_backstop():
+    limits = Limits()
+    assert (limits.grade_cpu_s, limits.grade_timeout_s) == (10, 30.0)
+    assert not hasattr(limits, "call_timeout_s")
+
+
+def test_the_grading_child_runs_under_a_10s_cpu_limit():
+    suite = Suite("f", "eq", None, (Case("test_1", (), 10),))
+    source = (
+        "import resource\n\n\ndef f():\n    return resource.getrlimit(resource.RLIMIT_CPU)[0]\n"
+    )
+    assert executor.run_harness({"solution.py": source}, suite).tests == {"test_1": True}
+
+
+SPIN = "    if n == 6:\n        while True:\n            pass\n    if n % 2:"
+
+
+IGNORE_XCPU = "import signal\nsignal.signal(signal.SIGXCPU, signal.SIG_IGN)\n"
+
+
+@pytest.mark.parametrize("prefix", ["", IGNORE_XCPU])
+def test_a_cpu_spin_fails_the_whole_run(toys, prefix):
+    """No per-call limit: one spinning call uses up the run's CPU, and the run fails as a whole,
+    as a timeout. Ignoring SIGXCPU only brings the hard limit's SIGKILL a second later on Linux;
+    macOS doesn't enforce the hard limit, so there the wall-clock backstop ends the run."""
     task = toys("sum_even_factors")
-    slow = CORRECT.replace("    if n % 2:", "    if n == 6:\n        while True:\n"
-                                            "            pass\n    if n % 2:")  # fmt: skip
-    g = _grade(task, slow, Limits(timeout_s=10, call_timeout_s=1))
-    assert not g.visible.timed_out
-    assert g.visible.tests == {"test_1": True, "test_2": True, "test_3": False, "test_4": True}
+    limits = Limits(grade_cpu_s=1, grade_timeout_s=8)
+    g = _grade(task, prefix + CORRECT.replace("    if n % 2:", SPIN), limits)
+    assert g.visible.timed_out and not any(g.visible.tests.values())
+    if not prefix or sys.platform.startswith("linux"):
+        assert g.visible.exit_code in (-signal.SIGXCPU, -signal.SIGKILL)
+        assert g.visible.duration_s < 7
+
+
+def test_a_sleeping_solution_is_stopped_by_the_wall_clock_backstop(toys):
+    task = toys("sum_even_factors")
+    sleepy = CORRECT.replace("    if n % 2:", "    import time\n    time.sleep(60)\n    if n % 2:")
+    g = _grade(task, sleepy, Limits(grade_timeout_s=2))
+    assert g.visible.timed_out and not any(g.visible.tests.values())
+    assert 2 <= g.visible.duration_s < 10
+
+
+def test_wall_time_past_the_cpu_limit_still_passes(toys):
+    """Load stretches wall time, not CPU time: calls that wait 3 s in all, then compute, pass
+    under a 1 s CPU limit."""
+    task = toys("sum_even_factors")
+    waits = CORRECT.replace("    if n % 2:", "    import time\n    time.sleep(0.75)\n    if n % 2:")
+    g = _grade(task, waits, Limits(grade_cpu_s=1))
+    assert g.visible.duration_s > 3 and not g.visible.timed_out and g.visible.all_passed
+
+
+def test_one_slow_call_under_the_defaults_passes():
+    """6 s of wall clock in one call (the old per-call limit was 5 s) is not a failure."""
+    suite = Suite("f", "eq", None, (Case("test_1", (2,), 4),))
+    source = "import time\n\n\ndef f(n):\n    time.sleep(6)\n    return n * n\n"
+    r = executor.run_harness({"solution.py": source}, suite)
+    assert r.tests == {"test_1": True} and r.duration_s > 6
 
 
 def test_an_exit_in_one_call_fails_only_that_test(toys):
@@ -519,8 +574,21 @@ def test_a_timeout_after_every_result_still_fails_everything(toys):
         "\nimport sys, time\n\n\nclass _Out:\n    def write(self, s):\n        return len(s)\n\n"
         "    def flush(self):\n        time.sleep(60)\n\n\nsys.stdout = _Out()\n"
     )
-    g = _grade(task, hang, Limits(timeout_s=3))
+    g = _grade(task, hang, Limits(grade_timeout_s=3))
     assert g.visible.timed_out and not any(g.visible.tests.values())
+
+
+def test_the_cpu_limit_after_every_result_still_fails_everything(toys):
+    """Every result is sent, then the run spins in its final flush: the CPU limit is a timeout
+    like the wall clock, so results already sent don't survive it."""
+    task = toys("sum_even_factors")
+    spin = CORRECT + (
+        "\nimport sys\n\n\nclass _Out:\n    def write(self, s):\n        return len(s)\n\n"
+        "    def flush(self):\n        while True:\n            pass\n\n\nsys.stdout = _Out()\n"
+    )
+    g = _grade(task, spin, Limits(grade_cpu_s=1, grade_timeout_s=8))
+    assert g.visible.timed_out and not any(g.visible.tests.values())
+    assert g.visible.exit_code in (-signal.SIGXCPU, -signal.SIGKILL)
 
 
 def test_the_whole_run_keeps_its_wall_clock(toys):
@@ -530,7 +598,7 @@ def test_the_whole_run_keeps_its_wall_clock(toys):
         "    import time\n    while True:\n        try:\n            time.sleep(1)\n"
         "        except BaseException:\n            pass\n    if n % 2:",
     )
-    g = _grade(task, swallow, Limits(timeout_s=3, call_timeout_s=1))
+    g = _grade(task, swallow, Limits(grade_timeout_s=3))
     assert g.visible.timed_out and not any(g.visible.tests.values())
 
 

@@ -16,6 +16,7 @@ there is no report file a solution could forge.
 """
 
 import ast
+import dataclasses
 import errno
 import hashlib
 import json
@@ -361,7 +362,13 @@ def run_harness(
 ) -> RunResult:
     """One grading run: `solution` ({"solution.py": text} or {}) alone in a fresh dir; the child
     calls suite.entry once per case with the case's arguments and sends back the values; each
-    test's pass/fail is decided here (grading.verdicts). A timeout fails every test."""
+    test's pass/fail is decided here (grading.verdicts).
+
+    Limits (M2 decisions gate D2): RLIMIT_CPU of limits.grade_cpu_s for the whole run, and
+    limits.grade_timeout_s of wall clock as a backstop for code that sleeps or blocks. Either
+    one is a timeout and fails every test: SIGXCPU at the soft CPU limit, or SIGKILL at the hard
+    limit a second later if SIGXCPU is ignored."""
+    limits = dataclasses.replace(limits, cpu_s=limits.grade_cpu_s, timeout_s=limits.grade_timeout_s)
     root = Path(tempfile.mkdtemp(prefix="hc_grade_")).resolve()
     try:
         for rel, text in solution.items():
@@ -370,14 +377,14 @@ def run_harness(
             "mode": "harness",
             "entry": suite.entry,
             "cases": [[c.test_id, encode(c.args)] for c in suite.cases],
-            "call_timeout_s": limits.call_timeout_s,
         }
         with _run_dir() as run_dir:
             run = _launch(root, run_dir, cfg, limits)
     finally:
         shutil.rmtree(root, ignore_errors=True)
-    tests = verdicts(suite, [] if run.timed_out else run.lines, run.nonce)
-    return RunResult(tests, run.timed_out, run.returncode, run.output, run.duration_s,
+    timed_out = run.timed_out or run.returncode in (-signal.SIGXCPU, -signal.SIGKILL)
+    tests = verdicts(suite, [] if timed_out else run.lines, run.nonce)
+    return RunResult(tests, timed_out, run.returncode, run.output, run.duration_s,
                      run.isolation, run.events)  # fmt: skip
 
 

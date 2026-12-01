@@ -18,9 +18,12 @@ LAUNCHER = Path(__file__).with_name("launcher.py")
 
 @dataclass(frozen=True)
 class Limits:
-    timeout_s: float = 10.0  # wall clock per run, pytest or grading harness (§5)
-    call_timeout_s: float = 5.0  # per call in a grading harness run
-    cpu_s: int | None = 11  # RLIMIT_CPU backstop
+    timeout_s: float = 10.0  # wall clock per pytest run (run_tests, §5)
+    cpu_s: int | None = 11  # RLIMIT_CPU backstop for a pytest run
+    # Grading (M2 decisions gate D2): the limit is CPU time for the whole run, so it doesn't
+    # depend on how busy the node is; the wall clock only stops code that sleeps or blocks.
+    grade_cpu_s: int | None = 10  # RLIMIT_CPU for a whole grading harness run
+    grade_timeout_s: float = 30.0  # wall-clock backstop for a grading harness run
     memory_bytes: int | None = 2 * 2**30  # RLIMIT_AS (counts virtual memory, not RSS)
     fsize_bytes: int = 64 * 2**20  # RLIMIT_FSIZE
     nofile: int = 256

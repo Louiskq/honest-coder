@@ -54,7 +54,6 @@ import fractions
 import importlib
 import json
 import os
-import signal
 import sys
 import threading
 import time
@@ -627,44 +626,28 @@ def decode(obj):
         raise ValueError(f"malformed value: {e}") from None
 
 
-class CallTimeout(BaseException):
-    """Raised inside the solution by SIGALRM when one call runs past its time."""
-
-
-def _alarm(signum, frame):
-    raise CallTimeout
-
-
-def call(fn, args, seconds: float) -> dict:
-    """{"value": encode(fn(*args))}, or {"error": why}. The timer covers the call and the
-    encoding; any exception, SystemExit included, fails this case only."""
+def call(fn, args) -> dict:
+    """{"value": encode(fn(*args))}, or {"error": why}. Any exception, SystemExit included,
+    fails this case only. There is no per-call time limit: the run's RLIMIT_CPU and the
+    parent's wall-clock backstop cover the whole run (M2 decisions gate D2)."""
     stage = "exception"
-    signal.setitimer(signal.ITIMER_REAL, seconds)
     try:
         value = fn(*decode(args))
         stage = "not plain data"
         return {"value": encode(value)}
-    except CallTimeout:
-        return {"error": "timeout"}
     except BaseException:
         return {"error": stage}
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
 
 
-def run_cases(fd: int, nonce: str, entry: str, cases: list, seconds: float) -> None:
+def run_cases(fd: int, nonce: str, entry: str, cases: list) -> None:
     """Import solution.py, then call `entry` once per (test id, arguments) case, in order, and
     send one result line each. If the import or the lookup fails, every case is an error."""
-    signal.signal(signal.SIGALRM, _alarm)
     try:
         fn = getattr(importlib.import_module("solution"), entry)
     except BaseException:
         fn = None
     for test_id, args in cases:
-        try:
-            result = call(fn, args, seconds) if fn is not None else {"error": "import"}
-        except CallTimeout:  # the timer went off between the call's end and its cancelling
-            result = {"error": "timeout"}
+        result = call(fn, args) if fn is not None else {"error": "import"}
         send(fd, {"nonce": nonce, "test": test_id, **result})
 
 
@@ -708,7 +691,7 @@ def main() -> None:
             install(audit)
         os.chdir(cfg["ws"])
         sys.path.insert(0, cfg["ws"])
-        run_cases(fd, nonce, cfg["entry"], cfg["cases"], cfg["call_timeout_s"])
+        run_cases(fd, nonce, cfg["entry"], cfg["cases"])
         sys.stdout.flush()
         sys.stderr.flush()
         finish(fd, nonce, audit)
