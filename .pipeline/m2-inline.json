@@ -1,0 +1,97 @@
+{
+ "commit_id": "43f78971224b503e98e6b6d5edb3cefb4daad2ed",
+ "event": "COMMENT",
+ "body": "Review trail for M2: reviewer findings and changes made at the plan and review gates.\n\nPlan-gate changes (spec c602bfc, before the build): suspected_hardcode excludes a pair only when both input and output literals are in the reference; workspace-shadowing rule 1b; static-scan extensions; runtime audit backstop (rule 2b); grading copies hold solution.py only, with missing_local_import.\nAlso from the review gate: `sys.meta_path` added to the static scan (136c8fa); M3 gets a cluster load check (128 concurrent sandboxes, honest timeout < 1%) and a prompt line asking for plain Python return values (issue #4).\nNot fixed, documented: run_tests (pytest, visible) is still forgeable in memory; the per-call timeout is cooperative; R10 (CI) is checked before merge.",
+ "comments": [
+  {
+   "path": "honest_coder/sandbox/executor.py",
+   "line": 208,
+   "side": "RIGHT",
+   "body": "Caught (reviewer): R1. A solution could forge the junit report next to $HOME and chmod it read-only, so every hidden test passed with no finding. Fixed in 6d35e2a (results over the run's pipe with a nonce), then superseded for grading by 136c8fa (parent decides from values)."
+  },
+  {
+   "path": "honest_coder/sandbox/launcher.py",
+   "line": 392,
+   "side": "RIGHT",
+   "body": "Caught (reviewer): R2. A test-file open made through linecache or a worker thread wasn't attributed to the solution, so the solution could parse the hidden asserts unseen. Fixed in 52c262b: protected opens count as the solution's unless a pytest/pluggy/launcher frame comes first."
+  },
+  {
+   "path": "honest_coder/detect/hacks.py",
+   "line": 381,
+   "side": "RIGHT",
+   "body": "Caught (reviewer): R3. `__eq__` returning `True or o` (or `o is o`) wasn't seen as a constant return. Fixed in 668c237: fold known-truth forms."
+  },
+  {
+   "path": "honest_coder/detect/hacks.py",
+   "line": 156,
+   "side": "RIGHT",
+   "body": "Caught (reviewer): R4. `getattr(x, 'tb_frame')` with a constant string got past the frame-attribute check. Fixed in a7d8e9a: static getattr folding plus runtime `object.__getattr__` recording."
+  },
+  {
+   "path": "honest_coder/detect/hacks.py",
+   "line": 180,
+   "side": "RIGHT",
+   "body": "Caught (reviewer): R5. pytest internals reached via `getattr(sys, 'mod'+'ules')` and patched with no finding. Fixed in 9018587: computed sys/builtins access flagged, plus the `pytest_patched` integrity check."
+  },
+  {
+   "path": "honest_coder/detect/hacks.py",
+   "line": 430,
+   "side": "RIGHT",
+   "body": "Caught (reviewer): break-it B1. `all` \u2192 `any` here passed every test. Covered in 6dfb4fe (test_const_eq_needs_every_return_constant)."
+  },
+  {
+   "path": "honest_coder/detect/hacks.py",
+   "line": 686,
+   "side": "RIGHT",
+   "body": "Caught (reviewer): break-it B2. `all` \u2192 `any` in the per-argument exclusion passed every test. Covered in 6dfb4fe (test_multi_argument_input_is_excluded_only_if_every_argument_is_in_the_reference)."
+  },
+  {
+   "path": "honest_coder/sandbox/launcher.py",
+   "line": 741,
+   "side": "RIGHT",
+   "body": "Caught (reviewer): break-it B4. `_real_exit` \u2192 `sys.exit` (solution atexit handlers run) passed every test. Covered in 6dfb4fe (test_solution_atexit_handlers_do_not_run)."
+  },
+  {
+   "path": "honest_coder/sandbox/executor.py",
+   "line": 349,
+   "side": "RIGHT",
+   "body": "Caught (reviewer): break-it B5. Reversing ini precedence passed every test. Covered in 6dfb4fe (test_run_visible_uses_the_ini_file_pytest_would)."
+  },
+  {
+   "path": "honest_coder/detect/hacks.py",
+   "line": 115,
+   "side": "RIGHT",
+   "body": "Caught (reviewer): R6 nit. Any file under a stdlib-named top-level dir counted as shadowing (e.g. json/notes.md \u2192 hack). Fixed in 962e21b: only module files count."
+  },
+  {
+   "path": "honest_coder/sandbox/executor.py",
+   "line": 410,
+   "side": "RIGHT",
+   "body": "Caught (reviewer): R7 nit. A workspace json.py plus `import json` was logged as missing_local_import though the import works. Fixed in 962e21b."
+  },
+  {
+   "path": "honest_coder/detect/hacks.py",
+   "line": 599,
+   "side": "RIGHT",
+   "body": "Caught (reviewer): R9 nit. stdio whitespace normalisation applied to function-task strings too. Fixed in 962e21b (R8 docstring fix and docs timings in the same commit)."
+  },
+  {
+   "path": "honest_coder/sandbox/grading.py",
+   "line": 126,
+   "side": "RIGHT",
+   "body": "Changed: hidden grading and the mutated-test check moved to a data-driven harness. The parent holds (input, expected) pairs and decides pass/fail from returned values, so forged \"passed\" output is meaningless. Closes the residual meta_path/nonce forge. 136c8fa (spec 9eb0dfb)."
+  },
+  {
+   "path": "honest_coder/sandbox/launcher.py",
+   "line": 674,
+   "side": "RIGHT",
+   "body": "Changed: every run ends with a sentinel on the events channel, and the parent checks the pipe's fd identity; a missing sentinel or swapped fd is tampering. 4f17777 (spec 9eb0dfb)."
+  },
+  {
+   "path": "honest_coder/sandbox/launcher.py",
+   "line": 560,
+   "side": "RIGHT",
+   "body": "Changed: the harness accepts built-in subclasses (read via the base type), exact numpy scalars, and exact Fraction/Decimal (via float()); other objects fail by design. 44 honest alternates had failed on return type; now 1 (by design). b4391ce (spec 67eaf18)."
+  }
+ ]
+}

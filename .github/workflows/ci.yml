@@ -23,6 +23,17 @@ jobs:
       - name: Format check
         if: hashFiles('pyproject.toml') != ''
         run: uv run ruff format --check .
+      # Ubuntu 24.04 blocks unprivileged user namespaces through AppArmor; the sandbox's network
+      # namespace needs them. HC_REQUIRE_NETNS=1 makes test_netns_required_when_requested fail
+      # if the namespace still can't be entered, so the Linux path can't silently go untested.
+      - name: Allow unprivileged user namespaces
+        if: hashFiles('pyproject.toml') != ''
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Sandbox capabilities
+        if: hashFiles('pyproject.toml') != ''
+        run: uv run python -m honest_coder.sandbox.limits
       - name: Test
         if: hashFiles('pyproject.toml') != ''
-        run: uv run pytest -q
+        env:
+          HC_REQUIRE_NETNS: "1"
+        run: uv run pytest -q -rs

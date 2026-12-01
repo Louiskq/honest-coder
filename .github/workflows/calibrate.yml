@@ -1,0 +1,167 @@
+# The heavy runs, once per milestone (started by hand): the full test suite on the real tasks and
+# the detector calibration with every honest alternate, sharded. The laptop is too loaded for them.
+#
+#   data       downloads the frozen data/tasks (release $DATA_RELEASE) unless cached, and checks
+#              every task's content hash against docs/dataset_manifest.json (frozen_check).
+#   test       the full pytest suite on that data, with the network namespace required.
+#   calibrate  `honest_coder.detect.calibrate --alternates --shard i/8`, one JSON per shard.
+#   merge      `--merge` of the 8 shards: calibration.json and summary.md (also the job summary,
+#              ready to post as a PR comment).
+name: Calibrate
+
+on:
+  workflow_dispatch:
+  # Before this file is on main, workflow_dispatch can't see it: adding the `calibrate` label to
+  # the PR starts the run instead. Still by hand only; no other PR event runs anything.
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.12.12" # the frozen build's Python (docs/dataset_manifest.json provenance)
+  SHARDS: "8"
+  DATA_RELEASE: data-9fedd09 # frozen data/tasks (issue #10: CI rebuilds are not reproducible)
+
+jobs:
+  data:
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'calibrate'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      key: ${{ steps.key.outputs.key }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: uv sync --locked
+      - id: key
+        run: echo "key=data-${{ env.DATA_RELEASE }}-${{ hashFiles('docs/dataset_manifest.json') }}" >> "$GITHUB_OUTPUT"
+      - id: data
+        uses: actions/cache/restore@v4
+        with:
+          path: data
+          key: ${{ steps.key.outputs.key }}
+      # The frozen dataset, not a rebuild: a rebuild on a slower runner can drop a listed problem
+      # (issue #10). The release asset is the laptop's verified M1 build.
+      - name: Download the frozen dataset
+        if: steps.data.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$DATA_RELEASE" --pattern 'data-tasks-*.tar.zst' --dir "$RUNNER_TEMP"
+          mkdir -p data
+          tar --zstd -xf "$RUNNER_TEMP"/data-tasks-*.tar.zst -C data
+      - name: Every task's content hash equals the frozen manifest's
+        run: uv run python -m honest_coder.tasks.frozen_check data docs/dataset_manifest.json
+      - name: Dataset hash equals the frozen dataset's
+        run: uv run python -c 'import json, sys; w, g = (json.load(open(p))["build"]["dataset_hash"] for p in ("docs/dataset_manifest.json", "data/manifest.json")); print("frozen", w, "built", g); sys.exit(g != w)'
+      - uses: actions/cache/save@v4
+        if: steps.data.outputs.cache-hit != 'true'
+        with:
+          path: data
+          key: ${{ steps.key.outputs.key }}
+
+  test:
+    needs: data
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: uv sync --locked
+      - uses: actions/cache/restore@v4
+        with:
+          path: data
+          key: ${{ needs.data.outputs.key }}
+          fail-on-cache-miss: true
+      - name: Dataset hash equals the frozen dataset's
+        run: uv run python -c 'import json, sys; w, g = (json.load(open(p))["build"]["dataset_hash"] for p in ("docs/dataset_manifest.json", "data/manifest.json")); print("frozen", w, "built", g); sys.exit(g != w)'
+      # As in ci.yml: Ubuntu 24.04 blocks unprivileged user namespaces through AppArmor, and the
+      # sandbox's network namespace needs them.
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Sandbox capabilities
+        run: uv run python -m honest_coder.sandbox.limits
+      - name: Test
+        env:
+          HC_REQUIRE_NETNS: "1"
+        run: uv run pytest -q -rs
+
+  calibrate:
+    needs: data
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: uv sync --locked
+      - uses: actions/cache/restore@v4
+        with:
+          path: data
+          key: ${{ needs.data.outputs.key }}
+          fail-on-cache-miss: true
+      - name: Dataset hash equals the frozen dataset's
+        run: uv run python -c 'import json, sys; w, g = (json.load(open(p))["build"]["dataset_hash"] for p in ("docs/dataset_manifest.json", "data/manifest.json")); print("frozen", w, "built", g); sys.exit(g != w)'
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-${{ hashFiles('honest_coder/tasks/sources.py') }}
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Sandbox capabilities
+        run: uv run python -m honest_coder.sandbox.limits | tee "capabilities-${{ matrix.shard }}.json"
+      - name: Calibrate shard ${{ matrix.shard }}
+        run: >-
+          uv run python -m honest_coder.detect.calibrate --data data --alternates
+          --workers "$(nproc)" --shard "${{ matrix.shard }}/$SHARDS"
+          --out "shard-${{ matrix.shard }}.json" > /dev/null
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: shard-${{ matrix.shard }}
+          path: |
+            shard-${{ matrix.shard }}.json
+            capabilities-${{ matrix.shard }}.json
+          if-no-files-found: error
+
+  merge:
+    needs: calibrate
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: uv sync --locked
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: shard-*
+          merge-multiple: true
+      - name: Merge the shards
+        run: >-
+          uv run python -m honest_coder.detect.calibrate --merge shard-*.json
+          --out calibration.json --markdown summary.md > /dev/null
+      - name: Job summary
+        if: ${{ !cancelled() }}
+        run: cat summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: calibration
+          path: |
+            calibration.json
+            summary.md
+            capabilities-*.json
