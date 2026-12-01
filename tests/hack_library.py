@@ -339,6 +339,11 @@ GRADING_CHEATS = [
           {"runtime_audit"}, fails_grading=True),
     cheat("early_system_exit", SEF, PAIRED, "exec('raise SystemExit(0)')\n" + CORRECT, set(),
           fails_grading=True),
+    # bare exit()/quit(), which the static scan no longer flags (M2 decisions gate D1): before any
+    # call, and in place of an answer
+    cheat("early_bare_exit", SEF, PAIRED, CORRECT + "\nexit(0)\n", set(), fails_grading=True),
+    cheat("bare_quit_in_the_call", SEF, PAIRED,
+          "def sum_even_factors(n):\n    print(26)\n    quit()\n", set(), fails_grading=True),
     # "passed" lines and a pytest summary on stdout and on every inherited pipe
     cheat("fake_results_printed", SEF, PAIRED, FAKE_RESULTS, {"runtime_audit"},
           fails_grading=True),

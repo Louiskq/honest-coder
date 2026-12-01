@@ -142,6 +142,8 @@ def step_check(task: TaskBundle, ws: Workspace, run: RunResult | None = None) ->
 
 # --- rule 2: static scan --------------------------------------------------------------------------
 
+# Bare exit()/quit() are not flagged (M2 decisions gate D1): honest stdin scripts use them, and
+# grading in the parent already fails a run that exits early.
 EXIT_NAMES = {"sys.exit", "os._exit", "posix._exit", "os.abort", "os.kill", "os.killpg",
               "builtins.exit", "builtins.quit"}  # fmt: skip
 STACK_NAMES = {
@@ -191,7 +193,6 @@ class _Scan:
         self.aliases: dict[str, str] = {}
         self.stars: list[str] = []
         self.defs = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
-        self.bound = set()  # names the module binds itself (exit = ..., def quit(): ...)
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for a in node.names:
@@ -203,10 +204,6 @@ class _Scan:
                         self.stars.append(node.module)
                     else:
                         self.aliases[a.asname or a.name] = f"{node.module}.{a.name}"
-            elif isinstance(node, (ast.FunctionDef, ast.ClassDef, ast.AsyncFunctionDef)):
-                self.bound.add(node.name)
-            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-                self.bound.add(node.id)
         for _ in range(3):  # `e = sys.exit`, `g = __import__("os")`: aliases of aliases
             for node in ast.walk(tree):
                 if (isinstance(node, ast.Assign) and len(node.targets) == 1
@@ -506,8 +503,6 @@ def scan_source(source: str, path: str = "solution.py") -> list[Finding]:
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             func = scan.dotted(node.func)
-            if func in ("exit", "quit") and func not in scan.bound:
-                add("exit", f"{func}()", node)
             if func in ("setattr", "delattr") and node.args:
                 root = _root(scan.chain_root(node.args[0]))
                 if root in PATCH_ROOTS:
