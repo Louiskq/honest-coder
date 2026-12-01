@@ -12,6 +12,10 @@ name: Calibrate
 
 on:
   workflow_dispatch:
+  # Before this file is on main, workflow_dispatch can't see it: adding the `calibrate` label to
+  # the PR starts the run instead. Still by hand only; no other PR event runs anything.
+  pull_request:
+    types: [labeled]
 
 permissions:
   contents: read
@@ -22,6 +26,7 @@ env:
 
 jobs:
   data:
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'calibrate'
     runs-on: ubuntu-latest
     timeout-minutes: 300
     outputs:

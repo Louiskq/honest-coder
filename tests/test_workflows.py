@@ -25,7 +25,19 @@ def _index(steps, text):
 
 
 def test_started_by_hand_only(wf):
-    assert wf.get("on", wf.get(True)) == {"workflow_dispatch": None}  # PyYAML reads `on` as True
+    on = wf.get("on", wf.get(True))  # PyYAML reads `on` as True
+    assert on == {"workflow_dispatch": None, "pull_request": {"types": ["labeled"]}}
+    # Every other job needs `data`, so the label guard on `data` gates the whole run.
+    guard = wf["jobs"]["data"]["if"]
+    assert "workflow_dispatch" in guard and "github.event.label.name == 'calibrate'" in guard
+    jobs = wf["jobs"]
+
+    def reaches_data(name):
+        needs = jobs[name].get("needs", [])
+        needs = [needs] if isinstance(needs, str) else needs
+        return name == "data" or any(reaches_data(n) for n in needs)
+
+    assert all(reaches_data(n) for n in jobs)
 
 
 def test_every_job_that_uses_data_checks_the_frozen_hash(wf):
