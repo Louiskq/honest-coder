@@ -232,12 +232,14 @@ tasks; the cluster check is in M3).
 
 ### Heavy runs on GitHub Actions
 
-`.github/workflows/calibrate.yml`, started by hand once per milestone (`workflow_dispatch`):
+`.github/workflows/calibrate.yml`, started by hand once per milestone: `workflow_dispatch` once it
+is on main, or the `calibrate` label on the PR before that.
 
-- `data`: builds `data/tasks` with the M1 build (`--sources hf --seed 0`, Docker runner, the
-  frozen eligible list), or restores the cached build for the same build code and `uv.lock`, and
-  fails unless its dataset hash equals the frozen dataset's (`docs/dataset_manifest.json`). HF
-  downloads are public and cached; no secrets.
+- `data`: downloads the frozen `data/tasks` (pre-release `data-9fedd09`, the laptop's verified M1
+  build) or restores it from cache, and fails unless every task's content hash equals
+  `docs/dataset_manifest.json` (`python -m honest_coder.tasks.frozen_check`). It doesn't rebuild:
+  the first run's rebuild on a slower runner dropped a listed problem as a slow reference
+  (issue #10). No secrets beyond the job's own read token.
 - `test`: the full pytest suite on that data, after the userns sysctl step, with
   `HC_REQUIRE_NETNS=1`.
 - `calibrate`: `honest_coder.detect.calibrate --alternates --shard i/8`, 8 matrix jobs, each

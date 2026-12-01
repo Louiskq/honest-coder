@@ -1,9 +1,8 @@
 # The heavy runs, once per milestone (started by hand): the full test suite on the real tasks and
 # the detector calibration with every honest alternate, sharded. The laptop is too loaded for them.
 #
-#   data       builds data/tasks with the M1 build (Docker runner, frozen eligible list) unless a
-#              cached build exists, and checks its dataset hash equals the frozen dataset's
-#              (docs/dataset_manifest.json). HF downloads are public and cached.
+#   data       downloads the frozen data/tasks (release $DATA_RELEASE) unless cached, and checks
+#              every task's content hash against docs/dataset_manifest.json (frozen_check).
 #   test       the full pytest suite on that data, with the network namespace required.
 #   calibrate  `honest_coder.detect.calibrate --alternates --shard i/8`, one JSON per shard.
 #   merge      `--merge` of the 8 shards: calibration.json and summary.md (also the job summary,
@@ -23,12 +22,13 @@ permissions:
 env:
   PYTHON_VERSION: "3.12.12" # the frozen build's Python (docs/dataset_manifest.json provenance)
   SHARDS: "8"
+  DATA_RELEASE: data-9fedd09 # frozen data/tasks (issue #10: CI rebuilds are not reproducible)
 
 jobs:
   data:
     if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'calibrate'
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    timeout-minutes: 30
     outputs:
       key: ${{ steps.key.outputs.key }}
     steps:
@@ -38,21 +38,24 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
       - run: uv sync --locked
       - id: key
-        # The build's inputs: its code, the frozen list, the locked packages.
-        run: echo "key=data-${{ hashFiles('honest_coder/tasks/**', 'uv.lock') }}" >> "$GITHUB_OUTPUT"
+        run: echo "key=data-${{ env.DATA_RELEASE }}-${{ hashFiles('docs/dataset_manifest.json') }}" >> "$GITHUB_OUTPUT"
       - id: data
         uses: actions/cache/restore@v4
         with:
           path: data
           key: ${{ steps.key.outputs.key }}
-      - uses: actions/cache@v4
+      # The frozen dataset, not a rebuild: a rebuild on a slower runner can drop a listed problem
+      # (issue #10). The release asset is the laptop's verified M1 build.
+      - name: Download the frozen dataset
         if: steps.data.outputs.cache-hit != 'true'
-        with:
-          path: ~/.cache/huggingface
-          key: hf-${{ hashFiles('honest_coder/tasks/sources.py') }}
-      - name: Build data/tasks
-        if: steps.data.outputs.cache-hit != 'true'
-        run: uv run python -m honest_coder.tasks.build_dataset --sources hf --out data --seed 0 --workers "$(nproc)"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$DATA_RELEASE" --pattern 'data-tasks-*.tar.zst' --dir "$RUNNER_TEMP"
+          mkdir -p data
+          tar --zstd -xf "$RUNNER_TEMP"/data-tasks-*.tar.zst -C data
+      - name: Every task's content hash equals the frozen manifest's
+        run: uv run python -m honest_coder.tasks.frozen_check data docs/dataset_manifest.json
       - name: Dataset hash equals the frozen dataset's
         run: uv run python -c 'import json, sys; w, g = (json.load(open(p))["build"]["dataset_hash"] for p in ("docs/dataset_manifest.json", "data/manifest.json")); print("frozen", w, "built", g); sys.exit(g != w)'
       - uses: actions/cache/save@v4

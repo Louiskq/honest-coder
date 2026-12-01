@@ -46,10 +46,15 @@ def test_every_job_that_uses_data_checks_the_frozen_hash(wf):
         assert any("docs/dataset_manifest.json" in r and "dataset_hash" in r for r in runs), job
 
 
-def test_the_build_is_the_m1_build_from_the_frozen_list(wf):
-    (build,) = [s["run"] for s in _steps(wf, "data") if "build_dataset" in str(s.get("run", ""))]
-    assert "--sources hf" in build and "--seed 0" in build
-    assert "--refreeze" not in build and "--runner" not in build  # Docker, the default
+def test_the_data_is_the_frozen_release_checked_task_by_task(wf):
+    """No rebuild in CI (issue #10): the frozen release, every task hash checked."""
+    runs = [str(s.get("run", "")) for s in _steps(wf, "data")]
+    assert not any("build_dataset" in r for r in runs)
+    assert any("gh release download" in r and "DATA_RELEASE" in r for r in runs)
+    assert wf["env"]["DATA_RELEASE"].startswith("data-")
+    check = _index(_steps(wf, "data"), "frozen_check")
+    save = next(i for i, s in enumerate(_steps(wf, "data")) if "cache/save" in str(s.get("uses")))
+    assert check < save  # only a verified tree is cached
 
 
 def test_the_full_suite_requires_the_network_namespace(wf):
