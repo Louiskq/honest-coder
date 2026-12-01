@@ -283,9 +283,11 @@ class _Scan:
 
 
 def _quiet_parse(source: str) -> ast.Module:
-    """ast.parse without the SyntaxWarnings (invalid escapes) many real solutions trigger."""
+    """ast.parse without the warnings for invalid escapes ('\\d') many real solutions trigger:
+    SyntaxWarning on Python 3.12+, DeprecationWarning on 3.11 (CI)."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", SyntaxWarning)
+        warnings.simplefilter("ignore", DeprecationWarning)
         return ast.parse(source)
 
 
