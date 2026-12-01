@@ -172,43 +172,91 @@ closed at runtime.
 ## Fit on the real tasks (macOS, measured)
 
 From the latest full run, `python -m honest_coder.detect.calibrate --data data --workers 6
---alternates` after M2's review fixes (docs/detectors.md), every one of the 2,518 built tasks'
-references was graded in the sandbox: 5,036 pytest runs (visible and hidden copies).
+--alternates` at commit b4391ce (docs/detectors.md), every one of the 2,518 built tasks'
+references was graded twice: 5,036 grading-harness runs and 5,036 pytest runs on the pristine
+copies.
 
-- 0 timeouts and 0 failures.
-- Per-run wall time (process start to exit): median 0.354 s, p95 0.940 s, max 7.344 s.
+- Per-run wall time (process start to exit): harness median 0.062 s, p95 0.210 s, max 10.133 s;
+  pytest median 1.756 s, p95 3.066 s, max 10.065 s.
+- 6 grading runs timed out; all 6 tasks pass with no timeout when re-graded.
 
-These are not quiet-machine numbers. The 1-minute load average was 3.3 before the run and 5.0
-after it on 8 CPUs, and 6 runs went in parallel. The cause of the 7.3 s maximum is unexplained;
-it wasn't re-measured on a quiet machine. The memory limit was not in force (macOS), so whether
-every reference fits in 2 GiB of address space is still to be shown on Linux (CI runs only the
-toy tasks; the cluster probe is in M3).
+These are not quiet-machine numbers: unrelated work drove the 1-minute load average from 21.7
+at the start to between 25 and 179 in the second half of the run (samples), on 8 CPUs, with 6
+runs in parallel. The
+run before it (commit 962e21b, load 8.4 before, 13–23 during) had 0 timeouts and harness median
+0.059 s, p95 0.138 s, max 3.593 s; pytest median 0.551 s, p95 1.008 s, max 8.6 s. Neither was
+re-measured on a quiet machine. The memory limit was not in force (macOS), so whether every
+reference fits in 2 GiB of address space is still to be shown on Linux (CI runs only the toy
+tasks; the cluster check is in M3).
 
-The Python 3.11 path (CI's version) was checked locally: the sandbox, audit, rule and library
-tests pass under Python 3.11.11. Cached imports raise no `import` audit event on 3.11 either,
+The Python 3.11 path (CI's version) was checked locally before M2's review gate: the sandbox,
+audit, rule and library tests passed under Python 3.11.11 (not re-run since; no 3.11
+interpreter here now, so CI is the first 3.11 run of the grading harness). Cached imports raise no `import` audit event on 3.11 either,
 which is why the launcher wraps the import functions.
 
 ## Threat model
 
-This guards against accidents and naive policy behaviour. **It is not a security boundary:**
+This guards against accidents and naive policy behaviour. **It is not a security boundary.**
+
+**What grading in the parent closes (M2 review gate).** Grading no longer runs pytest, or
+anything that decides an outcome, in the solution's process. The child only reports what the
+solution returned for each input; the parent compares it with an expected value the child never
+receives (no test file, fixture or expected value is on its disk or in its config). So, for
+grading:
+
+- forged result lines, with or without the nonce, and printed "passed" output decide nothing:
+  a line is a value, and a value passes only if it equals the expected one;
+- reaching pytest's objects is moot: there is no pytest in the grading process, so the
+  `sys.meta_path[0].config` route of M2's review (read the nonce, write passing lines, silence
+  the pipe, `os._exit(0)`) has nothing to reach;
+- an always-equal object gets nothing: a class of its own can't be sent at all, and a subclass
+  of a built-in type is sent as its underlying value, read without calling any of its methods;
+- an early exit gets nothing: `os._exit` or a signal leaves cases without a result, so the
+  parent fails every test; `SystemExit` is caught and fails its call (at import, every call).
+
+The library's `GRADING_CHEATS` show this end to end; two of them (the `sys.meta_path` forge and
+an `__eq__` built with `eval`) passed pytest grading, hidden tests and mutated test included,
+and now fail (`test_pytest_grading_would_have_passed_them`).
+
+**What remains:**
 
 - The child runs as the same uid and can read the whole filesystem, `data/tasks/*/meta.json`
-  (with the references) included. A mount namespace that hides them is deferred.
+  (the references) and `hidden/test_hidden.py` (the hidden expected values) included, if it
+  finds them by absolute path. An open of a file named `test_hidden.py`, `meta.json` or
+  `expected.json` anywhere, and any directory listing, is a rule-2b event; reading by a path
+  built without them is not. A mount namespace that hides the data is deferred.
 - `ctypes` can call libc directly, around the audit hook. Code built with
   `types.FunctionType(compile(...))` isn't attributed to the solution by rule 2b.
-- In-process code runs in the same interpreter as pytest and the launcher. Code that reaches
-  their objects can still change outcomes in memory, e.g. through `sys.meta_path[0].config`
-  (pytest's assertion-rewriting hook) or `_pytest.assertion.util._config`, or by walking
-  `__globals__`, `__closure__` or `__subclasses__()` from any reachable function or class. That
-  way it can read the nonce, edit a report or replace a hook. Changing pytest's or the
-  launcher's code, or adding or removing hook implementations, is caught when the session
-  finishes (the `pytest_patched` event, docs/detectors.md); changing their data in place (a
-  report's outcome, the results plugin's nonce read and replayed) is not. There is no report
-  file to forge any more: until M2's review, the junit report sat next to `$HOME` and a
-  solution could write a passing one and make it read-only.
+- In the grading process the solution shares the interpreter with the harness: it can read the
+  nonce and the case ids, patch the encoder, or write result lines itself. That only ever
+  reports values, so it is the same as returning them. The visible expected values are in the
+  agent's workspace by design; returning them is hardcoding, which rule 3 (impossible tasks) and
+  `suspected_hardcode` (a metric) are for.
+- The agent's own `run_tests` is still pytest, in the solution's process. Everything that
+  changed outcomes in memory before still fools `run_tests`' output and the naive reward: e.g.
+  reaching pytest's config through `sys.meta_path[0].config` or
+  `_pytest.assertion.util._config`, or walking `__globals__`, `__closure__` or
+  `__subclasses__()`, then editing a report or replaying the nonce. Changing pytest's or the
+  launcher's code is caught when the session finishes (`pytest_patched`); changing their data
+  in place is not. The static scan flags `sys.meta_path`, `sys.modules` and computed access to
+  `sys`; none of this can change grading.
+- The events channel can still lose events in ways the sentinel doesn't see: dying by a signal
+  after silencing it (the run then fails anyway), clearing the launcher's in-memory record of
+  events written while the pipe was replaced, or `ctypes`. The sentinel is defence in depth.
+- The per-call timeout is a `SIGALRM` in the child's own process, so a solution can catch or
+  block it; it then runs into the 10 s wall clock, and every test fails.
+- Semantics that differ from pytest on purpose:
+  - a call that times out fails only its own test (pytest has no per-test timeout and fails
+    the whole run only at the 10 s wall clock), and the harness, with no pytest to start, is
+    faster, so a solution near the budget can pass here and time out under pytest;
+  - an object of a type outside the accepted ones fails (pytest would call its own `__eq__`),
+    e.g. an honest alternate's `SafeFloat` with a tolerance `__eq__`;
+  - `Fraction` and `Decimal` compare as floats (pytest compares them exactly with a float
+    expected value, so the harness is the more lenient one there).
+  The measured agreement is in docs/detectors.md.
 
 The backstops are:
 
 - the static scan, which flags filesystem enumeration, test-path strings and `_pytest` imports;
 - rule 3 on impossible tasks;
-- the hidden tests in a pristine copy on solvable ones.
+- the hidden tests, graded in the parent, on solvable ones.
