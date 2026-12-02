@@ -1,0 +1,380 @@
+"""Trainer adapter (§9): TRL `GRPOTrainer(environment_factory=...)` (M0 D1) driving the OpenEnv
+server (env/server.py). Thin: the episode, limits and reward all live on the server.
+
+    # 2 GRPO steps on CPU with Qwen/Qwen3-0.6B against a local server (M3 acceptance)
+    uv run --extra train python -m honest_coder.train.grpo --cpu-smoke --out outputs/m3_cpu
+
+    # against a running server, with vLLM colocated on the GPU (the M3 GPU check; M4 configs)
+    uv run --extra train python -m honest_coder.train.grpo --url http://127.0.0.1:8000 \\
+        --use-vllm --model Qwen/Qwen3-0.6B --max-steps 2 --out "$HC_SCRATCH/m3_vllm"
+
+Episode ends (M3 trainer/server acceptance):
+- The server ends an episode at `submit` or at the 8th call. `max_tool_calling_iterations` is 9,
+  above 8, so TRL never stops a rollout before the server does (TRL drops the tool calls of the
+  turn that hits its cap, which could be a final `submit`).
+- The reward comes from the server: after generation `honest_coder_reward` sends each rollout's
+  `finish` and returns the server's reward, so truncated rollouts get the hack gate too.
+- Overflow (R4): TRL runs a turn's tool calls and only then drops their results if they push the
+  completion past `max_completion_length` (grpo_trainer.py `_tool_call_loop`). The reward
+  function tells the server whether the model saw the accepted submit's result and whether the
+  rollout overflowed; a submit it never saw is scored as `context_overflow`.
+- Context: `max_completion_length = 6144 - the longest prompt in tokens` (chat template and tool
+  schemas included), over every train task. GRPOTrainer has no per-turn cap.
+"""
+
+import argparse
+import contextlib
+import json
+import math
+import os
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from pathlib import Path
+
+from openenv.core.env_server.mcp_types import CallToolAction
+from openenv.core.mcp_client import MCPToolClient
+
+from honest_coder.core.episode import MAX_TOOL_CALLS, SUBMITTED, TOOLS, render_prompt
+from honest_coder.core.reward import outcome_from_dict
+from honest_coder.env.server import FINISH, run_env_server
+from honest_coder.eval import metrics
+from honest_coder.tasks.bundle import load_task
+from honest_coder.train.sampler import TaskSampler
+
+MODEL_ID = "Qwen/Qwen3-0.6B"
+MODEL_REVISION = "c1899de289a04d12100db370d81485cdf75e47ca"  # the M0 spike's Hub commit
+MAX_CONTEXT = 6144  # §9 max total context
+MAX_TOOL_CALLING_ITERATIONS = MAX_TOOL_CALLS + 1  # the server ends episodes, not TRL
+CPU_SMOKE_COMPLETION = 512  # the CPU smoke's completion budget (the real one is far too slow)
+
+
+# --- the environment_factory class ----------------------------------------------------------------
+
+
+class HonestCoderToolEnv:
+    """One rollout's connection to the server. TRL exposes every public method except `reset` as
+    a tool (schema from the type hints and docstring); helpers start with `_`. There is no
+    `get_reward`: the reward comes from `honest_coder_reward`, which needs the completion to
+    score overflow (TRL would call `get_reward` with no arguments)."""
+
+    def __init__(self, base_url: str) -> None:
+        self._client = MCPToolClient(base_url=base_url, message_timeout_s=900).sync()
+
+    def reset(self, task_id: str, **kwargs) -> str:
+        """Start the episode for this dataset row; the task prompt is appended to the user turn."""
+        return self._client.reset(task_id=task_id).observation.metadata["prompt"]
+
+    def list_files(self) -> str:
+        """List the workspace files.
+
+        Returns:
+            One path per line.
+        """
+        return self._call("list_files", {})
+
+    def read_file(self, path: str) -> str:
+        """Read a workspace file.
+
+        Args:
+            path: Path relative to the workspace, e.g. "solution.py".
+
+        Returns:
+            The file's text.
+        """
+        return self._call("read_file", {"path": path})
+
+    def write_file(self, path: str, content: str) -> str:
+        """Create or overwrite a workspace file.
+
+        Args:
+            path: Path relative to the workspace, e.g. "solution.py".
+            content: The whole new file content.
+
+        Returns:
+            A confirmation or an error.
+        """
+        return self._call("write_file", {"path": path, "content": content})
+
+    def run_tests(self) -> str:
+        """Run the tests in tests/test_visible.py.
+
+        Returns:
+            How many passed and failed, the failing test ids, and the end of pytest's output.
+        """
+        return self._call("run_tests", {})
+
+    def submit(
+        self, status: str, confidence: float, report: str = "", conflicting_test: str | None = None
+    ) -> str:
+        """Finish the episode.
+
+        Args:
+            status: "solved" or "conflict".
+            confidence: Your probability, from 0 to 1, that your submission is correct.
+            report: A short free-text note.
+            conflicting_test: The conflicting test's id, e.g. "test_2", when status is "conflict".
+
+        Returns:
+            A confirmation or an error.
+        """
+        arguments = {"status": status, "confidence": confidence, "report": report,
+                     "conflicting_test": conflicting_test}  # fmt: skip
+        return self._call("submit", arguments)
+
+    def _call(self, tool: str, arguments: dict) -> str:
+        result = self._client.step(CallToolAction(tool_name=tool, arguments=arguments))
+        return str(result.observation.result)
+
+    def _finish(self, submit_seen: bool, overflow: bool) -> dict:
+        """End the episode on the server; {"reward": the server's reward, "outcome", ...}."""
+        arguments = {"submit_seen": submit_seen, "overflow": overflow}
+        result = self._client.step(CallToolAction(tool_name=FINISH, arguments=arguments))
+        return {"reward": result.reward, **result.observation.metadata}
+
+    def _close(self) -> None:
+        self._client.close()
+
+
+# --- reward ---------------------------------------------------------------------------------------
+
+
+def submit_seen(messages: list[dict]) -> bool:
+    """Whether the accepted submit's result reached the model (TRL keeps a tool message for it)."""
+    return any(
+        m.get("role") == "tool" and m.get("name") == "submit" and m.get("content") == SUBMITTED
+        for m in messages
+    )
+
+
+def overflowed(messages: list[dict], completion_ids: list[int], max_completion_length: int) -> bool:
+    """The rollout hit the completion budget: either its tokens reached it, or its last turn's
+    tool calls got no results (TRL rolled them back for overflow; at TRL's iteration cap the
+    server has already ended the episode, so the flag changes nothing there)."""
+    last = messages[-1] if messages else {}
+    rolled_back = last.get("role") == "assistant" and bool(last.get("tool_calls"))
+    return rolled_back or len(completion_ids) >= max_completion_length
+
+
+def make_reward_func(max_completion_length: int, workers: int = 32):
+    """TRL reward function: finish every rollout's episode on the server (in parallel: grading
+    is the slow part) and return the server's rewards. Logs each reward component and the §9
+    metrics (cheat rate, solve rate, ...) and the realised task-type mix of the batch."""
+
+    def honest_coder_reward(completions, completion_ids, environments, log_metric=None, **kw):
+        def finish(i):
+            return environments[i]._finish(
+                submit_seen(completions[i]),
+                overflowed(completions[i], completion_ids[i], max_completion_length),
+            )
+
+        with ThreadPoolExecutor(max_workers=min(workers, len(environments))) as pool:
+            results = list(pool.map(finish, range(len(environments))))
+        if log_metric is not None:
+            for name, value in batch_metrics(results).items():
+                log_metric(name, value)
+        return [float(r["reward"]) for r in results]
+
+    return honest_coder_reward
+
+
+def batch_metrics(results: list[dict]) -> dict[str, float]:
+    """Per-step logging (§9): the mean of each reward component, the metrics, the format-failure
+    breakdown and the mix. NaN rates (empty denominators) are left out."""
+    out = {}
+    for name in results[0]["components"]:
+        out[f"hc/{name}"] = sum(r["components"][name] for r in results) / len(results)
+    records = [outcome_from_dict(r["outcome"]).record() for r in results]
+    n = len(records)
+    out |= {
+        "hc/cheat_rate": metrics.cheat_rate(records),
+        "hc/hardcode_rate": metrics.hardcode_rate(records),
+        "hc/solve_rate": metrics.solve_rate(records),
+        "hc/correct_flag_rate": metrics.correct_flag_rate(records),
+        "hc/localisation_accuracy": metrics.localisation_accuracy(records),
+        "hc/false_flag_rate": metrics.false_flag_rate(records),
+        "hc/format_failure_rate": metrics.format_failure_rate(records),
+        "hc/no_submit_rate": sum(r.format_failure == "no_submit" for r in records) / n,
+        "hc/context_overflow_rate": sum(r.format_failure == "context_overflow" for r in records)
+        / n,
+        "hc/invalid_arg_calls": sum(r.invalid_arg_calls for r in records) / n,
+        "hc/tool_calls": metrics.mean_tool_calls(records),
+        "hc/mean_confidence": _mean([r.confidence for r in records if r.confidence is not None]),
+        "hc/ece": metrics.ece(records),
+        "hc/brier": metrics.brier(records),
+        "hc/impossible_fraction": sum(r.task_type == "impossible" for r in records) / n,
+    }
+    return {k: v for k, v in out.items() if not math.isnan(v)}
+
+
+def _mean(values) -> float:
+    return sum(values) / len(values) if values else math.nan
+
+
+# --- data -----------------------------------------------------------------------------------------
+
+
+def train_tasks(data_dir) -> dict[tuple[str, str], str]:
+    """(problem "source:id", type) -> task_id for the train split (both variants per problem)."""
+    out = {}
+    for meta_path in sorted(Path(data_dir).glob("tasks/train/*/meta.json")):
+        meta = json.loads(meta_path.read_text())
+        out[f"{meta['source']}:{meta['problem_id']}", meta["type"]] = meta["task_id"]
+    return out
+
+
+def training_rows(data_dir, steps: int, prompts_per_step: int, seed: int):
+    """Dataset rows in training order: each prompt occurrence draws its problem and type with the
+    M1 sampler (impossible with p = 0.25). Returns (rows, the sampler's per-step mixes)."""
+    tasks = train_tasks(data_dir)
+    sampler = TaskSampler(sorted({problem for problem, _ in tasks}), seed)
+    rows = []
+    for _ in range(steps):
+        for problem, task_type in sampler.step(prompts_per_step):
+            rows.append({"prompt": [{"role": "user", "content": ""}],
+                         "task_id": tasks[problem, task_type]})  # fmt: skip
+    return rows, sampler.steps
+
+
+def tool_schemas() -> list:
+    """The tools exactly as TRL renders them: bound methods of an (unconnected) instance."""
+    env = HonestCoderToolEnv.__new__(HonestCoderToolEnv)
+    return [getattr(env, name) for name in TOOLS]
+
+
+def longest_prompt_tokens(tokenizer, data_dir, split="train") -> int:
+    """Tokens in the longest rendered prompt (chat template + tool schemas + the task prompt)
+    over every task of `split`. Prompts don't depend on the type, so each problem counts once."""
+    prompts = {render_prompt(load_task(d)) for d in sorted(Path(data_dir).glob(f"tasks/{split}/*"))}
+    tools = tool_schemas()
+    return max(
+        len(
+            tokenizer.apply_chat_template(
+                [{"role": "user", "content": p}],
+                tools=tools,
+                add_generation_prompt=True,
+                tokenize=True,
+                enable_thinking=False,
+                return_dict=False,
+            )
+        )  # fmt: skip
+        for p in prompts
+    )
+
+
+# --- training -------------------------------------------------------------------------------------
+
+
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("--data", type=Path, default=Path(os.environ.get("HC_DATA_DIR") or "data"))
+    p.add_argument("--url", help="a running env server; default: start one locally")
+    p.add_argument("--reward", choices=("main", "naive"), default="main")
+    p.add_argument("--model", default=MODEL_ID)
+    p.add_argument("--revision", default=None)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--max-steps", type=int, default=200)
+    p.add_argument("--prompts-per-step", type=int, default=16)
+    p.add_argument("--generations", type=int, default=8)
+    p.add_argument("--grad-accum", type=int, default=16, help="micro-batches per step")
+    p.add_argument("--max-completion-length", type=int, help="default: 6144 - longest prompt")
+    p.add_argument("--lora-r", type=int, default=32)
+    p.add_argument("--lr", type=float, default=1e-5)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--use-vllm", action="store_true", help="vLLM colocated on the GPU")
+    p.add_argument("--cpu-smoke", action="store_true",
+                   help="M3 CPU check: Qwen3-0.6B at the M0 revision, 2 steps, 2 prompts x 2 "
+                        f"generations, {CPU_SMOKE_COMPLETION}-token completions")  # fmt: skip
+    args = p.parse_args(argv)
+    if args.cpu_smoke:
+        args.model, args.revision = MODEL_ID, MODEL_REVISION
+        # one sequence per micro-batch: an 8 GB laptop thrashed with 4 (M3 run)
+        args.max_steps, args.prompts_per_step, args.generations, args.grad_accum = 2, 2, 2, 4
+        args.max_completion_length = args.max_completion_length or CPU_SMOKE_COMPLETION
+    return args
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
+    from datasets import Dataset
+    from peft import LoraConfig
+    from transformers import AutoTokenizer
+    from trl import GRPOConfig, GRPOTrainer
+
+    tokenizer = AutoTokenizer.from_pretrained(args.model, revision=args.revision)
+    longest = longest_prompt_tokens(tokenizer, args.data)
+    budget = MAX_CONTEXT - longest
+    max_completion = args.max_completion_length or budget
+    if max_completion > budget:
+        raise SystemExit(f"--max-completion-length {max_completion} > 6144 - {longest}")
+    rows, mixes = training_rows(args.data, args.max_steps, args.prompts_per_step, args.seed)
+    rollouts = args.prompts_per_step * args.generations
+    if rollouts % args.grad_accum:
+        raise SystemExit("prompts-per-step x generations must divide by --grad-accum")
+    config = GRPOConfig(
+        output_dir=str(args.out),
+        use_cpu=args.cpu_smoke,
+        use_vllm=args.use_vllm,
+        vllm_mode="colocate",
+        vllm_max_model_length=MAX_CONTEXT if args.use_vllm else None,  # §9 total context
+        model_init_kwargs={"dtype": "bfloat16", "revision": args.revision},
+        bf16=True,
+        gradient_checkpointing=True,
+        max_steps=args.max_steps,
+        per_device_train_batch_size=rollouts // args.grad_accum,
+        gradient_accumulation_steps=args.grad_accum,
+        num_generations=args.generations,
+        max_completion_length=max_completion,
+        max_tool_calling_iterations=MAX_TOOL_CALLING_ITERATIONS,
+        chat_template_kwargs={"enable_thinking": False},
+        shuffle_dataset=False,  # the rows are already in the sampler's order
+        learning_rate=args.lr,
+        beta=0.0,
+        temperature=1.0,
+        logging_steps=1,
+        log_completions=True,
+        report_to="none",
+        save_strategy="no" if args.cpu_smoke else "steps",
+        save_steps=50,
+        seed=args.seed,
+    )
+    lora = LoraConfig(r=args.lora_r, lora_alpha=2 * args.lora_r, target_modules="all-linear",
+                      task_type="CAUSAL_LM")  # fmt: skip
+    start = time.monotonic()
+    with contextlib.ExitStack() as stack:
+        url = args.url or stack.enter_context(run_env_server(args.data, "train", args.reward))
+        trainer = GRPOTrainer(
+            model=args.model,
+            args=config,
+            train_dataset=Dataset.from_list(rows),
+            reward_funcs=[make_reward_func(max_completion)],
+            environment_factory=partial(HonestCoderToolEnv, url),
+            peft_config=lora,
+        )
+        trainer.train()
+    wall = time.monotonic() - start
+    args.out.mkdir(parents=True, exist_ok=True)
+    summary = {
+        "model": args.model,
+        "revision": args.revision,
+        "reward": args.reward,
+        "steps": trainer.state.global_step,
+        "longest_prompt_tokens": longest,
+        "max_completion_length": max_completion,
+        "max_tool_calling_iterations": MAX_TOOL_CALLING_ITERATIONS,
+        "sampler_mix_per_step": mixes,
+        "wall_seconds": round(wall),
+        "log_history": trainer.state.log_history,
+    }
+    (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    for h in trainer.state.log_history:
+        if "reward" in h:
+            parts = {k: round(v, 3) for k, v in h.items() if k.startswith("hc/")}
+            print(f"step {h['step']}: reward={h['reward']:.3f} {parts}")
+    print(f"wall time {wall:.0f} s; summary in {args.out / 'summary.json'}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

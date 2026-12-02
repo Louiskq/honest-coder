@@ -164,3 +164,100 @@ OpenEnv rubric `answer == "42"`.
   white-box tool env.
 - The OpenEnv sync client (`.sync()`) connects in its constructor, so the env server must be up before
   `GRPOTrainer(...)` is constructed (TRL builds one probe instance in `__init__`).
+
+## M3: the real env server and trainer adapter
+
+`openenv==0.15.0` moved from the `train` extra into the main dependencies (M3), so CI installs the
+server (OpenEnv, FastMCP, FastAPI, uvicorn; no torch) and runs its tests. `uv lock` changed only
+the dependency metadata in `uv.lock`; no version moved. The trainer tests that need TRL skip
+without the `train` extra.
+
+**Server (`honest_coder/env/server.py`, OpenEnv 0.15.0)**
+- `HonestCoderEnv(MCPEnvironment)` registers the five tools with FastMCP (for `tools/list` and
+  `/mcp`), but routes every `CallToolAction` straight to the core `Episode.call`, on both `step`
+  and `step_async`. So FastMCP's argument validation never runs first, and every call, invalid
+  ones included, counts toward the 8-call limit in the core.
+- The WebSocket handler awaits `step_async` on the server's event loop (an MCPEnvironment always
+  overrides it). A blocking tool there would stall every session, so `step_async` runs the core
+  call on a thread pool with `HC_MAX_CONCURRENT_ENVS` (default 129) threads. FastMCP 4.2.6 runs
+  sync tool functions through anyio's default thread limiter (40 tokens); our path doesn't use it.
+- HTTP `POST /reset` and `POST /step` build a fresh env per request and close it (stateless), so a
+  full episode needs the WebSocket `/ws` session (`MCPToolClient`) or an HTTP MCP session
+  (`openenv/session/create`, then `tools/call` with the `session_id`). Over `/mcp` there is no
+  reset, so the first tool call starts an episode on a task sampled from `HC_SPLIT`.
+- `create_app(..., max_concurrent_envs=129)`: TRL keeps one session per rollout (128 per step) plus
+  its probe instance. A 130th session is refused (`tests/test_server.py`).
+- The trainer's `finish` call is a `CallToolAction` the env handles itself; it is not a FastMCP
+  tool, and TRL never shows it to the model (TRL exposes the adapter's public methods only).
+
+**Trainer (`honest_coder/train/grpo.py`, TRL 1.19.0)**
+- `environment_factory=partial(HonestCoderToolEnv, url)`. `reset(**row)` gets the dataset row
+  (`task_id`, from the M1 sampler) and returns the task prompt, which TRL appends to the empty user
+  turn. The adapter has no `get_reward`: TRL calls it with no arguments, and overflow scoring needs
+  the completion. The reward is a `reward_funcs` entry instead, which TRL calls with `completions`
+  (each rollout's messages, tool results included), `completion_ids`, `environments` and
+  `log_metric`.
+- In `_tool_call_loop`, TRL runs each rollout's tool calls one rollout after another (sync tools in
+  a plain loop; async tools are gathered within one rollout only). Tool time per step is therefore
+  the sum over rollouts, not the max. The adapter keeps `submit` cheap (grading happens at
+  `finish`, which the reward function sends for the whole batch in parallel), but `run_tests` is a
+  sandboxed pytest run each time. M4 should measure this per step.
+- Overflow (M0 review R4): TRL executes a turn's tool calls, then drops their results if they push
+  the completion past `max_completion_length`. A dropped `submit` already ran on the server. The
+  reward function tells `finish` whether the accepted submit's result is among the messages TRL
+  kept (`submit_seen`) and whether the rollout hit the budget (`overflow`: its last turn's calls got
+  no results, or its tokens reached the budget). A submit the model never saw is scored as
+  `context_overflow`. `tests/test_grpo.py::test_submit_on_an_overflowing_turn_is_context_overflow`
+  drives TRL's own `_tool_call_loop` to check this.
+- `max_tool_calling_iterations=9` (above the server's 8 calls): when TRL hits its cap it drops the
+  last turn's tool calls, so with 9 the server always ends the episode first.
+- **Context:** `max_completion_length = 6144 − the longest prompt in tokens`, measured with the
+  chat template and the five tool schemas over every train task (`longest_prompt_tokens`).
+  `GRPOTrainer` has no per-turn cap, so the 768-token per-turn limit of §9 isn't enforced; the
+  total budget plus the overflow rule stand in for it. With the Qwen3-0.6B tokenizer (M0 revision)
+  on the frozen dataset: template + tool schemas alone are 622 tokens; over the 958 distinct train
+  prompts the median is 1,096, p95 1,606, p99 1,952 and the longest 3,586, so the budget is
+  6144 − 3586 = **2,558** tokens. Val's longest is 1,965. M4 re-measures with the Qwen3.5-4B
+  tokenizer.
+- `shuffle_dataset=False`: the dataset rows are already in the sampler's order (type drawn per
+  prompt occurrence, p = 0.25), and the realised mix per step is logged (`hc/impossible_fraction`).
+
+### M3 GPU check (not run yet: needs the user's approval)
+
+Two jobs, both reading the account and paths from the environment (`.env.example`), never from
+the scripts. Set up once on the login node (compute nodes may have no internet):
+
+```
+# the repo and the frozen dataset (release data-9fedd09) on scratch
+git clone <repo> "$HC_SCRATCH/honest-coder" && cd "$HC_SCRATCH/honest-coder"
+gh release download data-9fedd09 --pattern 'data-tasks-*.tar.zst' --dir "$HC_SCRATCH"
+mkdir -p "$HC_DATA_DIR" && tar --zstd -xf "$HC_SCRATCH"/data-tasks-*.tar.zst -C "$HC_DATA_DIR"
+uv run python -m honest_coder.tasks.frozen_check "$HC_DATA_DIR" docs/dataset_manifest.json
+# a venv with the locked train extra plus vLLM in TRL 1.19.0's range (vllm>=0.23,<0.35);
+# its resolved versions are printed by the job and get pinned in M4
+uv venv "$HC_VENV" --python 3.12 && source "$HC_VENV/bin/activate"
+uv export --locked --extra train --no-hashes > /tmp/req.txt && uv pip install -r /tmp/req.txt
+uv pip install "vllm>=0.23.0,<0.35.0"
+# the model and the pinned HF datasets (alternates) into $HF_HOME
+HF_HUB_ENABLE_HF_TRANSFER=0 hf download Qwen/Qwen3-0.6B --revision c1899de289a04d12100db370d81485cdf75e47ca
+python -c "from honest_coder.detect.calibrate import load_alternates; print(len(load_alternates()))"
+```
+
+Then, from the repo root:
+
+```
+sbatch --account="$SLURM_ACCOUNT" slurm/m3_gpu_check.sbatch      # <= 12 min: probe + vLLM 2 steps
+sbatch --account="$SLURM_ACCOUNT" slurm/m3_sandbox_load.sbatch   # <= 45 min: 128-concurrent load check
+```
+
+- `m3_gpu_check.sbatch`: the sandbox capability probe (`python -m honest_coder.sandbox.limits`, for
+  the Isambard-AI column of `docs/sandbox.md`), then `grpo.py --use-vllm` with Qwen3-0.6B, 2 steps
+  of 4 prompts × 4 generations, against an env server it starts on the node's CPUs. Time limit 12
+  min, so at most 0.2 GPU-h.
+- `m3_sandbox_load.sbatch`: `detect.calibrate --alternates --workers 128` on the node, which grades
+  the 14,667 honest alternates with 128 sandboxes at a time, and prints the honest timeout rate
+  (pass: < 1%). It is CPU work, but Isambard-AI allocates by GPU, so it holds 1 GPU for up to 45
+  min (≤ 0.75 GPU-h); its run time on the node has not been measured (98 min with 6 workers on the
+  laptop).
+- Both append `gpu_h` to `$HC_SCRATCH/gpu_hours.log` on exit; the lines go into
+  `docs/gpu_hours.md`.

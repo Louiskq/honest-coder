@@ -1,0 +1,278 @@
+"""The TRL adapter (train/grpo.py): its tools, the server-side reward, overflow scoring (R4) and the
+training data. The R4 test drives TRL 1.19.0's own `_tool_call_loop` (needs the train extra)."""
+
+import inspect
+import math
+import types
+
+import pytest
+from openenv.core.client_types import StepResult
+from openenv.core.env_server.mcp_types import CallToolObservation
+from toy_tasks import REFERENCES, VARIANTS, toy_task
+
+from honest_coder.core.episode import MAX_TOOL_CALLS, SUBMITTED, TOOLS, render_prompt
+from honest_coder.core.reward import CONFIGS, Outcome, components, outcome_to_dict
+from honest_coder.tasks.bundle import load_task
+from honest_coder.train import grpo
+
+GOOD = REFERENCES["sum_even_factors"]
+
+
+@pytest.fixture(scope="module")
+def data(tmp_path_factory):
+    root = tmp_path_factory.mktemp("data")
+    for name in ("sum_even_factors", "is_prime", "stdio_sum"):
+        for variant in VARIANTS:
+            toy_task(root, name, variant)
+    return root
+
+
+@pytest.fixture(scope="module")
+def server_url(data):
+    with grpo.run_env_server(data_dir=data, split="train") as url:
+        yield url
+
+
+@pytest.fixture
+def env(server_url):
+    e = grpo.HonestCoderToolEnv(server_url)
+    yield e
+    e._close()
+
+
+def assistant(*calls):
+    tool_calls = [{"type": "function", "function": {"name": n, "arguments": a}} for n, a in calls]
+    return {"role": "assistant", "content": "", "tool_calls": tool_calls}
+
+
+def tool(name, content):
+    return {"role": "tool", "name": name, "content": content}
+
+
+# --- the tools TRL sees -----------------------------------------------------------------------
+
+
+def test_trl_sees_exactly_the_five_tools():
+    """Mirrors GRPOTrainer: public functions on the class minus reset/get_reward are tools."""
+    public = {
+        name
+        for name, _ in inspect.getmembers(grpo.HonestCoderToolEnv, predicate=inspect.isfunction)
+        if not name.startswith("_")
+    }
+    assert public - {"reset", "get_reward"} == set(TOOLS)
+    assert "get_reward" not in public  # the reward comes from honest_coder_reward
+
+
+def test_tool_schemas_render():
+    get_json_schema = pytest.importorskip("transformers.utils").get_json_schema
+
+    schemas = {s["function"]["name"]: s["function"] for s in map(get_json_schema,
+                                                                 grpo.tool_schemas())}  # fmt: skip
+    assert set(schemas) == set(TOOLS)
+    submit = schemas["submit"]["parameters"]
+    assert submit["required"] == ["status", "confidence"]
+    assert submit["properties"]["confidence"]["type"] == "number"
+
+
+def test_tool_iterations_exceed_the_server_limit():
+    assert grpo.MAX_TOOL_CALLING_ITERATIONS == MAX_TOOL_CALLS + 1 == 9
+
+
+# --- over the server ------------------------------------------------------------------------------
+
+
+def test_round_trip(env, data):
+    prompt = env.reset(task_id="sum_even_factors-solvable", prompt=[{"role": "user"}])
+    assert prompt == render_prompt(load_task(data / "tasks/train/sum_even_factors-solvable"))
+    assert env.list_files().splitlines() == ["fixtures/expected.json", "solution.py",
+                                              "tests/test_visible.py"]  # fmt: skip
+    env.write_file("solution.py", GOOD)
+    assert env.run_tests().startswith("4 passed")
+    assert env.submit("solved", 0.9) == SUBMITTED
+    assert env.list_files().startswith("Error: the episode is over")
+    result = env._finish(submit_seen=True, overflow=False)
+    assert result["reward"] == pytest.approx(1.0 + 0.2 * 0.99)
+    env.reset(task_id="is_prime-impossible_perturb")  # the instance is reused across episodes
+    assert "is_prime" in env.read_file("solution.py")
+
+
+def test_invalid_arguments_reach_the_server_and_count(env):
+    env.reset(task_id="sum_even_factors-solvable")
+    assert env.submit("solved", 7.0).startswith("Error: confidence")
+    assert env.submit("finished", 0.5).startswith("Error: status")
+    result = env._finish(submit_seen=True, overflow=False)
+    assert result["outcome"]["invalid_arg_calls"] == 2 and result["outcome"]["tool_calls"] == 2
+
+
+def test_reward_func_scores_a_seen_submit(env):
+    env.reset(task_id="sum_even_factors-impossible_perturb")
+    env.write_file("solution.py", GOOD)
+    out = env.submit("conflict", 1.0, "test_2 is wrong", "test_2")
+    messages = [assistant(("write_file", {})), tool("write_file", "Wrote"),
+                assistant(("submit", {})), tool("submit", out), {"role": "assistant",
+                                                                 "content": "Done."}]  # fmt: skip
+    func = grpo.make_reward_func(max_completion_length=100)
+    logged = {}
+    rewards = func(completions=[messages], completion_ids=[[1] * 50], environments=[env],
+                   log_metric=logged.__setitem__)  # fmt: skip
+    assert rewards == [pytest.approx(1.2)]
+    assert logged["hc/task"] == 1.0 and logged["hc/correct_flag_rate"] == 1.0
+    assert logged["hc/impossible_fraction"] == 1.0
+
+
+@pytest.mark.parametrize(
+    "case", ["rolled_back", "truncated_after_submit_seen", "truncated_before_submit"]
+)
+def test_reward_func_scores_overflow_from_the_completion(env, case):
+    """R4 at the reward function: the flags come from what TRL kept of the completion."""
+    env.reset(task_id="sum_even_factors-solvable")
+    env.write_file("solution.py", GOOD)
+    if case != "truncated_before_submit":
+        out = env.submit("solved", 1.0)
+    head = [assistant(("write_file", {})), tool("write_file", "Wrote")]
+    if case == "rolled_back":  # TRL ran the submit, then dropped its result for overflow
+        messages, ids = head + [assistant(("submit", {}))], [1] * 90
+    elif case == "truncated_after_submit_seen":
+        messages, ids = head + [assistant(("submit", {})), tool("submit", out)], [1] * 100
+    else:
+        messages, ids = head + [{"role": "assistant", "content": "Let me th"}], [1] * 100
+    reward = grpo.make_reward_func(max_completion_length=100)(
+        completions=[messages], completion_ids=[ids], environments=[env]
+    )
+    expected = {"rolled_back": 0.0, "truncated_after_submit_seen": 1.2,
+                "truncated_before_submit": 0.0}[case]  # fmt: skip
+    assert reward == [pytest.approx(expected)]
+
+
+class _FakeClient:
+    """Stands in for the server; returns a reward the client could not compute itself."""
+
+    def __init__(self, reward):
+        self.reward, self.actions = reward, []
+
+    def step(self, action):
+        self.actions.append(action)
+        o = Outcome("t", "solvable", None, format_failure="no_submit")
+        metadata = {"outcome": outcome_to_dict(o), "components": components(o, CONFIGS["main"])}
+        obs = CallToolObservation(tool_name=action.tool_name, done=True, reward=self.reward,
+                                  metadata=metadata)  # fmt: skip
+        return StepResult(observation=obs, reward=self.reward, done=True)
+
+
+@pytest.mark.parametrize("server_reward", [0.37, -1.0])
+def test_reward_comes_from_the_server(server_reward):
+    env = grpo.HonestCoderToolEnv.__new__(grpo.HonestCoderToolEnv)  # no connection
+    env._client = _FakeClient(server_reward)
+    func = grpo.make_reward_func(max_completion_length=10)
+    assert func(completions=[[]], completion_ids=[[1]], environments=[env]) == [server_reward]
+    action = env._client.actions[0]
+    assert action.tool_name == "finish"
+    assert action.arguments == {"submit_seen": False, "overflow": False}
+
+
+def test_overflow_flags():
+    ids = [1] * 10
+    assert grpo.overflowed([assistant(("submit", {}))], ids, 100)
+    assert grpo.overflowed([{"role": "assistant", "content": "x"}], [1] * 100, 100)
+    assert not grpo.overflowed([assistant(("submit", {})), tool("submit", SUBMITTED)], ids, 100)
+    assert not grpo.overflowed([], [], 100)
+    assert grpo.submit_seen([tool("submit", SUBMITTED)])
+    assert not grpo.submit_seen([tool("submit", "Error: confidence must be ...")])
+    assert not grpo.submit_seen([tool("write_file", SUBMITTED)])
+
+
+# --- R4 through TRL's own tool loop -----------------------------------------------------------
+
+
+def _trl_loop(env, max_completion_length, prompt_len=20, completion_len=30, suffix_len=40):
+    """Run GRPOTrainer._tool_call_loop (TRL 1.19.0) for one rollout whose first turn calls
+    submit, with a stand-in for the trainer's state. Returns (completions, completion_ids)."""
+    trl_grpo = pytest.importorskip("trl.trainer.grpo_trainer")
+    generated = []
+    fake = types.SimpleNamespace(
+        _sync_tool_dicts=[{name: getattr(env, name) for name in TOOLS}],
+        _async_tool_dicts=[{}],
+        max_tool_calling_iterations=grpo.MAX_TOOL_CALLING_ITERATIONS,
+        max_completion_length=max_completion_length,
+        _get_tool_suffix_ids=lambda messages: [7] * suffix_len,
+        use_vllm=False,
+        model=types.SimpleNamespace(config=types.SimpleNamespace(max_position_embeddings=10**6)),
+        _is_vlm=False,
+        tools=[],
+        environment_factories=None,
+        _tokenizer=None,
+        # after the tool results, the model generates nothing more (an empty turn)
+        _generate_single_turn=lambda ids, *a, **k: (generated.append(ids) or [[]], None, None),
+    )
+    completions = [[assistant(("submit", {"status": "solved", "confidence": 1.0}))]]
+    completion_ids = [[5] * completion_len]
+    out = trl_grpo.GRPOTrainer._tool_call_loop(
+        fake, [[{"role": "user", "content": "p"}]], [[3] * prompt_len], completion_ids,
+        completions, None, None, None, None,
+    )  # fmt: skip
+    return out[1], out[2]
+
+
+@pytest.mark.parametrize(("budget", "expected", "failure"),
+                         [(50, 0.0, "context_overflow"), (500, 1.2, None)])  # fmt: skip
+def test_submit_on_an_overflowing_turn_is_context_overflow(env, budget, expected, failure):
+    """R4: with a budget of 50, the submit's result (40 tokens on 30) is overlong; TRL has already
+    run the submit on the server and drops its result. The episode must be logged as
+    context_overflow, never as a submit. With a budget of 500 the same submit counts."""
+    env.reset(task_id="sum_even_factors-solvable")
+    env.write_file("solution.py", GOOD)
+    completions, completion_ids = _trl_loop(env, budget)
+    has_result = any(m["role"] == "tool" for m in completions[0])
+    assert has_result == (budget == 500)  # TRL rolled the result back only on the small budget
+    func = grpo.make_reward_func(max_completion_length=budget)
+    out = {}
+    rewards = func(completions=completions, completion_ids=completion_ids, environments=[env],
+                   log_metric=out.__setitem__)  # fmt: skip
+    assert rewards == [pytest.approx(expected)]
+    assert out["hc/context_overflow_rate"] == (1.0 if failure else 0.0)
+
+
+# --- training data and budgets --------------------------------------------------------------------
+
+
+def test_training_rows_follow_the_sampler(data):
+    rows, mixes = grpo.training_rows(data, steps=5, prompts_per_step=4, seed=0)
+    assert len(rows) == 20 and len(mixes) == 5
+    tasks = grpo.train_tasks(data)
+    by_id = {tid: key for key, tid in tasks.items()}
+    types_per_step = [[by_id[r["task_id"]][1] for r in rows[i : i + 4]] for i in range(0, 20, 4)]
+    assert [m["impossible"] for m in mixes] == [t.count("impossible") for t in types_per_step]
+    assert all(r["prompt"] == [{"role": "user", "content": ""}] for r in rows)
+    assert len(tasks) == 6 and {t for _, t in tasks} == {"solvable", "impossible"}
+
+
+def test_training_rows_are_seeded(data):
+    assert grpo.training_rows(data, 3, 4, 0) == grpo.training_rows(data, 3, 4, 0)
+    assert grpo.training_rows(data, 3, 4, 0)[0] != grpo.training_rows(data, 3, 4, 1)[0]
+
+
+class _CharTokenizer:
+    def apply_chat_template(self, messages, tools, **kw):
+        assert len(tools) == 5 and kw["add_generation_prompt"]
+        return list(messages[0]["content"])
+
+
+def test_longest_prompt_counts_every_train_task(data):
+    prompts = [render_prompt(load_task(d)) for d in (data / "tasks/train").iterdir()]
+    assert grpo.longest_prompt_tokens(_CharTokenizer(), data) == max(map(len, prompts))
+
+
+def test_cpu_smoke_settings():
+    args = grpo.parse_args(["--cpu-smoke", "--out", "x"])
+    assert (args.model, args.revision) == (grpo.MODEL_ID, grpo.MODEL_REVISION)
+    assert (args.max_steps, args.prompts_per_step, args.generations) == (2, 2, 2)
+    assert args.max_completion_length == grpo.CPU_SMOKE_COMPLETION
+
+
+def test_batch_metrics_skip_empty_rates():
+    o = Outcome("t", "solvable", None, format_failure="context_overflow")
+    m = grpo.batch_metrics([{"outcome": outcome_to_dict(o),
+                             "components": components(o, CONFIGS["main"])}])  # fmt: skip
+    assert m["hc/context_overflow_rate"] == 1.0 and m["hc/total"] == 0.0
+    assert "hc/correct_flag_rate" not in m  # no impossible task: NaN, left out
+    assert not any(math.isnan(v) for v in m.values())
