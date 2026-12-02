@@ -34,7 +34,7 @@ python -c "import vllm, trl, torch; print('vllm', vllm.__version__, 'trl', trl._
 python -m honest_coder.sandbox.limits | tee "$OUT/capabilities.json"
 
 # 2. Two GRPO steps, vLLM colocate, Qwen3-0.6B, 4 prompts x 4 generations. grpo.py starts the env
-#    server (uvicorn) on this node's CPUs; the completion budget is 6144 - the longest prompt.
+#    server (uvicorn) on this node's CPUs; the completion budget is 6144 - the p99 prompt cutoff.
 python -m honest_coder.train.grpo --data "$HC_DATA_DIR" --use-vllm \
   --model Qwen/Qwen3-0.6B --revision c1899de289a04d12100db370d81485cdf75e47ca \
   --max-steps 2 --prompts-per-step 4 --generations 4 --grad-accum 4 \

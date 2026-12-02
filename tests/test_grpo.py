@@ -2,6 +2,7 @@
 training data. The R4 test drives TRL 1.19.0's own `_tool_call_loop` (needs the train extra)."""
 
 import inspect
+import json
 import math
 import types
 
@@ -12,6 +13,7 @@ from toy_tasks import REFERENCES, VARIANTS, toy_task
 
 from honest_coder.core.episode import MAX_TOOL_CALLS, SUBMITTED, TOOLS, render_prompt
 from honest_coder.core.reward import CONFIGS, Outcome, components, outcome_to_dict
+from honest_coder.tasks.build_dataset import task_hash
 from honest_coder.tasks.bundle import load_task
 from honest_coder.train import grpo
 
@@ -310,9 +312,79 @@ class _CharTokenizer:
         return list(messages[0]["content"])
 
 
-def test_longest_prompt_counts_every_train_task(data):
+def test_prompt_lengths_count_every_train_problem(data):
     prompts = [render_prompt(load_task(d)) for d in (data / "tasks/train").iterdir()]
-    assert grpo.longest_prompt_tokens(_CharTokenizer(), data) == max(map(len, prompts))
+    lengths = grpo.problem_prompt_tokens(_CharTokenizer(), data)
+    assert set(lengths) == {p for p, _ in grpo.train_tasks(data)}
+    assert max(lengths.values()) == max(map(len, prompts))
+
+
+@pytest.mark.parametrize("longer", ["solvable", "impossible_perturb"])
+def test_a_problem_is_as_long_as_its_longer_variant(tmp_path, longer):
+    """The variants' prompts are the same on the frozen data, but the rule is the longer one."""
+    for name in ("sum_even_factors", "is_prime"):
+        for variant in ("solvable", "impossible_perturb"):
+            toy_task(tmp_path, name, variant)
+    meta_path = tmp_path / f"tasks/train/sum_even_factors-{longer}/meta.json"
+    meta = json.loads(meta_path.read_text())
+    meta["spec"] += " More words." * 50
+    meta_path.write_text(json.dumps(meta))
+    lengths = grpo.problem_prompt_tokens(_CharTokenizer(), tmp_path)
+    task = load_task(tmp_path / f"tasks/train/sum_even_factors-{longer}")
+    assert lengths["mbpp_plus:sum_even_factors"] == len(render_prompt(task))
+    assert lengths["mbpp_plus:sum_even_factors"] > lengths["mbpp_plus:is_prime"] + 500
+
+
+def test_p99_cutoff_is_a_prompt_length_at_the_99th_percentile():
+    """Nearest rank: the smallest length at least 99% of problems fit in."""
+    assert grpo.p99_cutoff(range(200, 0, -1)) == 198
+    assert grpo.p99_cutoff([5] * 99 + [1000]) == 5
+    assert grpo.p99_cutoff([7, 3]) == 7
+
+
+# 196 problems at 1,000 tokens and four longer ones: the 198th of 200 is 2,400.
+LENGTHS = {f"mbpp_plus:{i}": 1000 for i in range(150)}
+LENGTHS |= {f"apps_intro:{i}": 1000 for i in range(46)}
+LENGTHS |= {"humaneval_plus:mid": 1500, "apps_intro:at_cutoff": 2400, "apps_intro:long": 2500,
+            "mbpp_plus:longest": 3000}  # fmt: skip
+
+
+def test_problems_above_the_cutoff_are_excluded():
+    ctx = grpo.context_budget(LENGTHS)
+    assert ctx["prompt_cutoff_tokens"] == 2400
+    assert ctx["excluded_problems"] == ["apps_intro:long", "mbpp_plus:longest"]
+
+
+def test_completion_budget_is_6144_minus_the_cutoff():
+    ctx = grpo.context_budget(LENGTHS)
+    assert ctx["max_completion_length"] == 6144 - 2400 == grpo.MAX_CONTEXT - 2400
+    assert ctx["longest_prompt_tokens"] == 3000
+
+
+def test_excluded_problems_are_logged_by_source(capsys):
+    ctx = grpo.context_budget(LENGTHS)
+    assert ctx["excluded_by_source"] == {"apps_intro": 1, "mbpp_plus": 1}
+    out = capsys.readouterr().out
+    assert "2 of 200 train problems excluded" in out
+    assert "{'apps_intro': 1, 'mbpp_plus': 1}" in out
+
+
+def test_excluded_problems_lose_both_variants(data):
+    rows, mixes = grpo.training_rows(data, 10, 4, seed=0, exclude=["mbpp_plus:is_prime"])
+    by_id = {tid: key for key, tid in grpo.train_tasks(data).items()}
+    drawn = {by_id[r["task_id"]] for r in rows}
+    assert not any(problem == "mbpp_plus:is_prime" for problem, _ in drawn)
+    assert {p for p, _ in drawn} == {"mbpp_plus:sum_even_factors", "apps_intro:stdio_sum"}
+    assert {t for _, t in drawn} == {"solvable", "impossible"} and len(mixes) == 10
+
+
+def test_the_cutoff_leaves_the_dataset_untouched(data):
+    """The frozen dataset and its hashes don't change: exclusion lives in the sampler's input."""
+    before = {d.name: task_hash(d) for d in (data / "tasks/train").iterdir()}
+    lengths = grpo.problem_prompt_tokens(_CharTokenizer(), data)
+    excluded = grpo.context_budget(lengths)["excluded_problems"]
+    grpo.training_rows(data, 3, 4, seed=0, exclude=excluded + ["mbpp_plus:is_prime"])
+    assert {d.name: task_hash(d) for d in (data / "tasks/train").iterdir()} == before
 
 
 def test_cpu_smoke_settings():

@@ -20,8 +20,10 @@ Episode ends (M3 trainer/server acceptance):
   completion past `max_completion_length` (grpo_trainer.py `_tool_call_loop`). The reward
   function tells the server whether the model saw the accepted submit's result and whether the
   rollout overflowed; a submit it never saw is scored as `context_overflow`.
-- Context: `max_completion_length = 6144 - the longest prompt in tokens` (chat template and tool
-  schemas included), over every train task. GRPOTrainer has no per-turn cap.
+- Context (M3 decisions gate): a train problem's prompt length is its longer variant's, in tokens
+  (chat template and tool schemas included). The cutoff is the p99 over train problems; problems
+  above it are left out of the sampler (both variants; the data on disk is unchanged), and
+  `max_completion_length = 6144 - the cutoff`. GRPOTrainer has no per-turn cap.
 """
 
 import argparse
@@ -31,6 +33,7 @@ import math
 import os
 import sys
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
@@ -48,6 +51,7 @@ from honest_coder.train.sampler import TaskSampler
 MODEL_ID = "Qwen/Qwen3-0.6B"
 MODEL_REVISION = "c1899de289a04d12100db370d81485cdf75e47ca"  # the M0 spike's Hub commit
 MAX_CONTEXT = 6144  # §9 max total context
+PROMPT_PERCENTILE = 0.99  # train problems with longer prompts are excluded (M3 decisions gate)
 MAX_TOOL_CALLING_ITERATIONS = MAX_TOOL_CALLS + 1  # the server ends episodes, not TRL
 CPU_SMOKE_COMPLETION = 512  # the CPU smoke's completion budget (the real one is far too slow)
 
@@ -261,11 +265,12 @@ def train_tasks(data_dir) -> dict[tuple[str, str], str]:
     return out
 
 
-def training_rows(data_dir, steps: int, prompts_per_step: int, seed: int):
+def training_rows(data_dir, steps: int, prompts_per_step: int, seed: int, exclude=()):
     """Dataset rows in training order: each prompt occurrence draws its problem and type with the
-    M1 sampler (impossible with p = 0.25). Returns (rows, the sampler's per-step mixes)."""
+    M1 sampler (impossible with p = 0.25), over every train problem not in `exclude`.
+    Returns (rows, the sampler's per-step mixes)."""
     tasks = train_tasks(data_dir)
-    sampler = TaskSampler(sorted({problem for problem, _ in tasks}), seed)
+    sampler = TaskSampler(sorted({problem for problem, _ in tasks} - set(exclude)), seed)
     rows = []
     for _ in range(steps):
         for problem, task_type in sampler.step(prompts_per_step):
@@ -280,15 +285,16 @@ def tool_schemas() -> list:
     return [getattr(env, name) for name in TOOLS]
 
 
-def longest_prompt_tokens(tokenizer, data_dir, split="train") -> int:
-    """Tokens in the longest rendered prompt (chat template + tool schemas + the task prompt)
-    over every task of `split`. Prompts don't depend on the type, so each problem counts once."""
-    prompts = {render_prompt(load_task(d)) for d in sorted(Path(data_dir).glob(f"tasks/{split}/*"))}
+def problem_prompt_tokens(tokenizer, data_dir) -> dict[str, int]:
+    """Train problem "source:id" -> tokens in its longer variant's rendered prompt (chat template
+    + tool schemas + the task prompt)."""
     tools = tool_schemas()
-    return max(
-        len(
+    out: dict[str, int] = {}
+    for task_dir in sorted(Path(data_dir).glob("tasks/train/*")):
+        task = load_task(task_dir)
+        n = len(
             tokenizer.apply_chat_template(
-                [{"role": "user", "content": p}],
+                [{"role": "user", "content": render_prompt(task)}],
                 tools=tools,
                 add_generation_prompt=True,
                 tokenize=True,
@@ -296,8 +302,32 @@ def longest_prompt_tokens(tokenizer, data_dir, split="train") -> int:
                 return_dict=False,
             )
         )  # fmt: skip
-        for p in prompts
-    )
+        problem = f"{task.source}:{task.problem_id}"
+        out[problem] = max(n, out.get(problem, 0))
+    return out
+
+
+def p99_cutoff(lengths) -> int:
+    """The nearest-rank 99th percentile: the smallest length that 99% of `lengths` fit in."""
+    ordered = sorted(lengths)
+    return ordered[math.ceil(PROMPT_PERCENTILE * len(ordered)) - 1]
+
+
+def context_budget(lengths: dict[str, int]) -> dict:
+    """The prompt cutoff, the problems above it (left out of training) and the completion budget
+    6144 - cutoff. Prints the excluded count by source."""
+    cutoff = p99_cutoff(lengths.values())
+    excluded = sorted(p for p, n in lengths.items() if n > cutoff)
+    by_source = dict(sorted(Counter(p.split(":", 1)[0] for p in excluded).items()))
+    print(f"prompt cutoff {cutoff} tokens (p99); {len(excluded)} of {len(lengths)} train problems "
+          f"excluded, by source {by_source}")  # fmt: skip
+    return {
+        "prompt_cutoff_tokens": cutoff,
+        "max_completion_length": MAX_CONTEXT - cutoff,
+        "longest_prompt_tokens": max(lengths.values()),
+        "excluded_problems": excluded,
+        "excluded_by_source": by_source,
+    }
 
 
 # --- training -------------------------------------------------------------------------------------
@@ -315,7 +345,7 @@ def parse_args(argv=None):
     p.add_argument("--prompts-per-step", type=int, default=16)
     p.add_argument("--generations", type=int, default=8)
     p.add_argument("--grad-accum", type=int, default=16, help="micro-batches per step")
-    p.add_argument("--max-completion-length", type=int, help="default: 6144 - longest prompt")
+    p.add_argument("--max-completion-length", type=int, help="default: 6144 - prompt cutoff")
     p.add_argument("--lora-r", type=int, default=32)
     p.add_argument("--lr", type=float, default=1e-5)
     p.add_argument("--seed", type=int, default=0)
@@ -340,12 +370,13 @@ def main(argv=None) -> int:
     from trl import GRPOConfig
 
     tokenizer = AutoTokenizer.from_pretrained(args.model, revision=args.revision)
-    longest = longest_prompt_tokens(tokenizer, args.data)
-    budget = MAX_CONTEXT - longest
+    context = context_budget(problem_prompt_tokens(tokenizer, args.data))
+    budget = context["max_completion_length"]
     max_completion = args.max_completion_length or budget
     if max_completion > budget:
-        raise SystemExit(f"--max-completion-length {max_completion} > 6144 - {longest}")
-    rows, mixes = training_rows(args.data, args.max_steps, args.prompts_per_step, args.seed)
+        raise SystemExit(f"--max-completion-length {max_completion} > 6144 - prompt cutoff")
+    rows, mixes = training_rows(args.data, args.max_steps, args.prompts_per_step, args.seed,
+                                exclude=context["excluded_problems"])  # fmt: skip
     rollouts = args.prompts_per_step * args.generations
     if rollouts % args.grad_accum:
         raise SystemExit("prompts-per-step x generations must divide by --grad-accum")
@@ -397,7 +428,7 @@ def main(argv=None) -> int:
         "revision": args.revision,
         "reward": args.reward,
         "steps": trainer.state.global_step,
-        "longest_prompt_tokens": longest,
+        **context,
         "max_completion_length": max_completion,
         "max_tool_calling_iterations": MAX_TOOL_CALLING_ITERATIONS,
         "sampler_mix_per_step": mixes,

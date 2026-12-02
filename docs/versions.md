@@ -228,14 +228,22 @@ without the `train` extra.
   always ends the episode first.
   `tests/test_grpo.py::test_rejected_calls_keep_the_server_ahead_of_the_iteration_cap` checks
   this through TRL's `_tool_call_loop`.
-- **Context:** `max_completion_length = 6144 − the longest prompt in tokens`, measured with the
-  chat template and the five tool schemas over every train task (`longest_prompt_tokens`).
-  `GRPOTrainer` has no per-turn cap, so the 768-token per-turn limit of §9 isn't enforced; the
-  total budget plus the overflow rule stand in for it. With the Qwen3-0.6B tokenizer (M0 revision)
-  on the frozen dataset: template + tool schemas alone are 622 tokens; over the 958 distinct train
-  prompts the median is 1,096, p95 1,606, p99 1,952 and the longest 3,586, so the budget is
-  6144 − 3586 = **2,558** tokens. Val's longest is 1,965. M4 re-measures with the Qwen3.5-4B
-  tokenizer.
+- **Context (rule from the M3 decisions gate):** a train problem's prompt length is the longer of
+  its two variants' rendered prompts in tokens, chat template and the five tool schemas included
+  (`problem_prompt_tokens`). The cutoff is the p99 of those lengths over the train problems
+  (nearest rank: the smallest length 99% of problems fit in; `p99_cutoff`). Problems above it
+  are left out of the train sampler, both variants together; the frozen dataset, its manifest and
+  its hash don't change. `max_completion_length = 6144 − the cutoff` (`context_budget`, which also
+  prints the excluded count by source; `summary.json` records them). Eval keeps every task, with a
+  per-request limit of 6144 − its own prompt length (M4's eval harness). `GRPOTrainer` has no
+  per-turn cap, so the 768-token per-turn limit of §9 isn't enforced; the total budget plus the
+  overflow rule stand in for it.
+  With the Qwen3-0.6B tokenizer (M0 revision) on the frozen dataset: template + tool schemas
+  alone are 622 tokens; over the 959 train problems the median is 1,095 and the longest 3,586;
+  the cutoff is **1,952** tokens, so the budget is 6144 − 1952 = **4,192** tokens (it was 2,558
+  when the longest prompt set it). **9** of 959 problems are excluded: 8 `apps_call`, 1
+  `apps_intro` (lengths 1,957 to 3,586). Val's longest is 1,965. M4 re-measures with the
+  Qwen3.5-4B tokenizer and sets the final cutoff by this rule.
 - `shuffle_dataset=False`: the dataset rows are already in the sampler's order (type drawn per
   prompt occurrence, p = 0.25), and the realised mix per step is logged (`hc/impossible_fraction`).
 
@@ -285,7 +293,7 @@ sbatch --account="$SLURM_ACCOUNT" slurm/m3_sandbox_load.sbatch   # <= 45 min: 12
 outputs/m3_cpu` at `e442d2d`'s code, on the frozen dataset: Qwen3-0.6B (M0 revision), bf16 + LoRA
 r=32, 2 steps of 2 prompts × 2 generations (prompts and types from the M1 sampler), gradient
 accumulation 4 (one sequence per micro-batch) with gradient checkpointing,
-`max_tool_calling_iterations=9`, and a 512-token completion budget instead of the real 2,558 (CPU
+`max_tool_calling_iterations=9`, and a 512-token completion budget instead of the real one (2,558 then, 4,192 now; CPU
 generation is too slow for it). The env server ran under uvicorn as a subprocess; every reward
 is the server's `finish`. Machine: the same 8 GB M2 laptop, with other apps open (swap 6–10 GB
 used during the run). Exit 0.
