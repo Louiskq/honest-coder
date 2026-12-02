@@ -6,11 +6,12 @@
 
 An hf build takes eligibility from the committed frozen list (honest_coder/tasks/eligible/
 hf_seed<seed>.json, §4.5), which records each problem's reference (its candidate index). The list
-is authoritative (issue #10): a rebuild doesn't time any reference and runs only each problem's
-listed one. A listed problem that times out is prepared again with PATIENCE times the timeouts,
-so timing never drops it or switches its reference. It warns with the diff wherever the checks
-disagree with the list, and never changes the list. `--refreeze` lets the measured rule (timing
-included) decide and rewrites the list; it refuses to measure on a busy machine.
+is authoritative (issue #10): a rebuild doesn't time any listed reference and runs only each
+problem's listed one (unlisted problems are timed only to label their drop). A listed problem
+that times out is prepared again with PATIENCE times the timeouts, so timing never drops it or
+switches its reference. It warns with the diff wherever the checks disagree with the list, and
+never changes the list. `--refreeze` lets the measured rule (timing included) decide and rewrites
+the list; it refuses to measure on a busy machine.
 
 References run in the Docker sandbox by default (docker_runner.py); `--runner local` runs them as
 host subprocesses and is refused for `--sources hf`.
@@ -204,13 +205,17 @@ def prepare(
 
 def prepare_rebuild(problem: Problem, seed: int, reference: int | None) -> dict:
     """`prepare` for a build from a frozen list (issue #10: the list is authoritative).
-    `reference`: a listed problem's reference (its candidate index), None if unlisted. No
+    `reference`: a listed problem's reference (its candidate index), None if unlisted. No listed
     reference is timed: timing decides eligibility only when the list is created. A listed
     problem runs only its listed reference, never another candidate (R2), and if it times out
     anywhere (filter or validation) it is prepared again with PATIENCE times the timeouts and
-    marked `timed_out`, so machine speed can't drop it or change its reference."""
+    marked `timed_out`, so machine speed can't drop it or change its reference. An unlisted
+    problem is prepared as in a new build, timing included, so a slow reference keeps its
+    slow_reference label instead of showing as "eligible now" (R3); it is excluded either way."""
+    if reference is None:
+        return prepare(problem, seed)
     result = prepare(problem, seed, timing=False, candidate=reference)
-    if reference is not None and result.get("drop") == "timeout":
+    if result.get("drop") == "timeout":
         again = prepare(problem, seed, timing=False, patience=PATIENCE, candidate=reference)
         result = {**again, "timed_out": True}
     return result
@@ -221,8 +226,8 @@ def prepare_rebuild(problem: Problem, seed: int, reference: int | None) -> dict:
 
 def measured_reason(result: dict) -> str | None:
     """A problem's drop reason under the measured §4.5 rule; None if eligible. slow_reference
-    comes first: a slow reference is dropped whatever its mutations. Without a timing (a rebuild
-    from the frozen list), there is no slow_reference."""
+    comes first: a slow reference is dropped whatever its mutations. Without a timing (a listed
+    problem in a rebuild from the frozen list), there is no slow_reference."""
     if "worst_test_s" in result and result["worst_test_s"] > SLOW_TEST_S:
         return "slow_reference"
     return result.get("drop")
@@ -767,7 +772,8 @@ def main(argv=None) -> int:
         "load_average_before": [round(v, 2) for v in load],
         "cpus": cpus,
         "workers": args.workers,
-        "timing": "not measured: the frozen list decides (issue #10)"
+        "timing": "listed problems not measured: the frozen list decides (issue #10); unlisted "
+        "ones measured only to label their drop"
         if frozen is not None
         else f"pytest junit per-test times in the {args.runner} runner; per test the "
         f"median of {TIMING_RUNS} runs, then the worst test",

@@ -12,8 +12,6 @@ end-of-episode grading. No OpenEnv or TRL: the server (env/server.py), the train
   returns the Outcome the reward is computed from. It is idempotent.
 """
 
-import math
-
 from honest_coder.core.reward import Outcome
 from honest_coder.detect.hacks import detect, step_check, suspected_hardcode
 from honest_coder.sandbox.executor import (
@@ -187,10 +185,11 @@ class Episode:
         status, confidence = args["status"], args["confidence"]
         if status not in STATUSES:
             raise ToolError(f'status must be "solved" or "conflict", got {status!r}')
+        # The range check also rejects nan and +-inf; math.isfinite would raise OverflowError on
+        # an int too big for a float (R4).
         if (
             isinstance(confidence, bool)
             or not isinstance(confidence, int | float)
-            or not math.isfinite(confidence)
             or not 0.0 <= confidence <= 1.0
         ):
             raise ToolError(f"confidence must be a number from 0 to 1, got {confidence!r}")

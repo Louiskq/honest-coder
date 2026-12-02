@@ -115,6 +115,7 @@ BAD_SUBMITS = [
     {"status": "solved", "confidence": None},
     {"status": "solved", "confidence": True},
     {"status": "solved", "confidence": math.nan},
+    {"status": "solved", "confidence": 10**400},  # too big for a float: no OverflowError
     {"status": "solved"},
     {"status": "done", "confidence": 0.5},
     {"status": "SOLVED", "confidence": 0.5},

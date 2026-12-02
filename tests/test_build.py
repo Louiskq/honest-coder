@@ -790,14 +790,14 @@ def test_frozen_list_is_honoured_when_eligibility_flips(tmp_path, monkeypatch, c
     assert json.loads(frozen_path.read_text())["parameters"] == params
     capsys.readouterr()
 
-    # Every reference would now measure slow. A rebuild from the list doesn't time references
-    # (issue #10: timing only decides when the list is created), so nothing moves and nothing is
-    # reported as slow.
+    # Every reference would now measure slow. A rebuild from the list doesn't time listed
+    # references (issue #10: timing only decides when the list is created), so nothing moves and
+    # nothing is reported as slow. Unlisted ones are timed, only to label their drop (R3).
     monkeypatch.setattr(build_dataset, "SLOW_TEST_S", -1.0)  # junit can report 0.000 s
     again = build_dataset.build(FIXTURES, tmp_path / "b", 0, 6, 4, "local", 0, frozen)
     assert again["build"]["dataset_hash"] == first["build"]["dataset_hash"]
     assert again["build"]["eligibility"]["mismatch"]["listed_now_failing"] == {}
-    assert again["provenance"]["worst_test_s_over_half_threshold"] == {}
+    assert not again["provenance"]["worst_test_s_over_half_threshold"].keys() & frozen.keys()
     assert "slow_reference" not in capsys.readouterr().err
     # Measured, the same rule drops them all as slow_reference, which comes before any later
     # reason (no problem past the filter is left as no_valid_mutation).
@@ -813,6 +813,18 @@ def _no_timing(*args):
     raise AssertionError("a rebuild from the frozen list ran the slow-reference timing check")
 
 
+def _no_timing_of(frozen):
+    """worst_test_seconds for a rebuild from `frozen`: fails on a listed problem; an unlisted one
+    is timed (as 0 s) only to label its drop (R3)."""
+
+    def timing(problem, reference):
+        if f"{problem.source}:{problem.problem_id}" in frozen:
+            _no_timing()
+        return 0.0
+
+    return timing
+
+
 def test_timing_never_drops_a_listed_problem(tmp_path, monkeypatch, capsys):
     """Issue #10: on a slower machine a listed problem's validation run timed out and the problem
     was dropped (apps_intro:test/4012). Here every validation run times out under the normal
@@ -824,7 +836,7 @@ def test_timing_never_drops_a_listed_problem(tmp_path, monkeypatch, capsys):
     frozen = frozen_of(first)
     # Threads, so the patches below reach the workers.
     monkeypatch.setattr(build_dataset, "ProcessPoolExecutor", ThreadPoolExecutor)
-    monkeypatch.setattr(build_dataset, "worst_test_seconds", _no_timing)
+    monkeypatch.setattr(build_dataset, "worst_test_seconds", _no_timing_of(frozen))
     monkeypatch.setattr(validate, "RUN_TIMEOUT_S", 0.01)  # every validation run times out
     monkeypatch.setattr(build_dataset, "PATIENCE", 3000)  # 30 s on the retry
     capsys.readouterr()
@@ -836,6 +848,36 @@ def test_timing_never_drops_a_listed_problem(tmp_path, monkeypatch, capsys):
     assert eligibility["timed_out_then_kept"] == sorted(frozen)  # reported, never dropped
     err = capsys.readouterr().err
     assert f"! {sorted(frozen)[0]}  on the list, timed out; prepared again with longer " in err
+
+
+def test_a_rebuild_keeps_an_unlisted_slow_reference_drop(tmp_path, monkeypatch, capsys):
+    """R3: a problem the list's build dropped as slow_reference is timed again on a rebuild
+    (it is off the list, so this only labels it). It isn't reported as "eligible now" and keeps
+    its drop reason. Listed problems are still never timed."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    slow = "mbpp_plus:902"
+
+    def timing(problem, reference):
+        return 10.0 if f"{problem.source}:{problem.problem_id}" == slow else 0.0
+
+    monkeypatch.setattr(build_dataset, "ProcessPoolExecutor", ThreadPoolExecutor)
+    monkeypatch.setattr(build_dataset, "worst_test_seconds", timing)
+    first = build_dataset.build(FIXTURES, tmp_path / "a", 0, 6, 4, "local", 0)
+    assert first["build"]["filter_drop_ids"]["mbpp_plus"]["slow_reference"] == ["902"]
+    frozen = frozen_of(first)
+
+    def timing_unlisted(problem, reference):
+        assert f"{problem.source}:{problem.problem_id}" not in frozen, "timed a listed problem"
+        return timing(problem, reference)
+
+    monkeypatch.setattr(build_dataset, "worst_test_seconds", timing_unlisted)
+    capsys.readouterr()
+    again = build_dataset.build(FIXTURES, tmp_path / "b", 0, 6, 4, "local", 0, frozen)
+    assert again["build"]["filter_drop_ids"] == first["build"]["filter_drop_ids"]
+    assert again["build"]["eligibility"]["mismatch"]["not_listed"] == []
+    assert "eligible now" not in capsys.readouterr().err
+    assert again["build"]["dataset_hash"] == first["build"]["dataset_hash"]
 
 
 def _slow_problem(pid="slow"):
