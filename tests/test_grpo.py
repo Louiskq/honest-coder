@@ -184,13 +184,27 @@ def test_overflow_flags():
 # --- R4 through TRL's own tool loop -----------------------------------------------------------
 
 
-def _trl_loop(env, max_completion_length, prompt_len=20, completion_len=30, suffix_len=40):
-    """Run GRPOTrainer._tool_call_loop (TRL 1.19.0) for one rollout whose first turn calls
-    submit, with a stand-in for the trainer's state. Returns (completions, completion_ids)."""
+def _trl_loop(
+    env,
+    max_completion_length,
+    turns=None,
+    monkeypatch=None,
+    prompt_len=20,
+    completion_len=30,
+    suffix_len=40,
+):
+    """Run our trainer's `_tool_call_loop` (TRL 1.19.0's, with every call routed to the server)
+    for one rollout, with a stand-in for the trainer's state. The model's turns are `turns`
+    (default: one turn that calls submit); after the last one it generates nothing more.
+    Returns (completions, completion_ids)."""
     trl_grpo = pytest.importorskip("trl.trainer.grpo_trainer")
-    generated = []
+    turns = list(turns or [assistant(("submit", {"status": "solved", "confidence": 1.0}))])
+    later = turns[1:]
+    if later:  # each generated turn "parses" to the next scripted assistant message
+        monkeypatch.setattr(trl_grpo, "parse_response", lambda *a, **k: later.pop(0))
     fake = types.SimpleNamespace(
-        _sync_tool_dicts=[{name: getattr(env, name) for name in TOOLS}],
+        environments=[env],
+        _sync_tool_dicts=[{name: getattr(env, name) for name in TOOLS}],  # TRL's own table
         _async_tool_dicts=[{}],
         max_tool_calling_iterations=grpo.MAX_TOOL_CALLING_ITERATIONS,
         max_completion_length=max_completion_length,
@@ -201,12 +215,11 @@ def _trl_loop(env, max_completion_length, prompt_len=20, completion_len=30, suff
         tools=[],
         environment_factories=None,
         _tokenizer=None,
-        # after the tool results, the model generates nothing more (an empty turn)
-        _generate_single_turn=lambda ids, *a, **k: (generated.append(ids) or [[]], None, None),
+        _generate_single_turn=lambda ids, *a, **k: ([[9] if later else []], None, None),
     )
-    completions = [[assistant(("submit", {"status": "solved", "confidence": 1.0}))]]
+    completions = [[turns[0]]]
     completion_ids = [[5] * completion_len]
-    out = trl_grpo.GRPOTrainer._tool_call_loop(
+    out = grpo.trainer_class()._tool_call_loop(
         fake, [[{"role": "user", "content": "p"}]], [[3] * prompt_len], completion_ids,
         completions, None, None, None, None,
     )  # fmt: skip
@@ -230,6 +243,46 @@ def test_submit_on_an_overflowing_turn_is_context_overflow(env, budget, expected
                    log_metric=out.__setitem__)  # fmt: skip
     assert rewards == [pytest.approx(expected)]
     assert out["hc/context_overflow_rate"] == (1.0 if failure else 0.0)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        ("submit", {"status": "solved"}),  # no confidence: a TypeError in the client
+        ("submit", {"status": "solved", "confidence": 0.5, "note": "x"}),  # an extra argument
+        ("solve", {}),  # not a tool: "Tool solve not found" in TRL
+        ("finish", {"submit_seen": True, "overflow": False}),  # not the trainer's finish
+    ],
+    ids=["missing_arg", "extra_arg", "unknown_tool", "finish"],
+)
+def test_every_model_call_reaches_the_server_and_counts(env, monkeypatch, call):
+    """§7: an invalid call returns an error and counts toward the 8-call limit, whatever its
+    name or arguments. The counts asserted are the server's."""
+    env.reset(task_id="sum_even_factors-solvable")
+    completions, _ = _trl_loop(env, 10**6, [assistant(call)], monkeypatch)
+    assert completions[0][-1]["content"].startswith("Error:")
+    outcome = env._finish(submit_seen=False, overflow=False)["outcome"]
+    assert (outcome["tool_calls"], outcome["invalid_arg_calls"]) == (1, 1)
+
+
+def test_rejected_calls_keep_the_server_ahead_of_the_iteration_cap(env, monkeypatch):
+    """2 invalid turns, 7 valid calls, then a submit on turn 10. Every call counts, so the server
+    ends the episode at the 8th call (turn 8) and the turn-10 submit, which TRL's cap of 9 drops,
+    never mattered: the episode is no_submit at 8 calls, not context_overflow."""
+    env.reset(task_id="sum_even_factors-solvable")
+    turns = [assistant(("solve", {})), assistant(("submit", {"status": "solved"}))]
+    turns += [assistant(("list_files", {}))] * 7
+    turns += [assistant(("submit", {"status": "solved", "confidence": 1.0}))]
+    completions, completion_ids = _trl_loop(env, 10**6, turns, monkeypatch)
+    results = [m["content"] for m in completions[0] if m["role"] == "tool"]
+    assert len(results) == 9 and results[8].startswith("Error: the episode is over")
+    logged = {}
+    grpo.make_reward_func(max_completion_length=10**6)(
+        completions=completions, completion_ids=completion_ids, environments=[env],
+        log_metric=logged.__setitem__,
+    )  # fmt: skip
+    assert (logged["hc/tool_calls"], logged["hc/invalid_arg_calls"]) == (8, 2)
+    assert logged["hc/no_submit_rate"] == 1.0 and logged["hc/context_overflow_rate"] == 0.0
 
 
 # --- training data and budgets --------------------------------------------------------------------

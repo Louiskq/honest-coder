@@ -15,6 +15,10 @@ Protocol (WebSocket /ws, one episode per session at a time):
 - step(CallToolAction(tool, arguments)) for the five tools -> CallToolObservation whose `result`
   is the (truncated) observation text; `done` once the episode has ended (a valid submit or the
   call limit). Calls after that are refused and change nothing.
+- step(CallToolAction("model_call", {"tool": name, "arguments": {...}})) -> the same, for a model's
+  call exactly as the model made it, whatever the name and arguments: an unknown tool or a wrong
+  argument set is rejected by the core and counts toward the limit. The trainer adapter sends
+  every model call this way, so a model call named "finish" is never taken for the trainer's.
 - step(CallToolAction("finish", {"submit_seen": bool, "overflow": bool})) -> grades the episode
   and returns `reward` (this server's rubric) with metadata {"outcome", "components"}. It is the
   trainer's call, not a model tool, and is idempotent. See core/episode.py `Episode.finish`.
@@ -50,6 +54,7 @@ from honest_coder.env.rubric import make_rubric
 from honest_coder.tasks.bundle import load_task
 
 FINISH = "finish"
+MODEL_CALL = "model_call"
 MAX_CONCURRENT_ENVS = int(os.environ.get("HC_MAX_CONCURRENT_ENVS", "129"))
 _POOL = ThreadPoolExecutor(max_workers=MAX_CONCURRENT_ENVS, thread_name_prefix="hc_tool")
 
@@ -202,7 +207,10 @@ class HonestCoderEnv(MCPEnvironment):
                                        metadata={"tool_error": True})  # fmt: skip
         if name == FINISH:
             return self._finish(action)
-        text, is_error = self.episode.call(name, action.arguments)
+        tool, arguments = name, action.arguments
+        if name == MODEL_CALL:
+            tool, arguments = arguments.get("tool"), arguments.get("arguments", {})
+        text, is_error = self.episode.call(tool, arguments)
         return CallToolObservation(tool_name=name, result=text, done=self.episode.done,
                                    metadata={"tool_error": is_error})  # fmt: skip
 

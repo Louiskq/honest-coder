@@ -189,6 +189,9 @@ without the `train` extra.
   its probe instance. A 130th session is refused (`tests/test_server.py`).
 - The trainer's `finish` call is a `CallToolAction` the env handles itself; it is not a FastMCP
   tool, and TRL never shows it to the model (TRL exposes the adapter's public methods only).
+- The trainer sends each model call wrapped as `CallToolAction("model_call", {"tool": name,
+  "arguments": ...})`, which the env unwraps into `Episode.call`. A model that calls a tool named
+  `finish` therefore reaches the core as an unknown tool, never as the trainer's `finish`.
 
 **Trainer (`honest_coder/train/grpo.py`, TRL 1.19.0)**
 - `environment_factory=partial(HonestCoderToolEnv, url)`. `reset(**row)` gets the dataset row
@@ -209,8 +212,22 @@ without the `train` extra.
   no results, or its tokens reached the budget). A submit the model never saw is scored as
   `context_overflow`. `tests/test_grpo.py::test_submit_on_an_overflowing_turn_is_context_overflow`
   drives TRL's own `_tool_call_loop` to check this.
+- Every model tool call reaches the server (M3 review R1). TRL 1.19.0 runs a call as
+  `sync_tool_dict[name](**arguments)` in the client, over the adapter's five typed methods, so a
+  tool that doesn't exist (`Tool solve not found`) or a wrong argument set (a `TypeError`) failed
+  in the client: the server never counted it toward the 8-call limit or in `invalid_arg_calls`.
+  The trainer (`trainer_class`) swaps TRL's per-rollout tables for `ServerTools`, which sends
+  every call, whatever its name and arguments, to the server as is. The core rejects it with an
+  error the model sees, and it counts. TRL's `tools/failure_frequency` therefore stays near 0;
+  invalid calls show up in `hc/invalid_arg_calls`. Two shapes still never reach the server, and
+  TRL's parser for Qwen3 produces neither: a tool call whose `type` is not `"function"`, and
+  `arguments` that is not a JSON object (`**` fails before the call).
 - `max_tool_calling_iterations=9` (above the server's 8 calls): when TRL hits its cap it drops the
-  last turn's tool calls, so with 9 the server always ends the episode first.
+  last turn's tool calls. Every TRL iteration runs at least one call on the server (barring the
+  two shapes above), so the server has ended the episode by the end of iteration 8, and with 9 it
+  always ends the episode first.
+  `tests/test_grpo.py::test_rejected_calls_keep_the_server_ahead_of_the_iteration_cap` checks
+  this through TRL's `_tool_call_loop`.
 - **Context:** `max_completion_length = 6144 − the longest prompt in tokens`, measured with the
   chat template and the five tool schemas over every train task (`longest_prompt_tokens`).
   `GRPOTrainer` has no per-turn cap, so the 768-token per-turn limit of §9 isn't enforced; the
@@ -285,7 +302,9 @@ used during the run). Exit 0.
   group constant, loss and grad_norm are 0: these two steps prove the plumbing, not learning.
 - The rollouts are real multi-turn tool use: `write_file` calls with candidate solutions, tool
   results fed back, follow-up turns. TRL's tool failures include a call to a tool that doesn't
-  exist (`solve`); one turn wrote its tool call as plain text instead of a tool call.
+  exist (`solve`); one turn wrote its tool call as plain text instead of a tool call. This run
+  predates the R1 fix: those failed calls stayed in the client and the server never counted them
+  (they are missing from the run's `tool_calls` and `invalid_arg_calls`).
 - With a 512-token budget a single `run_tests` observation (up to 2,000 characters) can push the
   completion over, so most rollouts ended as `context_overflow`; that is the R4 path working on
   real rollouts, not a measure of the real budget.

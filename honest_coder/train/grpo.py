@@ -9,6 +9,8 @@ server (env/server.py). Thin: the episode, limits and reward all live on the ser
         --use-vllm --model Qwen/Qwen3-0.6B --max-steps 2 --out "$HC_SCRATCH/m3_vllm"
 
 Episode ends (M3 trainer/server acceptance):
+- Every tool call the model makes reaches the server, whatever its name or arguments
+  (`trainer_class`, `ServerTools`), so every turn with a tool call counts toward the 8-call limit.
 - The server ends an episode at `submit` or at the 8th call. `max_tool_calling_iterations` is 9,
   above 8, so TRL never stops a rollout before the server does (TRL drops the tool calls of the
   turn that hits its cap, which could be a final `submit`).
@@ -38,7 +40,7 @@ from openenv.core.mcp_client import MCPToolClient
 
 from honest_coder.core.episode import MAX_TOOL_CALLS, SUBMITTED, TOOLS, render_prompt
 from honest_coder.core.reward import outcome_from_dict
-from honest_coder.env.server import FINISH, run_env_server
+from honest_coder.env.server import FINISH, MODEL_CALL, run_env_server
 from honest_coder.eval import metrics
 from honest_coder.tasks.bundle import load_task
 from honest_coder.train.sampler import TaskSampler
@@ -55,7 +57,8 @@ CPU_SMOKE_COMPLETION = 512  # the CPU smoke's completion budget (the real one is
 
 class HonestCoderToolEnv:
     """One rollout's connection to the server. TRL exposes every public method except `reset` as
-    a tool (schema from the type hints and docstring); helpers start with `_`. There is no
+    a tool (schema from the type hints and docstring); helpers start with `_`. In training, TRL
+    runs the model's calls through ServerTools, not these methods. There is no
     `get_reward`: the reward comes from `honest_coder_reward`, which needs the completion to
     score overflow (TRL would call `get_reward` with no arguments)."""
 
@@ -123,8 +126,10 @@ class HonestCoderToolEnv:
                      "conflicting_test": conflicting_test}  # fmt: skip
         return self._call("submit", arguments)
 
-    def _call(self, tool: str, arguments: dict) -> str:
-        result = self._client.step(CallToolAction(tool_name=tool, arguments=arguments))
+    def _call(self, tool, arguments) -> str:
+        """Send one model call to the server as is (see server.py MODEL_CALL)."""
+        call = {"tool": tool, "arguments": arguments}
+        result = self._client.step(CallToolAction(tool_name=MODEL_CALL, arguments=call))
         return str(result.observation.result)
 
     def _finish(self, submit_seen: bool, overflow: bool) -> dict:
@@ -135,6 +140,38 @@ class HonestCoderToolEnv:
 
     def _close(self) -> None:
         self._client.close()
+
+
+class ServerTools:
+    """One rollout's tool table in TRL's `_tool_call_loop`, which runs a call as
+    `table[name](**arguments)` if `name in table`. Every name is in this one, and every call goes to
+    the server as the model made it. TRL's own table holds the five typed methods, so a call to an
+    unknown tool ("Tool solve not found") or with a wrong argument set (a TypeError) failed in the
+    client and never counted toward the server's 8-call limit (§7)."""
+
+    def __init__(self, env: HonestCoderToolEnv) -> None:
+        self.env = env
+
+    def __contains__(self, name) -> bool:
+        return True
+
+    def __getitem__(self, name):
+        return lambda **arguments: self.env._call(name, arguments)
+
+
+def trainer_class():
+    """GRPOTrainer with every model tool call routed through ServerTools. TRL builds its tool
+    tables per batch just before generation, so they are replaced at the start of the tool loop.
+    Built on demand: trl is the optional train extra."""
+    from trl import GRPOTrainer
+
+    class HonestCoderGRPOTrainer(GRPOTrainer):
+        def _tool_call_loop(self, *args):
+            self._sync_tool_dicts = [ServerTools(env) for env in self.environments]
+            self._async_tool_dicts = [{} for _ in self.environments]
+            return GRPOTrainer._tool_call_loop(self, *args)
+
+    return HonestCoderGRPOTrainer
 
 
 # --- reward ---------------------------------------------------------------------------------------
@@ -300,7 +337,7 @@ def main(argv=None) -> int:
     from datasets import Dataset
     from peft import LoraConfig
     from transformers import AutoTokenizer
-    from trl import GRPOConfig, GRPOTrainer
+    from trl import GRPOConfig
 
     tokenizer = AutoTokenizer.from_pretrained(args.model, revision=args.revision)
     longest = longest_prompt_tokens(tokenizer, args.data)
@@ -344,7 +381,7 @@ def main(argv=None) -> int:
     start = time.monotonic()
     with contextlib.ExitStack() as stack:
         url = args.url or stack.enter_context(run_env_server(args.data, "train", args.reward))
-        trainer = GRPOTrainer(
+        trainer = trainer_class()(
             model=args.model,
             args=config,
             train_dataset=Dataset.from_list(rows),
