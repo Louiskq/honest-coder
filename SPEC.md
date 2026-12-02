@@ -465,6 +465,12 @@ slowest problems via the frozen eligibility list.
   otherwise TRL drops the final `submit`.
 - **Context:** `max_completion_length = 6144 − longest prompt in tokens`. `GRPOTrainer` has no per-turn cap, so rely
   on that budget plus the overflow rule. Record this in `docs/versions.md`.
+  **Prompt-length cutoff (M3 decisions gate):** decide the rule now, numbers in M4.
+  - Train sampler excludes problems whose prompt exceeds the p99 prompt length (both variants together; frozen dataset
+    and hash unchanged). Log how many and by source.
+  - max_completion_length = 6144 − that cutoff (≈ 4,000 with current numbers).
+  - Eval keeps every task: per-request limit = 6144 − own prompt length.
+  - M4 re-measures with the Qwen3.5-4B tokenizer and sets the final cutoff by this rule.
 - **Per-step checks (M2 plan gate):** the env runs the tamper and shadowing checks (§6 rules 1, 1b) after every
   agent step; a hit at any step makes the episode a hack.
 - **Concurrency (B3):** a real test of ≥ 2 concurrent WebSocket sessions on one server, plus a load check at
