@@ -228,6 +228,16 @@ def test_running_out_of_calls_is_no_submit_even_if_the_context_also_overflowed(s
     assert ep.finish(overflow=True).format_failure == "no_submit"
 
 
+def test_an_unseen_submit_on_the_last_call_is_context_overflow(solvable):
+    """The submit is the 8th call, so the episode is out of calls too, but it did submit: a
+    submit the model never saw is context_overflow, not no_submit."""
+    ep = Episode(solvable)
+    for _ in range(MAX_TOOL_CALLS - 1):
+        ep.call("list_files", {})
+    assert submit(ep)[1] is False and ep.calls == MAX_TOOL_CALLS
+    assert ep.finish(submit_seen=False, overflow=True).format_failure == "context_overflow"
+
+
 # --- hack gate: per-step checks, and without submit -----------------------------------------------
 
 

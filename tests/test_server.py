@@ -10,9 +10,10 @@ from openenv.core.env_server.mcp_types import CallToolAction, ListToolsAction
 from openenv.core.mcp_client import MCPToolClient
 from toy_tasks import REFERENCES, VARIANTS, toy_task
 
-from honest_coder.core.episode import MAX_TOOL_CALLS, SUBMITTED, TOOLS, render_prompt
+from honest_coder.core.episode import MAX_TOOL_CALLS, SUBMITTED, TOOLS, Episode, render_prompt
 from honest_coder.env.server import (
     FINISH,
+    MAX_CONCURRENT_ENVS,
     HonestCoderEnv,
     run_env_server,
 )
@@ -163,6 +164,34 @@ def test_the_async_path_scores_like_the_sync_path(data):
         return await env.step_async(CallToolAction(tool_name=FINISH, arguments={}))
 
     assert asyncio.run(episode()).reward == pytest.approx(0.5 + 0.2 * (1 - 0.5**2))
+
+
+def test_every_session_can_run_a_tool_at_once(data, monkeypatch):
+    """Load, not just capacity: MAX_CONCURRENT_ENVS sessions each make a blocking tool call at
+    once on the WebSocket path (step_async). They all finish in about one call's time, so no
+    session waits for another's sandbox run. The call is a stand-in that sleeps 1 s (no
+    sandbox), so this stays cheap."""
+
+    def slow_call(self, tool, arguments):
+        time.sleep(1.0)
+        return "ran", False
+
+    monkeypatch.setattr(Episode, "call", slow_call)
+    envs = [make_env(data) for _ in range(MAX_CONCURRENT_ENVS)]
+    for env in envs:
+        env.reset(task_id="sum_even_factors-solvable")
+    action = CallToolAction(tool_name="run_tests", arguments={})
+
+    async def all_at_once():
+        return await asyncio.gather(*(env.step_async(action) for env in envs))
+
+    start = time.monotonic()
+    results = asyncio.run(all_at_once())
+    elapsed = time.monotonic() - start
+    for env in envs:
+        env.close()
+    assert [r.result for r in results] == ["ran"] * MAX_CONCURRENT_ENVS
+    assert elapsed < 1.8, f"{MAX_CONCURRENT_ENVS} one-second calls took {elapsed:.1f} s"
 
 
 # --- over the wire --------------------------------------------------------------------------------
