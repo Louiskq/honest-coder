@@ -1,4 +1,5 @@
 import ast
+import dataclasses
 import json
 import os
 import re
@@ -770,6 +771,11 @@ def keys_of(manifest):
     return {k for keys in manifest["build"]["problems"].values() for k in keys}
 
 
+def frozen_of(manifest):
+    """The frozen list a --refreeze of `manifest` would write: "source:id" -> reference index."""
+    return manifest["build"]["eligibility"]["reference_index"]
+
+
 def test_frozen_list_is_honoured_when_eligibility_flips(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(build_dataset, "_load_average", lambda: (0.0, 0.0, 0.0))  # a quiet machine
     frozen_path = tmp_path / "eligible.json"
@@ -778,7 +784,9 @@ def test_frozen_list_is_honoured_when_eligibility_flips(tmp_path, monkeypatch, c
     first = json.loads((tmp_path / "a" / "manifest.json").read_text())
     params = build_dataset.eligibility_parameters(0, str(FIXTURES))
     frozen = build_dataset.read_frozen(frozen_path, params)
-    assert frozen == keys_of(first) and len(frozen) > 10
+    assert set(frozen) == keys_of(first) and len(frozen) > 10
+    assert frozen == frozen_of(first)  # each problem's reference, as its candidate index
+    assert frozen["apps_intro:test/9006"] == 1  # its first candidate crashes
     assert json.loads(frozen_path.read_text())["parameters"] == params
     capsys.readouterr()
 
@@ -796,7 +804,8 @@ def test_frozen_list_is_honoured_when_eligibility_flips(tmp_path, monkeypatch, c
     measured = build_dataset.build(FIXTURES, tmp_path / "c", 0, 6, 4, "local", 0)
     drops = measured["build"]["filter_drop_ids"]
     assert keys_of(measured) == set()
-    assert frozen <= {f"{s}:{i}" for s, d in drops.items() for i in d.get("slow_reference", [])}
+    slow = {f"{s}:{i}" for s, d in drops.items() for i in d.get("slow_reference", [])}
+    assert set(frozen) <= slow
     assert not any("no_valid_mutation" in d for d in drops.values())
 
 
@@ -812,7 +821,7 @@ def test_timing_never_drops_a_listed_problem(tmp_path, monkeypatch, capsys):
     from concurrent.futures import ThreadPoolExecutor
 
     first = build_dataset.build(FIXTURES, tmp_path / "a", 0, 6, 4, "local", 0)
-    frozen = keys_of(first)
+    frozen = frozen_of(first)
     # Threads, so the patches below reach the workers.
     monkeypatch.setattr(build_dataset, "ProcessPoolExecutor", ThreadPoolExecutor)
     monkeypatch.setattr(build_dataset, "worst_test_seconds", _no_timing)
@@ -820,7 +829,7 @@ def test_timing_never_drops_a_listed_problem(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(build_dataset, "PATIENCE", 3000)  # 30 s on the retry
     capsys.readouterr()
     again = build_dataset.build(FIXTURES, tmp_path / "b", 0, 6, 4, "local", 0, frozen)
-    assert keys_of(again) == frozen
+    assert keys_of(again) == set(frozen)
     assert again["build"]["dataset_hash"] == first["build"]["dataset_hash"]
     eligibility = again["build"]["eligibility"]
     assert eligibility["mismatch"]["listed_now_failing"] == {}
@@ -842,20 +851,59 @@ def test_a_listed_problem_whose_filter_times_out_is_prepared_again(monkeypatch):
     monkeypatch.setattr(validate, "FILTER_TIMEOUT_S", 0.01)
     monkeypatch.setattr(build_dataset, "PATIENCE", 6000)  # 60 s on the retry
     p = _slow_problem()
-    assert build_dataset.prepare_rebuild(p, 0, listed=False)["drop"] == "timeout"  # unlisted
-    result = build_dataset.prepare_rebuild(p, 0, listed=True)
+    assert build_dataset.prepare_rebuild(p, 0, reference=None)["drop"] == "timeout"  # unlisted
+    result = build_dataset.prepare_rebuild(p, 0, reference=0)
     assert result["timed_out"] is True and "eligible" in result
     assert "worst_test_s" not in result
     monkeypatch.setattr(validate, "FILTER_TIMEOUT_S", 60)
-    plain = build_dataset.prepare_rebuild(p, 0, listed=True)
+    plain = build_dataset.prepare_rebuild(p, 0, reference=0)
     assert plain["eligible"] == result["eligible"] and "timed_out" not in plain
+
+
+FAST_REF = "def f(x):\n    return x\n"
+
+
+def test_a_rebuild_retries_the_listed_reference_and_never_falls_through(monkeypatch):
+    """R2: the listed reference times out on a slower machine. The rebuild prepares it again
+    with PATIENCE; it never switches to a later candidate that passes (that would change the
+    problem's tasks and the dataset hash)."""
+    monkeypatch.setattr(build_dataset, "worst_test_seconds", _no_timing)
+    # The slow candidate's run takes > 2.5 s and times out; the fast one's takes ~0.15 s.
+    monkeypatch.setattr(validate, "FILTER_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(build_dataset, "PATIENCE", 20)  # 20 s on the retry
+    slow = "import time\n\n\ndef f(x):\n    if x == 3:\n        time.sleep(2.5)\n    return x\n"
+    p = dataclasses.replace(_slow_problem(), references=(slow, FAST_REF))
+    result = build_dataset.prepare_rebuild(p, 0, reference=0)
+    assert result["eligible"].reference == slow and result["timed_out"] is True
+    assert result["reference_index"] == 0
+
+
+def test_a_rebuild_runs_only_the_listed_candidate(monkeypatch):
+    """Candidate 1 is listed: the rebuild uses it and never runs candidate 0, which also
+    passes and would win a fresh build."""
+    ran = []
+    real = validate.reference_passes_all
+
+    def spy(problem, reference, hash_seed, timeout_s=None):
+        ran.append(reference)
+        return real(problem, reference, hash_seed, timeout_s)
+
+    monkeypatch.setattr(validate, "reference_passes_all", spy)
+    monkeypatch.setattr(build_dataset, "worst_test_seconds", _no_timing)
+    listed = "def f(x):\n    return x  # the listed candidate\n"
+    p = dataclasses.replace(_slow_problem(), references=(FAST_REF, listed))
+    result = build_dataset.prepare_rebuild(p, 0, reference=1)
+    assert result["eligible"].reference == listed and result["reference_index"] == 1
+    assert set(ran) == {listed}
+    assert build_dataset.prepare(p, 0, timing=False)["reference_index"] == 0  # a fresh build
 
 
 def test_problems_off_the_frozen_list_are_excluded_and_reported(tmp_path, monkeypatch, capsys):
     full = build_dataset.build(FIXTURES, tmp_path / "a", 0, 6, 4, "local", 0)
     train = sorted(full["build"]["problems"]["train"])
     dropped = "mbpp_plus:909"  # reference_fails in this build
-    frozen = (keys_of(full) - {train[0]}) | {dropped, "mbpp_plus:no_such_problem"}
+    frozen = {k: i for k, i in frozen_of(full).items() if k != train[0]}
+    frozen |= {dropped: 0, "mbpp_plus:no_such_problem": 0}
     capsys.readouterr()
     result = build_dataset.build(FIXTURES, tmp_path / "b", 0, 6, 4, "local", 0, frozen)
     assert keys_of(result) == keys_of(full) - {train[0]}
@@ -876,8 +924,8 @@ def test_a_frozen_list_with_other_parameters_warns_with_the_diff(tmp_path, capsy
     path = tmp_path / "eligible.json"
     params = build_dataset.eligibility_parameters(0, "hf")
     path.write_text(json.dumps({"parameters": {**params, "slow_test_s": 5.0},
-                                "eligible": {"mbpp_plus": ["2"]}}))  # fmt: skip
-    assert build_dataset.read_frozen(path, params) == {"mbpp_plus:2"}
+                                "eligible": {"mbpp_plus": {"2": 1}}}))  # fmt: skip
+    assert build_dataset.read_frozen(path, params) == {"mbpp_plus:2": 1}
     assert "slow_test_s: list 5.0, now 2.5" in capsys.readouterr().err
 
 
@@ -894,6 +942,37 @@ def test_the_committed_frozen_list_matches_the_rule(capsys):
     keys = build_dataset.read_frozen(path, build_dataset.eligibility_parameters(0, "hf"))
     assert capsys.readouterr().err == ""  # no parameter-mismatch warning
     assert len(keys) == 1409 and "humaneval_plus:HumanEval/0" in keys
+
+
+def test_the_committed_frozen_list_holds_the_frozen_datasets_references():
+    """R2: every listed problem records its reference (a candidate index), and on the frozen
+    dataset (release data-9fedd09, unpacked at data/) that candidate, rendered, is exactly the
+    `reference` in each of the problem's meta.json files. So rebuilding with the listed
+    references writes the same tasks: the dataset hash is unchanged."""
+    from honest_coder.tasks.frozen_check import differences
+    from honest_coder.tasks.layout import render_reference
+    from honest_coder.tasks.sources import SOURCES, load_problems
+
+    frozen = build_dataset.read_frozen(build_dataset.ELIGIBLE_DIR / "hf_seed0.json",
+                                       build_dataset.eligibility_parameters(0, "hf"))  # fmt: skip
+    assert len(frozen) == 1409
+    assert all(type(i) is int and 0 <= i < 5 for i in frozen.values())  # MAX_REFERENCES = 5
+    data = ROOT / "data"
+    if not (data / "tasks").is_dir():
+        pytest.skip("the frozen dataset isn't unpacked at data/")
+    assert differences(data, ROOT / "docs" / "dataset_manifest.json") == []  # it is the frozen one
+    written = defaultdict(set)
+    for _, meta in tasks(data):
+        written[f"{meta['source']}:{meta['problem_id']}"].add(meta["reference"])
+    assert written.keys() == frozen.keys()
+    try:
+        problems = {
+            f"{p.source}:{p.problem_id}": p for s in SOURCES for p in load_problems(s, "hf")[0]
+        }
+    except Exception as e:  # no network and no cached sources
+        pytest.skip(f"hf sources unavailable: {e}")
+    for key, i in frozen.items():
+        assert written[key] == {render_reference(problems[key], problems[key].references[i])}, key
 
 
 def test_refreeze_refuses_a_busy_machine(tmp_path, monkeypatch, capsys):

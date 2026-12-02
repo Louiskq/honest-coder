@@ -5,11 +5,12 @@
         --out /tmp/hc --seed 0 --val-size 6 [--runner local]
 
 An hf build takes eligibility from the committed frozen list (honest_coder/tasks/eligible/
-hf_seed<seed>.json, §4.5). The list is authoritative (issue #10): a rebuild doesn't time any
-reference, and a listed problem that times out is prepared again with PATIENCE times the timeouts,
-so timing never drops it. It warns with the diff wherever the checks disagree with the list, and
-never changes the list. `--refreeze` lets the measured rule (timing included) decide and rewrites
-the list; it refuses to measure on a busy machine.
+hf_seed<seed>.json, §4.5), which records each problem's reference (its candidate index). The list
+is authoritative (issue #10): a rebuild doesn't time any reference and runs only each problem's
+listed one. A listed problem that times out is prepared again with PATIENCE times the timeouts,
+so timing never drops it or switches its reference. It warns with the diff wherever the checks
+disagree with the list, and never changes the list. `--refreeze` lets the measured rule (timing
+included) decide and rewrites the list; it refuses to measure on a busy machine.
 
 References run in the Docker sandbox by default (docker_runner.py); `--runner local` runs them as
 host subprocesses and is refused for `--sources hf`.
@@ -90,6 +91,10 @@ SPLITS = ("train", "val", "test_ood")
 ELIGIBLE_DIR = Path(__file__).parent / "eligible"  # frozen eligible-problem lists (§4.5)
 MAX_LOAD_PER_CPU = 0.5  # --refreeze measures timings only below this 1-minute load average
 PATIENCE = 10  # a listed problem that timed out is prepared again with this many times the timeouts
+REFERENCE_NOTE = (
+    "source -> problem id -> its reference: the index of the candidate used (sources.py order); "
+    "a rebuild runs only that candidate"
+)
 ELIGIBILITY_RULE = (
     "§4.5 Filter: >= 8 tests, >= 6 of them short enough to be visible; a reference candidate "
     "passes every test under each hash seed; its worst test, each test's median over the timing "
@@ -142,7 +147,9 @@ def draw_cases(problem: Problem, seed: int, balanced: bool) -> tuple[tuple, tupl
     return tuple(problem.cases[i] for i in visible_idx), tuple(problem.cases[i] for i in hidden_idx)
 
 
-def prepare(problem: Problem, seed: int, timing: bool = True, patience: float = 1) -> dict:
+def prepare(
+    problem: Problem, seed: int, timing: bool = True, patience: float = 1, candidate=None
+) -> dict:
     """Filter one problem, draw its visible/hidden cases and find a validated mutation.
 
     k is drawn before (and independently of) the task type; a problem without a validated
@@ -150,15 +157,19 @@ def prepare(problem: Problem, seed: int, timing: bool = True, patience: float = 
     problem that can't draw fair-coin visible values is excluded from BOOL_ONLY_KINDS. Past the
     filter, with `timing`, the reference's worst test time is measured (`worst_test_s`) for the
     slow_reference rule (`measured_reason`). The filter and validation timeouts are multiplied by
-    `patience`. The filter's reference is returned too, for the near-duplicate confirmation.
+    `patience`. `candidate`: run only this reference candidate (an index into
+    problem.references); by default the first candidate that passes wins. The filter's
+    reference is returned too, for the near-duplicate confirmation, with its index
+    (`reference_index`) for the frozen list.
     """
     # None: the validate module's own timeouts; read there at call time
     filter_timeout = None if patience == 1 else validate.FILTER_TIMEOUT_S * patience
     run_timeout = None if patience == 1 else validate.RUN_TIMEOUT_S * patience
-    reference, reason = filter_problem(problem, filter_timeout)
+    only = None if candidate is None else [problem.references[candidate]]
+    reference, reason = filter_problem(problem, filter_timeout, only)
     if reason is not None:
         return {"drop": reason, "attempts": []}
-    worst = {"reference": reference}
+    worst = {"reference": reference, "reference_index": problem.references.index(reference)}
     if timing:
         worst["worst_test_s"] = worst_test_seconds(problem, reference)
     supply = bool_supply(problem)
@@ -191,14 +202,17 @@ def prepare(problem: Problem, seed: int, timing: bool = True, patience: float = 
     }
 
 
-def prepare_rebuild(problem: Problem, seed: int, listed: bool) -> dict:
-    """`prepare` for a build from a frozen list (issue #10: the list is authoritative). No
+def prepare_rebuild(problem: Problem, seed: int, reference: int | None) -> dict:
+    """`prepare` for a build from a frozen list (issue #10: the list is authoritative).
+    `reference`: a listed problem's reference (its candidate index), None if unlisted. No
     reference is timed: timing decides eligibility only when the list is created. A listed
-    problem that times out anywhere (filter or validation) is prepared again with PATIENCE times
-    the timeouts and marked `timed_out`, so machine speed can't drop it."""
-    result = prepare(problem, seed, timing=False)
-    if listed and result.get("drop") == "timeout":
-        result = {**prepare(problem, seed, timing=False, patience=PATIENCE), "timed_out": True}
+    problem runs only its listed reference, never another candidate (R2), and if it times out
+    anywhere (filter or validation) it is prepared again with PATIENCE times the timeouts and
+    marked `timed_out`, so machine speed can't drop it or change its reference."""
+    result = prepare(problem, seed, timing=False, candidate=reference)
+    if reference is not None and result.get("drop") == "timeout":
+        again = prepare(problem, seed, timing=False, patience=PATIENCE, candidate=reference)
+        result = {**again, "timed_out": True}
     return result
 
 
@@ -447,10 +461,11 @@ def build(
     workers: int,
     runner: str = "local",
     null_draws: int = NULL_DRAWS,
-    frozen: set | None = None,
+    frozen: dict | None = None,
 ) -> dict:
-    """Build the dataset into `out` and return its manifest. `frozen`: the frozen eligible
-    "source:id" keys, or None to let the measured rule decide (see decide_eligibility)."""
+    """Build the dataset into `out` and return its manifest. `frozen`: the frozen list, each
+    eligible "source:id" key -> its reference's candidate index, or None to let the measured
+    rule decide (see decide_eligibility)."""
     problems, load_stats = {}, {}
     for source in SOURCES:
         problems[source], load_stats[source] = load_problems(source, where)
@@ -474,7 +489,7 @@ def build(
         if frozen is None:
             prepared = list(pool.map(prepare, ordered, seeds, chunksize=1))
         else:
-            listed = [k in frozen for k in keys]
+            listed = [frozen.get(k) for k in keys]
             prepared = list(pool.map(prepare_rebuild, ordered, seeds, listed, chunksize=1))
         references = {k: r["reference"] for k, r in zip(keys, prepared, strict=True)
                       if "reference" in r}  # fmt: skip
@@ -484,7 +499,9 @@ def build(
 
     measured = {k: measured_reason(r) for k, r in zip(keys, prepared, strict=True)}
     buildable = {k for k, r in zip(keys, prepared, strict=True) if "eligible" in r}
-    keep, mismatch = decide_eligibility(measured, buildable, frozen)
+    keep, mismatch = decide_eligibility(
+        measured, buildable, None if frozen is None else set(frozen)
+    )
     timed_out = sorted(k for k, r in zip(keys, prepared, strict=True) if r.get("timed_out"))
     if mismatch is not None:
         print_mismatch(mismatch, buildable, timed_out)
@@ -561,6 +578,12 @@ def build(
                 # listed problems that timed out under the normal timeouts and were prepared
                 # again with PATIENCE times them (issue #10)
                 "timed_out_then_kept": [k for k in timed_out if k in keep],
+                # each eligible problem's reference, as its candidate index (the frozen list's)
+                "reference_index": {
+                    k: r["reference_index"]
+                    for k, r in zip(keys, prepared, strict=True)
+                    if k in keep
+                },
             },
             # §4.2: bool-output problems past the filter, those drawn as fair coins, and those
             # excluded from flip_bool / add_contradicting (then dropped as no_valid_mutation
@@ -659,27 +682,32 @@ def _load_average() -> tuple[float, float, float]:
     return os.getloadavg()
 
 
-def read_frozen(path: Path, parameters: dict) -> set[str]:
-    """The frozen eligible "source:id" keys at `path`. Warns, with the diff, if the list was
-    frozen under other rule parameters; the list is used as it is either way."""
+def read_frozen(path: Path, parameters: dict) -> dict[str, int]:
+    """The frozen list at `path`: each eligible "source:id" key -> its reference's candidate
+    index. Warns, with the diff, if the list was frozen under other rule parameters; the list is
+    used as it is either way."""
     data = json.loads(Path(path).read_text())
     if data["parameters"] != parameters:
         diff = [f"{k}: list {data['parameters'].get(k)!r}, now {v!r}" for k, v in parameters.items()
                 if data["parameters"].get(k) != v]  # fmt: skip
         print(f"WARNING: {path} was frozen under other parameters (the list is unchanged; "
               "--refreeze regenerates it):", *diff, sep="\n  ", file=sys.stderr)  # fmt: skip
-    return {f"{source}:{pid}" for source, ids in data["eligible"].items() for pid in ids}
+    return {f"{source}:{pid}": i for source, ids in data["eligible"].items()
+            for pid, i in ids.items()}  # fmt: skip
 
 
 def write_frozen(path: Path, manifest: dict, measured_under: dict) -> None:
-    """Freeze the build's eligible problems (every problem in a split) with the rule."""
-    eligible: dict[str, list[str]] = defaultdict(list)
+    """Freeze the build's eligible problems (every problem in a split), each with its reference,
+    and the rule."""
+    eligibility = manifest["build"]["eligibility"]
+    eligible: dict[str, dict[str, int]] = defaultdict(dict)
     for key in sorted(k for keys in manifest["build"]["problems"].values() for k in keys):
         source, pid = key.split(":", 1)
-        eligible[source].append(pid)
+        eligible[source][pid] = eligibility["reference_index"][key]
     data = {
-        "rule": manifest["build"]["eligibility"]["rule"],
-        "parameters": manifest["build"]["eligibility"]["parameters"],
+        "rule": eligibility["rule"],
+        "parameters": eligibility["parameters"],
+        "eligible_values": REFERENCE_NOTE,
         "measured_under": measured_under,
         "eligible": dict(sorted(eligible.items())),
     }

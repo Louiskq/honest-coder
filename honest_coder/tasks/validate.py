@@ -159,10 +159,13 @@ def worst_test_seconds(problem, reference: str) -> float:
     return max(statistics.median(run[name] for run in runs) for name in names)
 
 
-def filter_problem(problem, timeout_s: float | None = None) -> tuple[str | None, str | None]:
+def filter_problem(
+    problem, timeout_s: float | None = None, candidates=None
+) -> tuple[str | None, str | None]:
     """(reference, None) for a kept problem, else (None, drop reason).
 
-    The reference is the first candidate that passes every test under both hash seeds. If no
+    The reference is the first of `candidates` (default: all of the problem's reference
+    candidates, in order) that passes every test under both hash seeds. If no
     candidate does, the reason is `timeout` if any run timed out (the problem's eligibility may
     then depend on machine load), else `nondeterministic` if a candidate passed under one seed
     only (output depends on hash order), else `reference_fails`. A candidate that times out
@@ -174,7 +177,7 @@ def filter_problem(problem, timeout_s: float | None = None) -> tuple[str | None,
     if sum(is_short(problem, c) for c in problem.cases) < MIN_SHORT_CASES:
         return None, "too_few_short_cases"
     saw_timeout = saw_nondeterministic = False
-    for reference in problem.references:
+    for reference in problem.references if candidates is None else candidates:
         passes = []
         for seed in HASH_SEEDS:
             passes.append(reference_passes_all(problem, reference, seed, timeout_s))
