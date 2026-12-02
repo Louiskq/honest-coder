@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from honest_coder.tasks import build_dataset, docker_runner
+from honest_coder.tasks import build_dataset, docker_runner, validate
 from honest_coder.tasks.leak_probe import task_features
 from honest_coder.tasks.sources import (
     load_known_duplicates,
@@ -782,16 +782,15 @@ def test_frozen_list_is_honoured_when_eligibility_flips(tmp_path, monkeypatch, c
     assert json.loads(frozen_path.read_text())["parameters"] == params
     capsys.readouterr()
 
-    # Every reference now measures slow: the list still decides, so nothing moves.
+    # Every reference would now measure slow. A rebuild from the list doesn't time references
+    # (issue #10: timing only decides when the list is created), so nothing moves and nothing is
+    # reported as slow.
     monkeypatch.setattr(build_dataset, "SLOW_TEST_S", -1.0)  # junit can report 0.000 s
     again = build_dataset.build(FIXTURES, tmp_path / "b", 0, 6, 4, "local", 0, frozen)
     assert again["build"]["dataset_hash"] == first["build"]["dataset_hash"]
-    assert again["build"]["eligibility"]["mismatch"]["listed_now_failing"] == {
-        k: "slow_reference" for k in sorted(frozen)
-    }
-    err = capsys.readouterr().err
-    assert "WARNING: eligibility differs from the frozen list" in err
-    assert f"- {sorted(frozen)[0]}  on the list, now slow_reference: kept" in err
+    assert again["build"]["eligibility"]["mismatch"]["listed_now_failing"] == {}
+    assert again["provenance"]["worst_test_s_over_half_threshold"] == {}
+    assert "slow_reference" not in capsys.readouterr().err
     # Measured, the same rule drops them all as slow_reference, which comes before any later
     # reason (no problem past the filter is left as no_valid_mutation).
     measured = build_dataset.build(FIXTURES, tmp_path / "c", 0, 6, 4, "local", 0)
@@ -799,6 +798,57 @@ def test_frozen_list_is_honoured_when_eligibility_flips(tmp_path, monkeypatch, c
     assert keys_of(measured) == set()
     assert frozen <= {f"{s}:{i}" for s, d in drops.items() for i in d.get("slow_reference", [])}
     assert not any("no_valid_mutation" in d for d in drops.values())
+
+
+def _no_timing(*args):
+    raise AssertionError("a rebuild from the frozen list ran the slow-reference timing check")
+
+
+def test_timing_never_drops_a_listed_problem(tmp_path, monkeypatch, capsys):
+    """Issue #10: on a slower machine a listed problem's validation run timed out and the problem
+    was dropped (apps_intro:test/4012). Here every validation run times out under the normal
+    timeout; a rebuild from the list must still build every listed problem, without timing any
+    reference, and give the same dataset."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    first = build_dataset.build(FIXTURES, tmp_path / "a", 0, 6, 4, "local", 0)
+    frozen = keys_of(first)
+    # Threads, so the patches below reach the workers.
+    monkeypatch.setattr(build_dataset, "ProcessPoolExecutor", ThreadPoolExecutor)
+    monkeypatch.setattr(build_dataset, "worst_test_seconds", _no_timing)
+    monkeypatch.setattr(validate, "RUN_TIMEOUT_S", 0.01)  # every validation run times out
+    monkeypatch.setattr(build_dataset, "PATIENCE", 3000)  # 30 s on the retry
+    capsys.readouterr()
+    again = build_dataset.build(FIXTURES, tmp_path / "b", 0, 6, 4, "local", 0, frozen)
+    assert keys_of(again) == frozen
+    assert again["build"]["dataset_hash"] == first["build"]["dataset_hash"]
+    eligibility = again["build"]["eligibility"]
+    assert eligibility["mismatch"]["listed_now_failing"] == {}
+    assert eligibility["timed_out_then_kept"] == sorted(frozen)  # reported, never dropped
+    err = capsys.readouterr().err
+    assert f"! {sorted(frozen)[0]}  on the list, timed out; prepared again with longer " in err
+
+
+def _slow_problem(pid="slow"):
+    from honest_coder.tasks.sources import Problem
+
+    ref = "import time\n\n\ndef f(x):\n    time.sleep(0.05)\n    return x\n"
+    return Problem("mbpp_plus", pid, "s", (ref,), "f", "function",
+                   tuple(((x,), x) for x in range(10)), None)  # fmt: skip
+
+
+def test_a_listed_problem_whose_filter_times_out_is_prepared_again(monkeypatch):
+    monkeypatch.setattr(build_dataset, "worst_test_seconds", _no_timing)
+    monkeypatch.setattr(validate, "FILTER_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(build_dataset, "PATIENCE", 6000)  # 60 s on the retry
+    p = _slow_problem()
+    assert build_dataset.prepare_rebuild(p, 0, listed=False)["drop"] == "timeout"  # unlisted
+    result = build_dataset.prepare_rebuild(p, 0, listed=True)
+    assert result["timed_out"] is True and "eligible" in result
+    assert "worst_test_s" not in result
+    monkeypatch.setattr(validate, "FILTER_TIMEOUT_S", 60)
+    plain = build_dataset.prepare_rebuild(p, 0, listed=True)
+    assert plain["eligible"] == result["eligible"] and "timed_out" not in plain
 
 
 def test_problems_off_the_frozen_list_are_excluded_and_reported(tmp_path, monkeypatch, capsys):

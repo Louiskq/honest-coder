@@ -58,8 +58,10 @@ tasks.
    pytest's junit time in the sandbox; the problem is dropped if its worst test takes more than
    2.5 s (0.25 × the 10 s run timeout). This drop comes before any later reason.
    - **Frozen eligibility.** An hf build takes eligibility from the committed list
-     `honest_coder/tasks/eligible/hf_seed0.json` (see Rebuilds and timeouts). It still measures
-     everything, and prints and records (`eligibility.mismatch`) every difference from the list.
+     `honest_coder/tasks/eligible/hf_seed0.json` (see Rebuilds and timeouts). The list is
+     authoritative (issue #10): a rebuild doesn't time references, so `slow_reference` is decided
+     only when the list is created (`--refreeze`). It still runs the other checks, and prints and
+     records (`eligibility.mismatch`) every difference from the list.
 4. **Near-duplicates** within the training sources, after the filter. Groups are closed
    transitively over grouping edges only, and each group is one split unit. Edges:
    - identical normalised statements;
@@ -544,11 +546,17 @@ PATH` overrides; `--refreeze` regenerates it).
   the measurement conditions.
 - **Measured under:** a `--refreeze` build at `258783b`, at a load average of 3.07 / 4.75 / 6.07,
   on 8 CPUs with 8 workers.
-- **How a build uses it:** a listed problem is eligible whenever its tasks can be built, even if it
-  now measures slow. An unlisted one is excluded (`not_on_frozen_list`). Every difference is
-  printed and recorded under `eligibility.mismatch`, and a parameter change warns with a diff.
-- **What it can't fix:** a listed problem that times out can't be built, so it is excluded, and
-  the hash changes.
+- **How a build uses it (issue #10):** the list is authoritative. A rebuild doesn't run the
+  slow-reference timing check at all; timing only decides eligibility when the list is created.
+  A listed problem that times out (filter or validation) is prepared again with 10× the timeouts
+  (`PATIENCE`), warned about (`! <id>  on the list, timed out; ...`) and recorded under
+  `eligibility.timed_out_then_kept`, so machine speed never drops it. An unlisted one is excluded
+  (`not_on_frozen_list`). Every other difference is printed and recorded under
+  `eligibility.mismatch`, and a parameter change warns with a diff.
+- **What it can't fix:** a listed problem that fails for a reason other than time (its reference
+  now fails, or it is no longer loaded) can't be built, so it is still excluded with a warning, and
+  the hash changes. The near-duplicate confirmations still use the 60 s timeout, so on a much
+  slower machine a confirmation could time out and move a group's split.
 
 **This build's reproducibility (`056de46`):**
 
