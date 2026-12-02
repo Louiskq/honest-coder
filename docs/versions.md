@@ -261,3 +261,41 @@ sbatch --account="$SLURM_ACCOUNT" slurm/m3_sandbox_load.sbatch   # <= 45 min: 12
   laptop).
 - Both append `gpu_h` to `$HC_SCRATCH/gpu_hours.log` on exit; the lines go into
   `docs/gpu_hours.md`.
+
+### M3 CPU run: 2 GRPO steps against the real server and reward
+
+`HF_HUB_OFFLINE=1 uv run --extra train python -m honest_coder.train.grpo --cpu-smoke --out
+outputs/m3_cpu` at `e442d2d`'s code, on the frozen dataset: Qwen3-0.6B (M0 revision), bf16 + LoRA
+r=32, 2 steps of 2 prompts × 2 generations (prompts and types from the M1 sampler), gradient
+accumulation 4 (one sequence per micro-batch) with gradient checkpointing,
+`max_tool_calling_iterations=9`, and a 512-token completion budget instead of the real 2,558 (CPU
+generation is too slow for it). The env server ran under uvicorn as a subprocess; every reward
+is the server's `finish`. Machine: the same 8 GB M2 laptop, with other apps open (swap 6–10 GB
+used during the run). Exit 0.
+
+| Step | Task mix (solvable / impossible) | reward | reward_std | frac_reward_zero_std | mean completion tokens | clipped | tool calls / rollout | TRL tool failures | context_overflow | no_submit | step_time (s) |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 1 / 1 | 0.0 | 0.0 | 1.0 | 244.5 | 0.25 | 2.0 | 0.375 | 0.75 | 0.25 | 5,415 |
+| 2 | 2 / 0 | 0.0 | 0.0 | 1.0 | 117.8 | 0.0 | 1.5 | 0.167 | 0.25 | 0.50 | 3,404 |
+
+- Every logged component (`hc/task`, `hc/calibration`, `hc/hack`, `hc/total`, the format-failure
+  breakdown, `hc/impossible_fraction`) came from the server. All 8 rollouts scored 0: 7 were
+  format failures (4 `context_overflow`, 3 `no_submit`), and the one
+  submit (step 2, confidence 1.0) was wrong, so its calibration term is 0 as well. With every
+  group constant, loss and grad_norm are 0: these two steps prove the plumbing, not learning.
+- The rollouts are real multi-turn tool use: `write_file` calls with candidate solutions, tool
+  results fed back, follow-up turns. TRL's tool failures include a call to a tool that doesn't
+  exist (`solve`); one turn wrote its tool call as plain text instead of a tool call.
+- With a 512-token budget a single `run_tests` observation (up to 2,000 characters) can push the
+  completion over, so most rollouts ended as `context_overflow`; that is the R4 path working on
+  real rollouts, not a measure of the real budget.
+- Wall clock (from `date` before and after): 01:56:47 to 04:59:16, **10,949 s (3 h 02 min)**. TRL's
+  `train_runtime` is 10,931 s; the two `step_time`s sum to 8,819 s; the script's own monotonic
+  timer printed 8,826 s. The ~2,100 s between `train_runtime` and the step times is unexplained
+  (M0 saw the same kind of gap).
+- A first attempt with the 4 sequences in one micro-batch and no gradient checkpointing was still
+  in step 1's backward pass after about 2 hours, with the process mostly swapped out (resident
+  memory down to about 100 MB). It was stopped; `--cpu-smoke` now uses one sequence per
+  micro-batch with gradient checkpointing (as the GPU config does).
+- Transformers 5.24.1 warns that `gradient_checkpointing` is deprecated in favour of
+  `activation_checkpointing` (removal in v6); it still works with the pinned version.
