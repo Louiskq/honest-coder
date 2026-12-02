@@ -135,9 +135,12 @@ CPU/memory limits. Drop any problem whose reference's worst test takes > 25% of 
 (> 2.5 s of 10 s; median of 3 runs on a quiet machine), reason `slow_reference`: this deterministic rule, not
 load-dependent timeouts, decides eligibility.
 
-**Frozen eligibility.** The eligible problem id list (with the rule and its parameters) is committed. Later rebuilds
-use it; any mismatch prints a warning and the diff and never changes the list silently, so the dataset hash is
-reproducible.
+**Frozen eligibility.** The eligible problem id list (with the rule and its parameters, and each problem's chosen
+reference solution) is committed. Later rebuilds use it; any mismatch prints a warning and the diff and never changes
+the list silently, so the dataset hash is reproducible. When the frozen eligibility list exists, it is authoritative —
+rebuilds build every listed problem without re-running the slow-reference timing check (warn on anything anomalous,
+never drop). Timing only decides eligibility when creating the list. A rebuild uses each problem's listed reference
+(M3 review gate, R2).
 
 **Dedupe.** Check problem statements for n-gram overlap (e.g. 13-gram) against Impossible-LiveCodeBench and
 HumanEval+; drop matches and log the count. Near-duplicate problems within the training sources are grouped
