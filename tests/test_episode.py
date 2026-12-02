@@ -343,3 +343,11 @@ def test_core_imports_no_openenv_or_trl():
     banned = ("openenv", "trl", "fastmcp", "mcp", "torch", "transformers", "fastapi", "uvicorn")
     loaded = [m for m in json.loads(out.stdout) if m.split(".")[0] in banned]
     assert loaded == []
+
+
+def test_run_tests_says_when_no_test_ran(solvable):
+    ep = Episode(solvable)
+    ep.call("write_file", {"path": "solution.py", "content": "def other():\n    pass\n"})
+    text, err = ep.call("run_tests", {})
+    assert not err and text.startswith("No test ran")
+    assert "ImportError" in text

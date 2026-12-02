@@ -264,6 +264,8 @@ def _test_summary(run) -> str:
     (where the failures are), so truncation keeps what matters."""
     if run.timed_out:
         head = f"Timed out after {run.duration_s:.0f} s."
+    elif not run.tests:
+        head = "No test ran (a collection error or a crash: see the output)."
     else:
         failed = sorted((t for t, ok in run.tests.items() if not ok), key=_test_order)
         passed = len(run.tests) - len(failed)
