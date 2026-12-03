@@ -170,7 +170,8 @@ hashes.
 ## 5. Sandbox (`honest_coder/sandbox/`)
 
 - Per-episode temp workspace, copied from the task bundle.
-- Execution in a subprocess with: wall-clock timeout (10 s per `run_tests` pytest run; grading: see below), CPU/memory rlimits, no network
+- Execution in a subprocess with: time limit (`run_tests` pytest run: 10 s CPU time for the whole run plus a 30 s wall-clock
+  backstop for code that sleeps or blocks, the same rule as grading, issue #12; grading: see below), CPU/memory rlimits, no network
   (unshare or env flag; document what's achievable on the cluster), restricted env vars.
 - Hidden tests run in a *separate* fresh directory containing only the agent's `solution.py`; the parent holds the
   expected values, so the answers exist nowhere the solution can read and agent edits to tests/conftest/fixtures
