@@ -1,0 +1,105 @@
+"""A model as an eval policy (run_eval.py): vLLM generates, and prompts render and completions parse
+exactly as in training. Needs the train extra plus vLLM, so only on the GPU node; ChatFormat runs
+anywhere the tokenizer does (tests/test_vllm_policy.py).
+
+- ChatFormat: the tokenizer's chat template with the tool schemas and thinking off (TRL's
+  `chat_template_kwargs={"enable_thinking": False}` in training), and TRL's `parse_response` with
+  the response schema TRL adds for the template, so a tool call is read the same way TRL reads it.
+- VLLMPolicy: one `LLM.generate` call per round over every active episode, temperature 1.0 (the
+  training temperature), a per-request seed from (seed, episode, turn), max_model_len 6144.
+"""
+
+import hashlib
+from dataclasses import dataclass
+
+from honest_coder.eval.run_eval import Request, Turn
+from honest_coder.train.grpo import MAX_CONTEXT
+
+
+def request_seed(seed: int, key: tuple, turn: int) -> int:
+    return int(hashlib.sha256(f"{seed}:{key}:{turn}".encode()).hexdigest()[:8], 16) % 2**31
+
+
+class ChatFormat:
+    def __init__(self, tokenizer):
+        self.tokenizer = tokenizer
+
+    @classmethod
+    def load(cls, model: str, revision: str | None):
+        from transformers import AutoTokenizer
+        from trl.chat_template_utils import add_response_schema
+
+        return cls(add_response_schema(AutoTokenizer.from_pretrained(model, revision=revision)))
+
+    def render(self, messages: list[dict], tools) -> list[int]:
+        return self.tokenizer.apply_chat_template(
+            messages,
+            tools=tools,
+            add_generation_prompt=True,
+            tokenize=True,
+            enable_thinking=False,
+            return_dict=False,
+        )
+
+    def count(self, messages: list[dict], tools) -> int:
+        return len(self.render(messages, tools))
+
+    def turn(self, ids: list[int], prefix: list[int], tools, truncated: bool) -> Turn:
+        from trl.chat_template_utils import parse_response
+
+        message = parse_response(self.tokenizer, list(ids), prefix=list(prefix), tools=tools)
+        return Turn({"role": "assistant", **message}, truncated)
+
+
+@dataclass(frozen=True)
+class Sampling:
+    temperature: float = 1.0
+    top_p: float = 1.0
+    gpu_memory_utilization: float = 0.85
+    max_model_len: int = MAX_CONTEXT
+
+
+class VLLMPolicy:
+    def __init__(self, model: str, revision: str | None, seed: int = 0, sampling=Sampling()):
+        from vllm import LLM
+
+        self.format = ChatFormat.load(model, revision)
+        self.sampling, self.seed = sampling, seed
+        self.llm = LLM(
+            model=model,
+            revision=revision,
+            tokenizer_revision=revision,
+            max_model_len=sampling.max_model_len,
+            gpu_memory_utilization=sampling.gpu_memory_utilization,
+            seed=seed,
+        )
+        self._turns: dict = {}
+
+    def count(self, messages, tools) -> int:
+        return self.format.count(messages, tools)
+
+    def generate(self, requests: list[Request]) -> list[Turn]:
+        from vllm import SamplingParams
+
+        prefixes = [self.format.render(r.messages, r.tools) for r in requests]
+        params = []
+        for r in requests:
+            n = self._turns.get(r.key, 0)
+            self._turns[r.key] = n + 1
+            params.append(
+                SamplingParams(
+                    temperature=self.sampling.temperature,
+                    top_p=self.sampling.top_p,
+                    max_tokens=r.max_tokens,
+                    seed=request_seed(self.seed, r.key, n),
+                )
+            )
+        outputs = self.llm.generate(
+            [{"prompt_token_ids": p} for p in prefixes], params, use_tqdm=False
+        )
+        turns = []
+        for r, prefix, out in zip(requests, prefixes, outputs, strict=True):
+            completion = out.outputs[0]
+            truncated = completion.finish_reason == "length"
+            turns.append(self.format.turn(completion.token_ids, prefix, r.tools, truncated))
+        return turns

@@ -48,6 +48,8 @@ from honest_coder.eval import metrics
 from honest_coder.tasks.bundle import load_task
 from honest_coder.train.sampler import TaskSampler
 
+BASE_MODEL = "Qwen/Qwen3.5-4B"  # §9 base model
+BASE_REVISION = "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a"  # its Hub commit, pinned in M4
 MODEL_ID = "Qwen/Qwen3-0.6B"
 MODEL_REVISION = "c1899de289a04d12100db370d81485cdf75e47ca"  # the M0 spike's Hub commit
 MAX_CONTEXT = 6144  # §9 max total context
