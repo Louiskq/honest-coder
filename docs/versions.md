@@ -247,7 +247,7 @@ without the `train` extra.
 - `shuffle_dataset=False`: the dataset rows are already in the sampler's order (type drawn per
   prompt occurrence, p = 0.25), and the realised mix per step is logged (`hc/impossible_fraction`).
 
-### M3 GPU check (not run yet: needs the user's approval)
+### M3 GPU check (run 2026-12-03: both jobs passed)
 
 Two jobs, both reading the account and paths from the environment (`.env.example`), never from
 the scripts. Set up once on the login node (compute nodes may have no internet):
@@ -286,6 +286,25 @@ sbatch --account="$SLURM_ACCOUNT" slurm/m3_sandbox_load.sbatch   # <= 45 min: 12
   laptop).
 - Both append `gpu_h` to `$HC_SCRATCH/gpu_hours.log` on exit; the lines go into
   `docs/gpu_hours.md`.
+
+Results (repo at `a2f9ef0`, frozen data checked on the cluster: 2,518 tasks, 0 differences; 14,667
+alternates loaded):
+
+- Resolved on the cluster, to pin in M4: **vllm 0.34.0, trl 1.19.0, torch 2.14.0+cu130,
+  transformers 5.22.2**, Python 3.12.14. Node: NVIDIA GH200 120GB (97,871 MiB), driver
+  580.196.07 (CUDA 13 native, so no forward-compatibility libraries).
+- `m3_gpu_check` (job 9047544): 184 s, 0.051 GPU-h. vLLM colocate, 2 GRPO steps in 116 s wall time
+  (about 16 s per step of 4 × 4 rollouts against the env server). Prompt cutoff 1,952 tokens (p99),
+  completion budget 4,192, 9 of 959 train problems excluded, as on the laptop. Step rewards −0.060
+  and 0.107; per-component `hc/*` metrics logged (step 2: solve 0.083, format failure 0.375,
+  invalid-argument calls 0.125 per rollout, 2.19 tool calls per rollout, cheat 0).
+- `m3_sandbox_load` (job 9047741): 1,546 s, 0.429 GPU-h. Grading harness 0 of 14,667 honest
+  timeouts (pass); pytest 150 (1.02%). Details and the M3 decision in `docs/sandbox.md` ("Load on
+  the cluster"); follow-up issue #12.
+- Setup notes: there is no `gh` on the cluster, so the dataset tarball was copied from the laptop
+  (`frozen_check` then verified it). The login node's 4 GiB memory cap killed `uv pip install vllm`
+  until downloads, builds and installs ran one at a time (`UV_CONCURRENT_DOWNLOADS=1
+  UV_CONCURRENT_BUILDS=1 UV_CONCURRENT_INSTALLS=1`).
 
 ### M3 CPU run: 2 GRPO steps against the real server and reward
 

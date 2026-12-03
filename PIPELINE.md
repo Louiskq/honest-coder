@@ -6,7 +6,7 @@ Single source of truth for where this project is. Maintained by /pipeline; safe 
 - Phase: 4–5 — Milestone loop
 - Milestone: 3 (Environment, reward, scripted agents, CPU training path)
 - Next action: cluster-checks gate (M3 acceptance: GPU colocate check + 128-concurrent load check); then gh pr ready, merge gate
-- Waiting on gate: cluster checks (M3)
+- Waiting on gate: merge (M3)
 - Rough spec commit: 750d01a
 - Approved spec commit: 17ded03
 
@@ -142,3 +142,7 @@ Single source of truth for where this project is. Maintained by /pipeline; safe 
 - 2026-12-02 — D4 change ddcb3ba: p99 cutoff 1,952 tokens (Qwen3-0.6B), budget 4,192, 9/959 train problems excluded (8 apps_call, 1 apps_intro). Report .pipeline/m3-fix3.md. Verified: 38 pass, lint, frozen_check 0 differences, smoke exit 0, scan clean. Pushed. Waiting on rationale D2–D4.
 - 2026-12-02 — Rationale D2–D4 received. DECISIONS.md M3 section appended. PR description drafted (.pipeline/m3-pr-description.md). Calibrate run 46994888317 started (workflow_dispatch).
 - 2026-12-03 — Calibrate run 46994888317 green (1,743 passed, 8 skipped train-extra; calibration unchanged from M2). PR description approved; PR #11 body set. Notes for next build updated. Records commit.
+- 2026-12-03 — Cluster-checks gate: user chose both jobs now, then merge (up to 0.95 GPU-h). Repo a2f9ef0 + frozen data copied to cluster scratch; login-node setup (venv + vLLM, model, alternates) running.
+- 2026-12-03 — Cluster setup done (vllm 0.34.0, trl 1.19.0, torch 2.14.0+cu130, transformers 5.22.2; frozen_check on cluster 0 differences; alternates 14,667). Submit gate: user chose GPU check first, load check only if it passes. SSH master dropped during the sbatch: submission unconfirmed; waiting for user to re-auth.
+- 2026-12-03 — Re-authed; not queued before. GPU check submitted as job 9047544.
+- 2026-12-03 — GPU check 9047544 passed (0.051 GPU-h). Load check 9047741: harness 0/14,667 timeouts, pytest 150 (1.02%), 0.429 GPU-h. Load-check gate: user chose "pass; fix run_tests in M4" → issue #12. Evidence docs + DECISIONS updated.
