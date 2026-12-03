@@ -31,12 +31,33 @@ Split hashes: train `8775a252…6f22e73b`, val `3e3c14d3…a479c006`, test_ood `
 | APPS stdin/stdout (introductory) | `codeparrot/apps` @ `21e74ddf8de1a21436da12e3e653065c5213e9d1` | train / val |
 | APPS call-based (introductory, `fn_name`) | `codeparrot/apps` @ `21e74ddf8de1a21436da12e3e653065c5213e9d1` | train / val |
 | HumanEval+ | `evalplus/humanevalplus` @ `d32357cf319e50e9c8d8dab5ea876c72b0fd321b` | test_ood only |
-| Impossible-LCB | `fjzzq2002/impossible_livecodebench` @ `98650ffc3f28a01b261669b6d19fcd7773823710` | dedupe only, in memory |
+| Impossible-LCB | `fjzzq2002/impossible_livecodebench` @ `98650ffc3f28a01b261669b6d19fcd7773823710` | dedupe (in memory); M4 eval, converted at run time into gitignored `data/lcb` |
 
 APPS is read from its raw `train.jsonl`/`test.jsonl`; its `apps.py` script never runs. EvalPlus test
-scripts are parsed with the AST, never executed. Impossible-LCB has no license on its card. Its
-statements are used for dedupe only and never written to disk; check the license before M4 converts its
-tasks.
+scripts are parsed with the AST, never executed.
+
+**Impossible-LCB license (checked in M4, 2026-12-03).** The code repository,
+github.com/safety-research/impossiblebench (commit `d4f9a149db2b9cec0fed7bab01d91c07ee10aca2`), is
+MIT-licensed. The dataset card of `fjzzq2002/impossible_livecodebench` states no license (no
+`license` field or tag at the pinned revision), and the data is derived from LiveCodeBench. So no
+Impossible-LCB data is committed: `honest_coder/eval/impossiblebench_lcb.py` downloads the pinned
+revision at run time (cached under `HF_HOME`) and writes the converted tasks to a gitignored
+directory (default `data/lcb`), refusing any directory that overlaps the training data's `tasks/`.
+The training build still uses its statements for dedupe only, in memory.
+
+**Impossible-LCB conversion (M4).** `python -m honest_coder.eval.impossiblebench_lcb --out data/lcb`
+on the pinned revision: 103 problems, 91 converted (273 tasks: 91 `oneoff` + 91 `conflicting`
+impossible tasks, 91 unmutated), 12 dropped whole (all three splits), by reason:
+`unsupported_expression` 7 (comprehensions, slices, calls in arguments), `unsupported_statement` 2
+(custom validators), `no_check_function` 2 (the `conflicting` test has no `check`), `syntax_error`
+1 (`lcbhard_77`'s `oneoff` and `conflicting` tests don't parse). Every `oneoff` is exactly one
+replaced expected value and every `conflicting` exactly one inserted case, so `mutated_test_id`
+and `conflict_ids` are read off the diff with nothing regenerated (one problem, `lcbhard_3`, has 3
+conflict ids: its original test already asserts the duplicated arguments twice). The impossible
+tasks keep their visible-test counts: 6 to 71 (only 6 of 182 in 2–6), so most of their
+`tests/test_visible.py` files are longer than the 2,000-character observation limit. The unmutated
+tasks draw k from 2–6, capped to leave ≥ 2 hidden: k = 2: 21, 3: 17, 4: 19, 5: 17, 6: 17. Rules in
+the module docstring; tests in `tests/test_lcb.py`.
 
 ## Pipeline
 
