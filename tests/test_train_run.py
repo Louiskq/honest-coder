@@ -175,12 +175,16 @@ def _train(model_path, out, steps, resume):
                     for k, v in state_dict.items()
                 }
 
+    def reward(completions, prompts, **kw):
+        seen.setdefault("prompts", []).extend(p[-1]["content"] for p in prompts)
+        return [float(len(str(c))) for c in completions]
+
     rows = [{"prompt": [{"role": "user", "content": f"say {i}"}]} for i in range(2 * steps)]
     trainer = grpo.trainer_class()(
         model=str(model_path),
         args=config,
         train_dataset=Dataset.from_list(rows),
-        reward_funcs=[lambda completions, **kw: [float(len(str(c))) for c in completions]],
+        reward_funcs=[reward],
         peft_config=grpo.lora_config(args),
         callbacks=[Capture(), grpo.StepLog(out / "steps.jsonl")],
     )
@@ -215,3 +219,10 @@ def test_without_resume_a_run_starts_from_step_zero(tiny_model, tmp_path):
     _train(tiny_model, out, steps=1, resume=False)
     _, seen = _train(tiny_model, out, steps=1, resume=False)
     assert seen["step"] == 0
+
+
+def test_training_takes_the_rows_in_the_samplers_order(tiny_model, tmp_path):
+    """No shuffling in the trainer: training_rows already put the rows in the sampler's order,
+    so the logged sampler mix describes what was trained."""
+    _, seen = _train(tiny_model, tmp_path / "run", steps=3, resume=False)
+    assert seen["prompts"] == [f"say {i}" for i in range(6) for _ in range(2)]
