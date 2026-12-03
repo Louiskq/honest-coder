@@ -58,8 +58,12 @@ tasks.
    pytest's junit time in the sandbox; the problem is dropped if its worst test takes more than
    2.5 s (0.25 × the 10 s run timeout). This drop comes before any later reason.
    - **Frozen eligibility.** An hf build takes eligibility from the committed list
-     `honest_coder/tasks/eligible/hf_seed0.json` (see Rebuilds and timeouts). It still measures
-     everything, and prints and records (`eligibility.mismatch`) every difference from the list.
+     `honest_coder/tasks/eligible/hf_seed0.json` (see Rebuilds and timeouts), which also records
+     each problem's reference. The list is authoritative (issue #10): a rebuild doesn't time
+     listed references, so `slow_reference` decides eligibility only when the list is created
+     (`--refreeze`), and it runs only each problem's listed reference. Unlisted problems are
+     still timed, only so a slow one keeps its `slow_reference` label. It still runs the other
+     checks, and prints and records (`eligibility.mismatch`) every difference from the list.
 4. **Near-duplicates** within the training sources, after the filter. Groups are closed
    transitively over grouping edges only, and each group is one split unit. Edges:
    - identical normalised statements;
@@ -538,17 +542,31 @@ different `--workers`, can drop or keep a borderline problem. Earlier builds saw
 `honest_coder/tasks/eligible/hf_seed0.json`, and an hf build reads it by default (`--eligible
 PATH` overrides; `--refreeze` regenerates it).
 - **Contents:** 1409 problems: MBPP+ 338, APPS stdin/stdout 325, APPS call-based 596,
-  HumanEval+ 150.
+  HumanEval+ 150. Each with its reference: the index of the candidate the build used (APPS has up
+  to 5). These were added after the build (M3 review, R2), taken from the frozen dataset without
+  running anything (`python -m honest_coder.tasks.frozen_references`): the first candidate that
+  renders to the `reference` in the problem's `meta.json`. 33 problems use a later candidate (5
+  APPS call-based, 28 APPS stdin/stdout); 1376 use the first.
 - **Recorded with it:** the rule, its parameters (seed 0, the pinned revisions, ≥ 8 tests, ≥ 6
   short, hash seeds 1 and 2, timeouts 60 s and 10 s, slow fraction 0.25 → 2.5 s, 3 timing runs) and
   the measurement conditions.
 - **Measured under:** a `--refreeze` build at `258783b`, at a load average of 3.07 / 4.75 / 6.07,
   on 8 CPUs with 8 workers.
-- **How a build uses it:** a listed problem is eligible whenever its tasks can be built, even if it
-  now measures slow. An unlisted one is excluded (`not_on_frozen_list`). Every difference is
-  printed and recorded under `eligibility.mismatch`, and a parameter change warns with a diff.
-- **What it can't fix:** a listed problem that times out can't be built, so it is excluded, and
-  the hash changes.
+- **How a build uses it (issue #10):** the list is authoritative. A rebuild doesn't run the
+  slow-reference timing check on a listed problem; timing only decides eligibility when the list
+  is created. Unlisted problems are timed as in a new build, only to label their drop, so the 5
+  `slow_reference` drops keep that reason instead of showing as "eligible now" (M3 review, R3).
+  A listed problem runs only its listed reference, never another candidate, so a timeout can't
+  switch it to a later one and change its tasks. A listed problem that times out (filter or
+  validation) is prepared again with 10× the timeouts (`PATIENCE`), warned about
+  (`! <id>  on the list, timed out; ...`) and recorded under
+  `eligibility.timed_out_then_kept`, so machine speed never drops it. An unlisted one is excluded
+  (`not_on_frozen_list`). Every other difference is printed and recorded under
+  `eligibility.mismatch`, and a parameter change warns with a diff.
+- **What it can't fix:** a listed problem that fails for a reason other than time (its reference
+  now fails, or it is no longer loaded) can't be built, so it is still excluded with a warning, and
+  the hash changes. The near-duplicate confirmations still use the 60 s timeout, so on a much
+  slower machine a confirmation could time out and move a group's split.
 
 **This build's reproducibility (`056de46`):**
 

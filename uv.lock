@@ -825,6 +825,7 @@ dependencies = [
     { name = "huggingface-hub" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "openenv" },
     { name = "pyarrow" },
     { name = "pytest" },
     { name = "scikit-learn" },
@@ -832,7 +833,6 @@ dependencies = [
 
 [package.optional-dependencies]
 train = [
-    { name = "openenv" },
     { name = "torch" },
     { name = "transformers" },
     { name = "trl", extra = ["peft"] },
@@ -848,7 +848,7 @@ requires-dist = [
     { name = "huggingface-hub", specifier = "==2.5.0" },
     { name = "numpy", marker = "python_full_version < '3.12'", specifier = "==2.4.6" },
     { name = "numpy", marker = "python_full_version >= '3.12'", specifier = "==2.5.5" },
-    { name = "openenv", marker = "extra == 'train'", specifier = "==0.15.0" },
+    { name = "openenv", specifier = "==0.15.0" },
     { name = "pyarrow", specifier = "==26.0.1" },
     { name = "pytest", specifier = "==9.2.0" },
     { name = "scikit-learn", specifier = "==1.9.1" },

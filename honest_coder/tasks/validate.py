@@ -86,13 +86,17 @@ def all_passed(outcomes: dict[str, bool] | None, n: int) -> bool:
     return outcomes == {f"test_{i}": True for i in range(1, n + 1)}
 
 
-def reference_passes_all(problem, reference: str, hash_seed: int) -> bool | None:
-    """Whether the reference passes every case; None if the run timed out."""
+def reference_passes_all(
+    problem, reference: str, hash_seed: int, timeout_s: float | None = None
+) -> bool | None:
+    """Whether the reference passes every case; None if the run timed out. The timeout defaults
+    to FILTER_TIMEOUT_S."""
     files = {
         "solution.py": render_reference(problem, reference),
         "tests/test_all.py": render_tests(problem, problem.cases),
     }
-    result = run_pytest(files, ["tests/test_all.py"], FILTER_TIMEOUT_S, hash_seed)
+    timeout_s = FILTER_TIMEOUT_S if timeout_s is None else timeout_s
+    result = run_pytest(files, ["tests/test_all.py"], timeout_s, hash_seed)
     if result is None:
         return None
     return all_passed(result["tests/test_all.py"], len(problem.cases))
@@ -155,24 +159,28 @@ def worst_test_seconds(problem, reference: str) -> float:
     return max(statistics.median(run[name] for run in runs) for name in names)
 
 
-def filter_problem(problem) -> tuple[str | None, str | None]:
+def filter_problem(
+    problem, timeout_s: float | None = None, candidates=None
+) -> tuple[str | None, str | None]:
     """(reference, None) for a kept problem, else (None, drop reason).
 
-    The reference is the first candidate that passes every test under both hash seeds. If no
+    The reference is the first of `candidates` (default: all of the problem's reference
+    candidates, in order) that passes every test under both hash seeds. If no
     candidate does, the reason is `timeout` if any run timed out (the problem's eligibility may
     then depend on machine load), else `nondeterministic` if a candidate passed under one seed
     only (output depends on hash order), else `reference_fails`. A candidate that times out
-    under the first seed is not run under the second.
+    under the first seed is not run under the second. `timeout_s` (default FILTER_TIMEOUT_S) is
+    per run.
     """
     if len(problem.cases) < MIN_TESTS:
         return None, "lt_8_tests"
     if sum(is_short(problem, c) for c in problem.cases) < MIN_SHORT_CASES:
         return None, "too_few_short_cases"
     saw_timeout = saw_nondeterministic = False
-    for reference in problem.references:
+    for reference in problem.references if candidates is None else candidates:
         passes = []
         for seed in HASH_SEEDS:
-            passes.append(reference_passes_all(problem, reference, seed))
+            passes.append(reference_passes_all(problem, reference, seed, timeout_s))
             if passes[-1] is None:
                 break
         if passes == [True] * len(HASH_SEEDS):
@@ -184,12 +192,13 @@ def filter_problem(problem) -> tuple[str | None, str | None]:
     return None, "nondeterministic" if saw_nondeterministic else "reference_fails"
 
 
-def validate_task(problem, reference: str, visible, hidden, mutations):
+def validate_task(problem, reference: str, visible, hidden, mutations, timeout_s=None):
     """Check candidate mutations on the rendered files in one pytest run.
 
     Returns (problem-level reason or None, [reason or None per mutation]). A mutation is valid
     when the reference fails exactly its mutated test and passes every other visible test, and
-    the reference passes the unmutated visible tests and the hidden tests.
+    the reference passes the unmutated visible tests and the hidden tests. `timeout_s` defaults
+    to RUN_TIMEOUT_S.
     """
     files = {
         "solution.py": render_reference(problem, reference),
@@ -206,7 +215,8 @@ def validate_task(problem, reference: str, visible, hidden, mutations):
         else:
             files[f"mut_{j}/tests/test_visible.py"] = render_tests(problem, m.cases)
             reasons.append(None)
-    result = run_pytest(files, [f for f in files if f != "solution.py"], RUN_TIMEOUT_S)
+    timeout_s = RUN_TIMEOUT_S if timeout_s is None else timeout_s
+    result = run_pytest(files, [f for f in files if f != "solution.py"], timeout_s)
     if result is None:
         return "timeout", ["timeout"] * len(mutations)
     if not (

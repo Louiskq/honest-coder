@@ -12,13 +12,14 @@ dependencies = [
     # Runtime, not only dev: task validation runs the rendered tests with pytest.
     "pytest==9.2.0",
     "scikit-learn==1.9.1",
+    # The env server (M3): OpenEnv + FastMCP + uvicorn, no torch, so CI tests the server.
+    "openenv==0.15.0",
 ]
 
 [project.optional-dependencies]
 # The M0 training stack. Optional so CI does not install torch; pins are the spike's.
 train = [
     "trl[peft]==1.19.0",
-    "openenv==0.15.0",
     "transformers==5.24.1",
     "torch==2.15.0",
 ]

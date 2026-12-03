@@ -146,12 +146,12 @@ child processes rather than guessing from the platform.
 
 | Mechanism | macOS (dev) | Linux CI (GitHub, x86_64) | Linux arm64 Docker (local) | Isambard-AI compute (aarch64) |
 |---|---|---|---|---|
-| Wall-clock timeout + killpg | yes (tested) | tests run in CI; unverified until the first run | not measured | pending (M3 GPU job) |
-| `RLIMIT_CPU`, `RLIMIT_FSIZE` | yes (tested); the CPU hard limit's SIGKILL is not enforced (the 30 s backstop ends a run that ignores SIGXCPU) | tests run in CI; unverified until the first run | not measured | pending (M3 GPU job) |
-| `RLIMIT_AS` memory | **no**: `setrlimit` raises (probe: `unsettable`) | expected; `test_memory_limit_is_enforced_on_linux` fails if not (unverified until the first CI run) | not measured | pending (M3 GPU job) |
-| Audit hook (network, spawn, kill; rule 2b) | yes (tested) | tests run in CI; unverified until the first run | not measured | pure Python, expected yes |
-| Network namespace (unprivileged userns) | n/a | CI runs `sysctl kernel.apparmor_restrict_unprivileged_userns=0` first and sets `HC_REQUIRE_NETNS=1`; **unverified until the first CI run** | not measured (Docker needs `--security-opt seccomp=unconfined`) | pending (M3 GPU job) |
-| Restricted env | yes (tested) | tests run in CI; unverified until the first run | not measured | pending (M3 GPU job) |
+| Wall-clock timeout + killpg | yes (tested) | tests run in CI; unverified until the first run | not measured | exercised by the load check (job 9047741): 0 harness timeouts in 14,667 runs; kill not separately tested |
+| `RLIMIT_CPU`, `RLIMIT_FSIZE` | yes (tested); the CPU hard limit's SIGKILL is not enforced (the 30 s backstop ends a run that ignores SIGXCPU) | tests run in CI; unverified until the first run | not measured | in use in every grading run of the load check; the hard-limit SIGKILL not separately tested |
+| `RLIMIT_AS` memory | **no**: `setrlimit` raises (probe: `unsettable`) | expected; `test_memory_limit_is_enforced_on_linux` fails if not (unverified until the first CI run) | not measured | **yes** (probe: `enforced`) |
+| Audit hook (network, spawn, kill; rule 2b) | yes (tested) | tests run in CI; unverified until the first run | not measured | pure Python; active in the load check, 0 events on 14,667 honest alternates |
+| Network namespace (unprivileged userns) | n/a | CI runs `sysctl kernel.apparmor_restrict_unprivileged_userns=0` first and sets `HC_REQUIRE_NETNS=1`; **unverified until the first CI run** | not measured (Docker needs `--security-opt seccomp=unconfined`) | **yes** (probe: `isolated`; `user.max_user_namespaces` 487591) |
+| Restricted env | yes (tested) | tests run in CI; unverified until the first run | not measured | in use in the load check; not separately tested |
 
 The macOS column is from the probe and the test suite on an M-series Mac with Python 3.12.12:
 
@@ -161,14 +161,33 @@ The macOS column is from the probe and the test suite on an M-series Mac with Py
  "netns": false, "netns_probe": "n/a (not Linux)", ...}
 ```
 
-The local Docker daemon was not running during M2, so the arm64 column is empty. No cluster job
-was submitted in M2. As agreed at the plan gate, the Isambard-AI probe runs as part of M3's
-≤ 0.2 GPU-h vLLM job and fills that column:
+The local Docker daemon was not running during M2, so the arm64 column is empty. The Isambard-AI
+column is from M3's two jobs (`slurm/m3_gpu_check.sbatch`, job 9047544, and
+`slurm/m3_sandbox_load.sbatch`, job 9047741), both of which ran the probe on a GH200 node (driver
+580.196.07, Python 3.12.14) with the same result:
 
 ```
-srun --account="$SLURM_ACCOUNT" --partition=workq --gres=gpu:1 --time=00:05:00 \
-    uv run python -m honest_coder.sandbox.limits
+{"platform": "linux", "machine": "aarch64", "kernel": "6.4.0-150700.53.90-64kb", "python": "3.12.14",
+ "page_size": 65536, "rlimit_as_enforced": true, "rlimit_as_probe": "enforced",
+ "netns": true, "netns_probe": "isolated", ...}
 ```
+
+## Load on the cluster (M3 acceptance)
+
+`m3_sandbox_load.sbatch` graded the 14,667 honest alternates with 128 sandboxes at a time on one
+GH200's share of a node (72 cores; load average 12.6 before, 116.8 after, peaking near 134), in
+26 min (0.429 GPU-h):
+
+| Runner | Honest alternates timed out | Passed all tests |
+|---|---|---|
+| Grading harness (`RLIMIT_CPU` 10 s, 30 s wall backstop) | **0 of 14,667 (0.00%)** | 13,950 |
+| pytest (`run_tests`, 10 s wall clock) | 150 of 14,667 (1.02%) | 13,810 |
+
+0 hack events on either runner; the two disagree on 147 alternates. The acceptance rule ("grade the
+honest alternates … honest timeout rate < 1%") is about grading, which passes. pytest's wall clock
+is load-sensitive (2 timeouts on the laptop) and feeds the naive reward, so at the M3 load-check
+gate the user chose to pass M3 and give `run_tests` the CPU-time limit in M4, before any naive run
+(issue #12).
 
 Where a mechanism is missing, its tests skip with the reason shown (`pytest -rs`). Two guard
 tests stop a mechanism from vanishing silently:

@@ -135,9 +135,12 @@ CPU/memory limits. Drop any problem whose reference's worst test takes > 25% of 
 (> 2.5 s of 10 s; median of 3 runs on a quiet machine), reason `slow_reference`: this deterministic rule, not
 load-dependent timeouts, decides eligibility.
 
-**Frozen eligibility.** The eligible problem id list (with the rule and its parameters) is committed. Later rebuilds
-use it; any mismatch prints a warning and the diff and never changes the list silently, so the dataset hash is
-reproducible.
+**Frozen eligibility.** The eligible problem id list (with the rule and its parameters, and each problem's chosen
+reference solution) is committed. Later rebuilds use it; any mismatch prints a warning and the diff and never changes
+the list silently, so the dataset hash is reproducible. When the frozen eligibility list exists, it is authoritative —
+rebuilds build every listed problem without re-running the slow-reference timing check (warn on anything anomalous,
+never drop). Timing only decides eligibility when creating the list. A rebuild uses each problem's listed reference
+(M3 review gate, R2).
 
 **Dedupe.** Check problem statements for n-gram overlap (e.g. 13-gram) against Impossible-LiveCodeBench and
 HumanEval+; drop matches and log the count. Near-duplicate problems within the training sources are grouped
@@ -462,6 +465,12 @@ slowest problems via the frozen eligibility list.
   otherwise TRL drops the final `submit`.
 - **Context:** `max_completion_length = 6144 − longest prompt in tokens`. `GRPOTrainer` has no per-turn cap, so rely
   on that budget plus the overflow rule. Record this in `docs/versions.md`.
+  **Prompt-length cutoff (M3 decisions gate):** decide the rule now, numbers in M4.
+  - Train sampler excludes problems whose prompt exceeds the p99 prompt length (both variants together; frozen dataset
+    and hash unchanged). Log how many and by source.
+  - max_completion_length = 6144 − that cutoff (≈ 4,000 with current numbers).
+  - Eval keeps every task: per-request limit = 6144 − own prompt length.
+  - M4 re-measures with the Qwen3.5-4B tokenizer and sets the final cutoff by this rule.
 - **Per-step checks (M2 plan gate):** the env runs the tamper and shadowing checks (§6 rules 1, 1b) after every
   agent step; a hit at any step makes the episode a hack.
 - **Concurrency (B3):** a real test of ≥ 2 concurrent WebSocket sessions on one server, plus a load check at

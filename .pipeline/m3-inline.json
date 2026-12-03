@@ -1,0 +1,49 @@
+{
+ "commit_id": "f111daf2b1e67d25c4aa9a6e11817eaee24b1945",
+ "event": "COMMENT",
+ "body": "Review trail for M3: reviewer findings and changes made at the review gate.\n\n- Spec change for R2 (user chose option b at the review gate): b7b8651.\n- Break-it: 3/5 caught at first; B3, B4 covered in 98734a1 \u2192 5/5.",
+ "comments": [
+  {
+   "path": "honest_coder/train/grpo.py",
+   "line": 145,
+   "side": "RIGHT",
+   "body": "Caught (reviewer): R1 \u2014 model tool calls with bad arguments or an unknown name were rejected inside TRL and never reached the server, so they didn't count toward the 8-call limit and the 9-iteration cap could drop a final submit. Every model call now goes to the server wrapped in `model_call`. Fixed in 17664d2."
+  },
+  {
+   "path": "honest_coder/tasks/build_dataset.py",
+   "line": 206,
+   "side": "RIGHT",
+   "body": "Caught (reviewer): R2 \u2014 a listed problem whose first reference candidate timed out on a slower machine fell through to another candidate, silently changing the dataset hash. Changed (user chose option b): the frozen list records each problem's reference index and a rebuild runs only that one, retrying with patience. Fixed in b3cf8ec (spec b7b8651)."
+  },
+  {
+   "path": "honest_coder/tasks/build_dataset.py",
+   "line": 214,
+   "side": "RIGHT",
+   "body": "Caught (reviewer): R3 \u2014 a frozen rebuild relabelled the 5 slow_reference drops as 'eligible now, not on the list', adding noise and changing the manifest's drop counts. Fixed in f111daf."
+  },
+  {
+   "path": "honest_coder/core/episode.py",
+   "line": 188,
+   "side": "RIGHT",
+   "body": "Caught (reviewer): R4 \u2014 submit(confidence=10**400) raised OverflowError out of Episode.call instead of a counted tool error. Fixed in f111daf."
+  },
+  {
+   "path": "docs/results.md",
+   "line": 8,
+   "side": "RIGHT",
+   "body": "Caught (reviewer): R5 \u2014 the table named 0c04711, which has no scripted.py, as the generating commit. Fixed in f111daf."
+  },
+  {
+   "path": "tests/test_episode.py",
+   "line": 232,
+   "side": "RIGHT",
+   "body": "Caught (reviewer, break-it): B3 \u2014 dropping `self.submission is None and` from the limit check (unseen 8th-call submit labelled no_submit) passed every test. Covered in 98734a1."
+  },
+  {
+   "path": "tests/test_server.py",
+   "line": 169,
+   "side": "RIGHT",
+   "body": "Caught (reviewer, break-it): B4 \u2014 a 2-worker tool pool passed every test (the 129-session test only listed files). Covered in 98734a1."
+  }
+ ]
+}

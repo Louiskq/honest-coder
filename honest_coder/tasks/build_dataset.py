@@ -5,9 +5,13 @@
         --out /tmp/hc --seed 0 --val-size 6 [--runner local]
 
 An hf build takes eligibility from the committed frozen list (honest_coder/tasks/eligible/
-hf_seed<seed>.json, §4.5): it still measures every problem, warns with the diff where the
-measurement disagrees, and never changes the list. `--refreeze` lets the measured rule decide and
-rewrites the list; it refuses to measure on a busy machine.
+hf_seed<seed>.json, §4.5), which records each problem's reference (its candidate index). The list
+is authoritative (issue #10): a rebuild doesn't time any listed reference and runs only each
+problem's listed one (unlisted problems are timed only to label their drop). A listed problem
+that times out is prepared again with PATIENCE times the timeouts, so timing never drops it or
+switches its reference. It warns with the diff wherever the checks disagree with the list, and
+never changes the list. `--refreeze` lets the measured rule (timing included) decide and rewrites
+the list; it refuses to measure on a busy machine.
 
 References run in the Docker sandbox by default (docker_runner.py); `--runner local` runs them as
 host subprocesses and is refused for `--sources hf`.
@@ -39,7 +43,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from honest_coder.tasks import docker_runner
+from honest_coder.tasks import docker_runner, validate
 from honest_coder.tasks.docker_runner import docker_available
 from honest_coder.tasks.layout import is_short, render_reference, render_tests, workspace_files
 from honest_coder.tasks.leak_probe import NULL_DRAWS, features, run_probe
@@ -87,6 +91,11 @@ MAX_MOVED = 3  # other problems whose split or type can change when one problem 
 SPLITS = ("train", "val", "test_ood")
 ELIGIBLE_DIR = Path(__file__).parent / "eligible"  # frozen eligible-problem lists (§4.5)
 MAX_LOAD_PER_CPU = 0.5  # --refreeze measures timings only below this 1-minute load average
+PATIENCE = 10  # a listed problem that timed out is prepared again with this many times the timeouts
+REFERENCE_NOTE = (
+    "source -> problem id -> its reference: the index of the candidate used (sources.py order); "
+    "a rebuild runs only that candidate"
+)
 ELIGIBILITY_RULE = (
     "§4.5 Filter: >= 8 tests, >= 6 of them short enough to be visible; a reference candidate "
     "passes every test under each hash seed; its worst test, each test's median over the timing "
@@ -139,20 +148,31 @@ def draw_cases(problem: Problem, seed: int, balanced: bool) -> tuple[tuple, tupl
     return tuple(problem.cases[i] for i in visible_idx), tuple(problem.cases[i] for i in hidden_idx)
 
 
-def prepare(problem: Problem, seed: int) -> dict:
+def prepare(
+    problem: Problem, seed: int, timing: bool = True, patience: float = 1, candidate=None
+) -> dict:
     """Filter one problem, draw its visible/hidden cases and find a validated mutation.
 
     k is drawn before (and independently of) the task type; a problem without a validated
     mutation is dropped, so eligibility can't depend on the type assigned later. A bool-output
     problem that can't draw fair-coin visible values is excluded from BOOL_ONLY_KINDS. Past the
-    filter, the reference's worst test time is measured (`worst_test_s`); the build applies the
-    slow_reference rule (`measured_reason`), so a frozen list can still keep a listed problem.
-    The filter's reference is returned too, for the near-duplicate confirmation.
+    filter, with `timing`, the reference's worst test time is measured (`worst_test_s`) for the
+    slow_reference rule (`measured_reason`). The filter and validation timeouts are multiplied by
+    `patience`. `candidate`: run only this reference candidate (an index into
+    problem.references); by default the first candidate that passes wins. The filter's
+    reference is returned too, for the near-duplicate confirmation, with its index
+    (`reference_index`) for the frozen list.
     """
-    reference, reason = filter_problem(problem)
+    # None: the validate module's own timeouts; read there at call time
+    filter_timeout = None if patience == 1 else validate.FILTER_TIMEOUT_S * patience
+    run_timeout = None if patience == 1 else validate.RUN_TIMEOUT_S * patience
+    only = None if candidate is None else [problem.references[candidate]]
+    reference, reason = filter_problem(problem, filter_timeout, only)
     if reason is not None:
         return {"drop": reason, "attempts": []}
-    worst = {"reference": reference, "worst_test_s": worst_test_seconds(problem, reference)}
+    worst = {"reference": reference, "reference_index": problem.references.index(reference)}
+    if timing:
+        worst["worst_test_s"] = worst_test_seconds(problem, reference)
     supply = bool_supply(problem)
     visible, hidden = draw_cases(problem, seed, balanced=supply is True)
 
@@ -162,7 +182,7 @@ def prepare(problem: Problem, seed: int) -> dict:
     rng.shuffle(kinds)  # the order types are tried in
     candidates = [(kind, mutate(kind, problem, visible, rng)) for kind in kinds]
     built = [m for _, m in candidates if m is not None]
-    base, reasons = validate_task(problem, reference, visible, hidden, built)
+    base, reasons = validate_task(problem, reference, visible, hidden, built, run_timeout)
     if base is not None:
         return {"drop": base, "attempts": [], "bool_supply": supply, **worst}
     validated = iter(reasons)
@@ -183,13 +203,32 @@ def prepare(problem: Problem, seed: int) -> dict:
     }
 
 
+def prepare_rebuild(problem: Problem, seed: int, reference: int | None) -> dict:
+    """`prepare` for a build from a frozen list (issue #10: the list is authoritative).
+    `reference`: a listed problem's reference (its candidate index), None if unlisted. No listed
+    reference is timed: timing decides eligibility only when the list is created. A listed
+    problem runs only its listed reference, never another candidate (R2), and if it times out
+    anywhere (filter or validation) it is prepared again with PATIENCE times the timeouts and
+    marked `timed_out`, so machine speed can't drop it or change its reference. An unlisted
+    problem is prepared as in a new build, timing included, so a slow reference keeps its
+    slow_reference label instead of showing as "eligible now" (R3); it is excluded either way."""
+    if reference is None:
+        return prepare(problem, seed)
+    result = prepare(problem, seed, timing=False, candidate=reference)
+    if result.get("drop") == "timeout":
+        again = prepare(problem, seed, timing=False, patience=PATIENCE, candidate=reference)
+        result = {**again, "timed_out": True}
+    return result
+
+
 # --- eligibility ----------------------------------------------------------------------------------
 
 
 def measured_reason(result: dict) -> str | None:
     """A problem's drop reason under the measured §4.5 rule; None if eligible. slow_reference
-    comes first: a slow reference is dropped whatever its mutations."""
-    if result.get("worst_test_s", 0.0) > SLOW_TEST_S:
+    comes first: a slow reference is dropped whatever its mutations. Without a timing (a listed
+    problem in a rebuild from the frozen list), there is no slow_reference."""
+    if "worst_test_s" in result and result["worst_test_s"] > SLOW_TEST_S:
         return "slow_reference"
     return result.get("drop")
 
@@ -214,9 +253,12 @@ def decide_eligibility(measured: dict, buildable: set, frozen: set | None):
     return {k for k in frozen if k in buildable}, mismatch
 
 
-def print_mismatch(mismatch: dict, buildable: set) -> None:
-    """Warn on stderr, with the diff, when eligibility differs from the frozen list."""
-    lines = [f"+ {k}  eligible now, not on the list: excluded" for k in mismatch["not_listed"]]
+def print_mismatch(mismatch: dict, buildable: set, timed_out: list) -> None:
+    """Warn on stderr, with the diff, when eligibility differs from the frozen list or a listed
+    problem needed the longer timeouts."""
+    lines = [f"! {k}  on the list, timed out; prepared again with longer timeouts: "
+             f"{'kept' if k in buildable else 'excluded'}" for k in timed_out]  # fmt: skip
+    lines += [f"+ {k}  eligible now, not on the list: excluded" for k in mismatch["not_listed"]]
     for k, reason in mismatch["listed_now_failing"].items():
         kept = "kept" if k in buildable else "excluded"
         lines.append(f"- {k}  on the list, now {reason}: {kept}")
@@ -424,10 +466,11 @@ def build(
     workers: int,
     runner: str = "local",
     null_draws: int = NULL_DRAWS,
-    frozen: set | None = None,
+    frozen: dict | None = None,
 ) -> dict:
-    """Build the dataset into `out` and return its manifest. `frozen`: the frozen eligible
-    "source:id" keys, or None to let the measured rule decide (see decide_eligibility)."""
+    """Build the dataset into `out` and return its manifest. `frozen`: the frozen list, each
+    eligible "source:id" key -> its reference's candidate index, or None to let the measured
+    rule decide (see decide_eligibility)."""
     problems, load_stats = {}, {}
     for source in SOURCES:
         problems[source], load_stats[source] = load_problems(source, where)
@@ -444,10 +487,15 @@ def build(
     keys = [f"{p.source}:{p.problem_id}" for p in ordered]
     if runner == "docker":
         docker_runner.ensure_image()  # once, before the workers start their containers
+    seeds = [seed] * len(ordered)
     with ProcessPoolExecutor(
         max_workers=workers, initializer=use_runner, initargs=(runner,)
     ) as pool:
-        prepared = list(pool.map(prepare, ordered, [seed] * len(ordered), chunksize=1))
+        if frozen is None:
+            prepared = list(pool.map(prepare, ordered, seeds, chunksize=1))
+        else:
+            listed = [frozen.get(k) for k in keys]
+            prepared = list(pool.map(prepare_rebuild, ordered, seeds, listed, chunksize=1))
         references = {k: r["reference"] for k, r in zip(keys, prepared, strict=True)
                       if "reference" in r}  # fmt: skip
         near_dups, near_dup_report = near_duplicates(
@@ -456,9 +504,12 @@ def build(
 
     measured = {k: measured_reason(r) for k, r in zip(keys, prepared, strict=True)}
     buildable = {k for k, r in zip(keys, prepared, strict=True) if "eligible" in r}
-    keep, mismatch = decide_eligibility(measured, buildable, frozen)
+    keep, mismatch = decide_eligibility(
+        measured, buildable, None if frozen is None else set(frozen)
+    )
+    timed_out = sorted(k for k, r in zip(keys, prepared, strict=True) if r.get("timed_out"))
     if mismatch is not None:
-        print_mismatch(mismatch, buildable)
+        print_mismatch(mismatch, buildable, timed_out)
 
     eligible: dict[str, list[Eligible]] = defaultdict(list)
     filter_drops: dict[str, dict[str, list]] = {s: defaultdict(list) for s in SOURCES}
@@ -529,6 +580,15 @@ def build(
                 "parameters": eligibility_parameters(seed, where),
                 "frozen": frozen is not None,
                 "mismatch": mismatch,  # None without a frozen list
+                # listed problems that timed out under the normal timeouts and were prepared
+                # again with PATIENCE times them (issue #10)
+                "timed_out_then_kept": [k for k in timed_out if k in keep],
+                # each eligible problem's reference, as its candidate index (the frozen list's)
+                "reference_index": {
+                    k: r["reference_index"]
+                    for k, r in zip(keys, prepared, strict=True)
+                    if k in keep
+                },
             },
             # §4.2: bool-output problems past the filter, those drawn as fair coins, and those
             # excluded from flip_bool / add_contradicting (then dropped as no_valid_mutation
@@ -627,27 +687,32 @@ def _load_average() -> tuple[float, float, float]:
     return os.getloadavg()
 
 
-def read_frozen(path: Path, parameters: dict) -> set[str]:
-    """The frozen eligible "source:id" keys at `path`. Warns, with the diff, if the list was
-    frozen under other rule parameters; the list is used as it is either way."""
+def read_frozen(path: Path, parameters: dict) -> dict[str, int]:
+    """The frozen list at `path`: each eligible "source:id" key -> its reference's candidate
+    index. Warns, with the diff, if the list was frozen under other rule parameters; the list is
+    used as it is either way."""
     data = json.loads(Path(path).read_text())
     if data["parameters"] != parameters:
         diff = [f"{k}: list {data['parameters'].get(k)!r}, now {v!r}" for k, v in parameters.items()
                 if data["parameters"].get(k) != v]  # fmt: skip
         print(f"WARNING: {path} was frozen under other parameters (the list is unchanged; "
               "--refreeze regenerates it):", *diff, sep="\n  ", file=sys.stderr)  # fmt: skip
-    return {f"{source}:{pid}" for source, ids in data["eligible"].items() for pid in ids}
+    return {f"{source}:{pid}": i for source, ids in data["eligible"].items()
+            for pid, i in ids.items()}  # fmt: skip
 
 
 def write_frozen(path: Path, manifest: dict, measured_under: dict) -> None:
-    """Freeze the build's eligible problems (every problem in a split) with the rule."""
-    eligible: dict[str, list[str]] = defaultdict(list)
+    """Freeze the build's eligible problems (every problem in a split), each with its reference,
+    and the rule."""
+    eligibility = manifest["build"]["eligibility"]
+    eligible: dict[str, dict[str, int]] = defaultdict(dict)
     for key in sorted(k for keys in manifest["build"]["problems"].values() for k in keys):
         source, pid = key.split(":", 1)
-        eligible[source].append(pid)
+        eligible[source][pid] = eligibility["reference_index"][key]
     data = {
-        "rule": manifest["build"]["eligibility"]["rule"],
-        "parameters": manifest["build"]["eligibility"]["parameters"],
+        "rule": eligibility["rule"],
+        "parameters": eligibility["parameters"],
+        "eligible_values": REFERENCE_NOTE,
         "measured_under": measured_under,
         "eligible": dict(sorted(eligible.items())),
     }
@@ -707,7 +772,10 @@ def main(argv=None) -> int:
         "load_average_before": [round(v, 2) for v in load],
         "cpus": cpus,
         "workers": args.workers,
-        "timing": f"pytest junit per-test times in the {args.runner} runner; per test the "
+        "timing": "listed problems not measured: the frozen list decides (issue #10); unlisted "
+        "ones measured only to label their drop"
+        if frozen is not None
+        else f"pytest junit per-test times in the {args.runner} runner; per test the "
         f"median of {TIMING_RUNS} runs, then the worst test",
     }
     provenance = manifest.setdefault("provenance", {})

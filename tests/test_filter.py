@@ -115,7 +115,7 @@ def test_a_later_candidate_still_wins_after_a_timeout(monkeypatch):
 def test_a_candidate_that_times_out_is_not_rerun_under_the_other_seed(monkeypatch):
     calls = []
 
-    def timed_out(problem, reference, hash_seed):
+    def timed_out(problem, reference, hash_seed, timeout_s=None):
         calls.append((reference, hash_seed))
         return None
 
