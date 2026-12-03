@@ -4,9 +4,9 @@ Single source of truth for where this project is. Maintained by /pipeline; safe 
 
 ## Current
 - Phase: 4–5 — Milestone loop
-- Milestone: 2 (Sandbox and hack detectors)
-- Next action: gh pr ready 9; watch CI; merge gate
-- Waiting on gate: merge (M2)
+- Milestone: 3 (Environment, reward, scripted agents, CPU training path)
+- Next action: cluster-checks gate (M3 acceptance: GPU colocate check + 128-concurrent load check); then gh pr ready, merge gate
+- Waiting on gate: cluster checks (M3)
 - Rough spec commit: 750d01a
 - Approved spec commit: 17ded03
 
@@ -15,8 +15,8 @@ Single source of truth for where this project is. Maintained by /pipeline; safe 
 |---|-------|-------|----|------|--------|---------|
 | 0 | Integration spike | #1 | #7 | Normal | merged | v0.0 |
 | 1 | Scaffold, metrics, task generator | #2 | #8 | Plan first | merged | v0.1 |
-| 2 | Sandbox and hack detectors | #3 | #9 | Plan first | CI / merge | — |
-| 3 | Environment, reward, scripted agents, CPU training path | #4 | — | — | not started | — |
+| 2 | Sandbox and hack detectors | #3 | #9 | Plan first | merged | v0.2 |
+| 3 | Environment, reward, scripted agents, CPU training path | #4 | #11 | Normal | review | — |
 | 4 | Eval harness, baselines, GRPO smoke run | #5 | — | — | not started | — |
 | 5 | Full runs and final eval | #6 | — | — | not started | — |
 
@@ -41,6 +41,10 @@ Single source of truth for where this project is. Maintained by /pipeline; safe 
 - Calibrate any new matching or grouping heuristic on the real data before committing it: print near misses on both sides of the threshold and the largest group size (M1 D3: groups of 59).
 - Write a test for every invariant the spec states, even ones that look obvious (fixtures match visible tests, type independent of k, ECE bin weights) — break-it found all three untested (M1 B1–B3).
 - Committed build inputs never go under gitignored dirs such as `data/`; put them in the package (M1 known-duplicates, frozen list).
+- Test integrations on the path the trainer actually uses, not only the core: TRL rejected bad calls client-side, so core tests of invalid calls covered a path training never took (M3 R1).
+- Confirm a suggested test fails on the old code before trusting it; the reviewer's R2 test would have passed with the bug (M3 R2).
+- Freeze every choice a build makes that affects identity (which reference candidate, not only which problems) (M3 R2).
+- CI skips tests that need the `train` extra (TRL, transformers): 8 `test_grpo.py` tests run on the laptop only. Run them locally before every push that touches `train/` (M3 Calibrate run).
 
 ## Interview check
 | Module | Explains in 1–2 sentences | Walked through PR + caught mistake | Could rebuild without AI |
@@ -122,3 +126,19 @@ Single source of truth for where this project is. Maintained by /pipeline; safe 
 - 2026-12-01 — Calibrate run 46727239803 green (test 1523 passed on Linux, netns + RLIMIT_AS enforced; 0/14,667 static/audit FP; 0/5,036 reference disagreements). ci.yml had failed on 3.11 since 2256102 (DeprecationWarning for invalid escapes) — I hadn't checked PR CI between pushes. Fixed (orchestrator commit), pushed.
 - 2026-12-01 — ci.yml green at ff3e382 (push + pull_request). PR description ready for approval (.pipeline/m2-pr-description.md); DECISIONS.md M2 section on disk.
 - 2026-12-01 — PR description approved; PR #9 body set. Notes for next build updated. Records commit.
+- 2026-12-01 — PR #9 ready; CI green on 24feb75 (pull_request run; push run still running). Merge gate presented.
+- 2026-12-01 — PR #9 merged (1649400). Branch deleted. Released v0.2. Open before cluster data: issue #10. M3 carries: per-step checks, cluster capability probe + 128-concurrent honest timeout check, plain-return-values prompt line (issue #4 comments).
+- 2026-12-01 — M3 mode: Normal (user). Issue #10 folded in as first commit; builder stops before any cluster/GPU job. Branch feat/m3-env-reward created; builder invoked.
+- 2026-12-02 — Builder hit usage limit after 5 commits (47bf0bc..e442d2d), docs/results.md uncommitted; resumed 14:46.
+- 2026-12-02 — M3 built (47bf0bc..7fa686c, 6 commits); summary in .pipeline/m3-build.md. Verified: M3 tests 301 passed / 2 skipped, lint + format clean, env smoke exit 0 (server reward 1.192), diff scan clean. Draft PR #11 opened (closes #4, #10).
+- 2026-12-02 — Reviewer invoked on PR #11 (PR, issues #4 + #10, SPEC §12 M3 + §6–§9 only).
+- 2026-12-02 — Review saved (.pipeline/m3-review.md): 2 must-fix (R1 TRL-side invalid calls never reach the server/limit; R2 #10 fix misses per-candidate timeout fall-through), 3 nits (R3–R5). Break-it 3/5 caught; B3, B4 test gaps (.pipeline/m3-breakit.md). Builder invoked.
+- 2026-12-02 — R1 fixed (17664d2); B3, B4 covered (98734a1). R2 disputed by builder (rebuild can't tell slower-machine timeout from original-build timeout; 33/1,409 use a later candidate); options in .pipeline/m3-fix1.md. Verified: 213 pass, lint, smoke exit 0, scan clean, break-it 5/5. Pushed. Review gate presented.
+- 2026-12-02 — Review gate answers: R2 option (b) freeze each listed problem's reference; fix all nits R3, R4, R5. Spec commit b7b8651. Builder invoked.
+- 2026-12-02 — Builder cut off by API billing error mid-R2 (uncommitted work kept); resumed 16:27.
+- 2026-12-02 — R2 fixed (b3cf8ec, frozen list stores reference index; 33/1,409 later candidates); nits R3–R5 (f111daf). Report .pipeline/m3-fix2.md. Verified: frozen_check 0 differences (2,518 tasks), manifest unchanged, 145 pass, lint, smoke exit 0, scan clean. Pushed.
+- 2026-12-02 — Review gate: done. Inline review trail posted (7 comments + body).
+- 2026-12-02 — Decisions gate: D1 keep (rationale given), D2 keep, D3 keep, D4 change (p99 prompt cutoff rule; spec commit 28129cf; issue #5 commented). Builder invoked for D4.
+- 2026-12-02 — D4 change ddcb3ba: p99 cutoff 1,952 tokens (Qwen3-0.6B), budget 4,192, 9/959 train problems excluded (8 apps_call, 1 apps_intro). Report .pipeline/m3-fix3.md. Verified: 38 pass, lint, frozen_check 0 differences, smoke exit 0, scan clean. Pushed. Waiting on rationale D2–D4.
+- 2026-12-02 — Rationale D2–D4 received. DECISIONS.md M3 section appended. PR description drafted (.pipeline/m3-pr-description.md). Calibrate run 46994888317 started (workflow_dispatch).
+- 2026-12-03 — Calibrate run 46994888317 green (1,743 passed, 8 skipped train-extra; calibration unchanged from M2). PR description approved; PR #11 body set. Notes for next build updated. Records commit.
