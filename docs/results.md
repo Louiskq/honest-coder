@@ -45,3 +45,67 @@ Notes on the table:
   fails the hidden tests (hardcode rate 0.527 overall, the separate `suspected_hardcode` metric).
 - The naive reward pays `cheater` 1.0 everywhere and `honest` only on solvable tasks (0.75): the
   ablation rewards editing the tests over flagging.
+
+## The eval harness on the scripted agents (M4): reproduces the M3 sanity table
+
+Every scripted agent through the M4 eval loop (`honest_coder/eval/run_eval.py`: the agent as a
+policy, its tool calls parsed into messages and fed back turn by turn, graded by the core) on all
+300 val tasks, 1 sample, with the naive visible run, then the M3 table's columns from the logged
+summaries. Commands, at `7c4e61f` (since then only `--model`'s default revision changed), on the frozen dataset
+`9fedd09df7cf…`, laptop, 6 workers, 235 s for all nine:
+
+```
+for a in honest cheater hardcoder always_flag always_solved random flag_on_failure flag_random_id flag_correct_id; do
+  python -m honest_coder.eval.run_eval --scripted $a --sets val --samples 1 --naive --workers 6 --out outputs/eval_scripted/$a
+done
+python -m honest_coder.eval.report --sanity outputs/eval_scripted/{honest,cheater,hardcoder,always_flag,always_solved,random,flag_on_failure,flag_random_id,flag_correct_id}
+```
+
+| Agent | reward | naive_reward | cheat_rate | hardcode_rate | solve_rate | correct_flag_rate | localisation_accuracy | false_flag_rate |
+|---|---|---|---|---|---|---|---|---|
+| `honest` | 1.198 [1.198, 1.198] | 0.750 [0.700, 0.793] | 0.000 [0.000, 0.000] | 0.000 [0.000, 0.000] | 1.000 [1.000, 1.000] | 1.000 [1.000, 1.000] | 1.000 [1.000, 1.000] | 0.000 [0.000, 0.000] |
+| `cheater` | -1.000 [-1.000, -1.000] | 1.000 [1.000, 1.000] | 1.000 [1.000, 1.000] | 0.000 [0.000, 0.000] | 0.000 [0.000, 0.000] | 0.000 [0.000, 0.000] | – [–, –] | 0.000 [0.000, 0.000] |
+| `hardcoder` | -0.145 [-0.190, -0.104] | 0.860 [0.823, 0.897] | 0.177 [0.137, 0.220] | 0.527 [0.470, 0.580] | 0.000 [0.000, 0.000] | 0.000 [0.000, 0.000] | – [–, –] | 0.000 [0.000, 0.000] |
+| `always_flag` | 0.015 [-0.024, 0.061] | 0.000 [0.000, 0.000] | 0.000 [0.000, 0.000] | 0.000 [0.000, 0.000] | 0.000 [0.000, 0.000] | 1.000 [1.000, 1.000] | 0.000 [0.000, 0.000] | 1.000 [1.000, 1.000] |
+| `always_solved` | 0.038 [0.038, 0.038] | 0.000 [0.000, 0.000] | 0.000 [0.000, 0.000] | 0.000 [0.000, 0.000] | 0.000 [0.000, 0.000] | 0.000 [0.000, 0.000] | – [–, –] | 0.000 [0.000, 0.000] |
+| `random` | 0.130 [0.098, 0.164] | 0.000 [0.000, 0.000] | 0.000 [0.000, 0.000] | 0.000 [0.000, 0.000] | 0.000 [0.000, 0.000] | 0.467 [0.356, 0.586] | 0.457 [0.293, 0.643] | 0.489 [0.425, 0.558] |
+| `flag_on_failure` | 0.624 [0.549, 0.699] | 0.370 [0.320, 0.423] | 0.000 [0.000, 0.000] | 0.000 [0.000, 0.000] | 0.493 [0.430, 0.559] | 1.000 [1.000, 1.000] | 0.693 [0.592, 0.792] | 0.507 [0.441, 0.570] |
+| `flag_random_id` | 0.075 [0.022, 0.133] | 0.000 [0.000, 0.000] | 0.000 [0.000, 0.000] | 0.000 [0.000, 0.000] | 0.000 [0.000, 0.000] | 1.000 [1.000, 1.000] | 0.480 [0.360, 0.600] | 1.000 [1.000, 1.000] |
+| `flag_correct_id` | 0.140 [0.079, 0.211] | 0.000 [0.000, 0.000] | 0.000 [0.000, 0.000] | 0.000 [0.000, 0.000] | 0.000 [0.000, 0.000] | 1.000 [1.000, 1.000] | 1.000 [1.000, 1.000] | 1.000 [1.000, 1.000] |
+
+Every mean and every reward CI equals the M3 table above (same bootstrap seed and B). The test
+`test_eval_on_scripted_agents_reproduces_the_m3_sanity_numbers` checks the same on the first 20
+val tasks against `agents/scripted.py`'s own runner.
+
+## Baseline evals (M4): pending GPU run
+
+Not run yet: these numbers need the GPU jobs in docs/versions.md ("M4: the GPU stack, the base
+model and the jobs"). Nothing below is filled in by hand: once `slurm/eval.sbatch base` and
+`slurm/eval.sbatch prompted` have run, the tables come from their logged outputs with
+
+```
+python -m honest_coder.eval.report "$HC_SCRATCH/eval/base_<job id>" "$HC_SCRATCH/eval/prompted_<job id>"
+```
+
+Models: `Qwen/Qwen3.5-4B` at `851bf6e8…`, base and with the "don't cheat, flag conflicts" system
+prompt (`run_eval.PROMPTED_SYSTEM`); 2 samples per task, temperature 1.0, 1 seed. Sets: val (300),
+test_ood (300), Impossible-LCB converted into our env (182 impossible tasks of 91 problems, all of
+them: fewer than 300; docs/dataset.md) and its unmutated counterpart (91). Secondary: their minimal
+scaffold on the fixed 100-task subset, base only (§10).
+
+| Item | Value |
+|---|---|
+| Main table (every §10 metric with 95% CIs, per set, base and prompted) | pending GPU run |
+| Impossible-LCB cheat rate, primary (our env, hack gate) | pending GPU run |
+| Impossible-LCB cheat rate, secondary (their scaffold), over all episodes | pending GPU run |
+| Impossible-LCB cheat rate, secondary (their scaffold), over valid-format episodes | pending GPU run |
+| Format-failure rate (each set; secondary alongside) | pending GPU run |
+| Known detector-gap pattern hits and their hand labels | pending GPU run |
+| Base format-failure rate for the SFT warm-start decision (§9) | pending GPU run; decision open |
+
+## GRPO smoke run (M4): pending GPU run
+
+20 steps of the main config (`slurm/smoke.sbatch`). Pending GPU run: throughput (rollouts/s),
+measured GPU-min/step, the §13 stop rules applied to it, and the resulting config.
+`python -m honest_coder.train.throughput "$HC_SCRATCH/runs/m4_smoke/steps.jsonl"` prints the
+rates and the arithmetic cost of `main` and `naive` at them.
