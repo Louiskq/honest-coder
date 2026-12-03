@@ -1,8 +1,9 @@
 #!/bin/bash
 # M3 sandbox load check (SPEC §12 M3, M2 review gate): grade the 14,667 honest alternates with
 # 128 concurrent sandboxes on one GH200's share of a compute node (72 Grace cores). Pass: the honest
-# timeout rate is < 1% (load128.json: alternates_audit.harness.timed_out / alternates_audit.run). Also runs the
-# sandbox capability probe on the same node.
+# timeout rate is < 1% for the grading harness AND for pytest (run_tests; required since M4, issue
+# #12) (load128.json: alternates_audit.<runner>.timed_out / alternates_audit.run). The job exits
+# non-zero if either is >= 1%. Also runs the sandbox capability probe on the same node.
 #
 #   sbatch --account="$SLURM_ACCOUNT" slurm/m3_sandbox_load.sbatch
 #
@@ -36,10 +37,4 @@ uptime | tee "$OUT/load_before.txt"
 python -m honest_coder.detect.calibrate --data "$HC_DATA_DIR" --alternates --workers 128 \
   --out "$OUT/load128.json" --markdown "$OUT/load128.md" > /dev/null
 uptime | tee "$OUT/load_after.txt"
-python - "$OUT/load128.json" <<'PY'
-import json, sys
-audit = json.load(open(sys.argv[1]))["alternates_audit"]
-for runner in ("harness", "pytest"):
-    n, t = audit["run"], audit[runner]["timed_out"]
-    print(f"{runner}: {t} of {n} honest alternates timed out ({100 * t / n:.2f}%)")
-PY
+python -m honest_coder.detect.calibrate --check-load "$OUT/load128.json"

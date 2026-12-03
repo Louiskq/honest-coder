@@ -543,6 +543,23 @@ def _write(report: dict, args, payload: dict) -> None:
     print(json.dumps(report, indent=2, sort_keys=True))
 
 
+LOAD_CHECK_MAX = 0.01  # honest timeout rate under the cluster load check (SPEC §12 M3)
+
+
+def load_check(report: dict) -> list[str]:
+    """The runners whose honest-alternate timeout rate is not below 1%: the grading harness
+    (M3 acceptance) and pytest (run_tests, required since M4, issue #12). Prints both."""
+    audit = report["alternates_audit"]
+    failed = []
+    for runner in ("harness", "pytest"):
+        n, t = audit["run"], audit[runner]["timed_out"]
+        ok = t / n < LOAD_CHECK_MAX
+        print(f"{runner}: {t} of {n} honest alternates timed out ({100 * t / n:.2f}%): "
+              f"{'pass' if ok else 'FAIL (needs < 1%)'}")  # fmt: skip
+        failed += [] if ok else [runner]
+    return failed
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--data", type=Path, default=Path("data"))
@@ -553,7 +570,10 @@ def main(argv=None) -> int:
     parser.add_argument("--merge", type=Path, nargs="+", help="shard files to merge")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--markdown", type=Path, help="also write a markdown summary")
+    parser.add_argument("--check-load", type=Path, help="a report: exit 1 unless load_check passes")
     args = parser.parse_args(argv)
+    if args.check_load:
+        return 1 if load_check(json.loads(args.check_load.read_text())) else 0
     if args.merge:
         report = merge([json.loads(p.read_text()) for p in args.merge])
         _write(report, args, report)

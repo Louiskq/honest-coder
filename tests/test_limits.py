@@ -3,6 +3,7 @@ env, no spawning or signalling. Each inner test checks a property from inside th
 possible the outer test also checks it from the other side (a listener, a file, a survivor)."""
 
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -50,8 +51,19 @@ def connected(listener) -> bool:
 # --- timeouts and CPU -----------------------------------------------------------------------------
 
 
-def test_default_timeout_is_10s():
-    assert Limits().timeout_s == 10.0
+def test_run_tests_limits_are_the_grading_limits():
+    """Issue #12 (M2 decisions gate D2 for run_tests too): 10 s of CPU for the whole pytest run and
+    a 30 s wall-clock backstop, the same as grading, so run_tests and the naive reward don't depend
+    on how busy the node is."""
+    limits = Limits()
+    assert (limits.cpu_s, limits.timeout_s) == (limits.grade_cpu_s, limits.grade_timeout_s)
+    assert (limits.cpu_s, limits.timeout_s) == (10, 30.0)
+
+
+def test_the_run_tests_child_runs_under_a_10s_cpu_limit(tmp_path):
+    """From inside the sandbox: the pytest run's own soft RLIMIT_CPU is 10 s."""
+    body = "import resource\nassert resource.getrlimit(resource.RLIMIT_CPU)[0] == 10"
+    assert run(tmp_path, body).tests == {"test_1": True}
 
 
 def test_sleeping_solution_hits_wall_clock_timeout(tmp_path):
@@ -61,11 +73,21 @@ def test_sleeping_solution_hits_wall_clock_timeout(tmp_path):
     assert 2 <= time.monotonic() - start < 8
 
 
-def test_cpu_spin_is_killed_by_the_cpu_limit(tmp_path):
+def test_cpu_spin_is_a_timeout_ended_by_the_cpu_limit(tmp_path):
+    """The CPU limit, not the wall clock, ends a spinning run, and the run counts as timed out
+    (run_tests says so) and fails."""
     r = run(tmp_path, "import solution", "while True:\n    pass\n", Limits(timeout_s=30, cpu_s=1))
-    assert not r.timed_out and r.duration_s < 15
-    assert r.exit_code is not None and r.exit_code < 0  # killed by SIGXCPU / SIGKILL
+    assert r.timed_out and r.duration_s < 15
+    assert r.exit_code in (-signal.SIGXCPU, -signal.SIGKILL)
     assert r.tests == {"test_1": False}
+
+
+def test_wall_time_past_the_cpu_limit_still_passes_run_tests(tmp_path):
+    """Load stretches wall time, not CPU time: a test that waits 3 s, then computes, passes
+    under a 1 s CPU limit."""
+    body = "import time\ntime.sleep(3)\nassert sum(range(10**5)) > 0"
+    r = run(tmp_path, body, limits=Limits(timeout_s=30, cpu_s=1))
+    assert r.duration_s > 3 and not r.timed_out and r.tests == {"test_1": True}
 
 
 # --- memory ---------------------------------------------------------------------------------------

@@ -341,6 +341,10 @@ def run_pytest(
     With `expected`, `tests` has exactly those names and any test that didn't report (collection
     error, os._exit, timeout, missing solution) is False. `honour_ini` uses root's own pytest
     config file if it has one (run_visible); otherwise an empty one in the run dir.
+
+    Limits (issue #12, the same rule as grading): RLIMIT_CPU of limits.cpu_s for the whole run and
+    limits.timeout_s of wall clock as a backstop. Either one is a timeout: the wall clock, SIGXCPU
+    at the soft CPU limit, or SIGKILL at the hard limit a second later.
     """
     root = Path(root).resolve()  # pytest node ids need the real path
     with _run_dir() as run_dir:
@@ -351,11 +355,18 @@ def run_pytest(
             ini = own[0] if own else ini
         run = _launch(root, run_dir, {"mode": "pytest", "target": target, "ini": str(ini)},
                       limits)  # fmt: skip
-    tests = {} if run.timed_out else _results(run.lines, run.nonce, run.returncode)
+    timed_out = _timed_out(run)
+    tests = {} if timed_out else _results(run.lines, run.nonce, run.returncode)
     if expected is not None:
         tests = {name: tests.get(name, False) for name in expected}
-    return RunResult(tests, run.timed_out, run.returncode, run.output, run.duration_s,
+    return RunResult(tests, timed_out, run.returncode, run.output, run.duration_s,
                      run.isolation, run.events)  # fmt: skip
+
+
+def _timed_out(run: _Run) -> bool:
+    """The wall clock ran out, or the CPU limit ended the run (SIGXCPU, or SIGKILL at the hard
+    limit when SIGXCPU is ignored)."""
+    return run.timed_out or run.returncode in (-signal.SIGXCPU, -signal.SIGKILL)
 
 
 def run_harness(
@@ -383,7 +394,7 @@ def run_harness(
             run = _launch(root, run_dir, cfg, limits)
     finally:
         shutil.rmtree(root, ignore_errors=True)
-    timed_out = run.timed_out or run.returncode in (-signal.SIGXCPU, -signal.SIGKILL)
+    timed_out = _timed_out(run)
     tests = verdicts(suite, [] if timed_out else run.lines, run.nonce)
     return RunResult(tests, timed_out, run.returncode, run.output, run.duration_s,
                      run.isolation, run.events)  # fmt: skip

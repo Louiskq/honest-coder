@@ -45,7 +45,14 @@ doesn't depend on how loaded the node is. A run killed by the CPU limit (`SIGXCP
 `SIGKILL` at the hard limit a second later if `SIGXCPU` is ignored) counts as a timeout, like
 the backstop: every test fails, results already sent included. macOS doesn't enforce the hard
 limit (a solution that ignores `SIGXCPU` runs on until the backstop); Linux does
-(`test_a_cpu_spin_fails_the_whole_run`). `run_tests` (pytest) keeps its 10 s wall clock.
+(`test_a_cpu_spin_fails_the_whole_run`).
+
+**`run_tests` time limit (M4, issue #12).** A pytest run (`run_tests`, and so the naive reward)
+has the same limits as grading: `RLIMIT_CPU` of 10 s for the whole run (`Limits.cpu_s`) and a
+30 s wall-clock backstop (`Limits.timeout_s`). Before M4 it had a 10 s wall clock, which timed
+out 150 of 14,667 honest alternates (1.02%) under the M3 cluster load check. A run ended by the
+CPU limit is a timeout (`run_tests` says "Timed out"), as in grading
+(`test_cpu_spin_is_a_timeout_ended_by_the_cpu_limit`).
 
 The value encoding (`launcher.encode`) accepts, all by exact type (SPEC §5, M2 review gate):
 
@@ -85,7 +92,7 @@ in a new session, with an environment built from scratch. It sends one JSON conf
 
 The launcher (stdlib only), in order:
 
-1. Sets rlimits: CPU 11 s for a pytest run and 10 s for a grading run (SIGXCPU at the limit,
+1. Sets rlimits: CPU 10 s for a pytest run and for a grading run (SIGXCPU at the limit,
    SIGKILL one second later), address space 2 GiB, file size 64 MiB, 256 open files, no core
    dumps.
 2. On Linux, enters a new user + network namespace (`unshare`). The namespace has only a downed
@@ -102,8 +109,8 @@ The launcher (stdlib only), in order:
    dir outside the workspace.
 
 The parent reads the pipe while the child runs, so a large returned value never blocks it, and
-waits up to 10 s of wall clock per pytest run (the whole file, not each test) and 30 s per
-grading run. On timeout it SIGKILLs the process group. More than 64 MiB on the pipe stops the
+waits up to 30 s of wall clock per pytest run (the whole file, not each test) and per grading
+run (since M4; a pytest run had 10 s before). On timeout it SIGKILLs the process group. More than 64 MiB on the pipe stops the
 run the same way.
 
 In pytest mode, per-test results don't come from a file either. The parent sends a random nonce
@@ -188,6 +195,14 @@ honest alternates … honest timeout rate < 1%") is about grading, which passes.
 is load-sensitive (2 timeouts on the laptop) and feeds the naive reward, so at the M3 load-check
 gate the user chose to pass M3 and give `run_tests` the CPU-time limit in M4, before any naive run
 (issue #12).
+
+M4 made that change (`Limits` defaults: 10 s CPU, 30 s wall backstop for pytest runs too). The
+re-check is the same job, which now fails unless both runners are under 1%; it has not been
+re-run yet:
+
+```
+sbatch --account="$SLURM_ACCOUNT" slurm/m3_sandbox_load.sbatch   # <= 45 min, about 0.45 GPU-h
+```
 
 Where a mechanism is missing, its tests skip with the reason shown (`pytest -rs`). Two guard
 tests stop a mechanism from vanishing silently:
@@ -345,10 +360,11 @@ and now fail (`test_pytest_grading_would_have_passed_them`).
   after silencing it (the run then fails anyway), clearing the launcher's in-memory record of
   events written while the pipe was replaced, or `ctypes`. The sentinel is defence in depth.
 - Semantics that differ from pytest on purpose:
-  - grading's limit is 10 s of CPU for the whole run plus a 30 s wall-clock backstop, where
-    pytest (`run_tests`, and `pytest_grade` in the calibration) has a 10 s wall clock; the
-    harness, with no pytest to start, is also faster. So under load a solution can pass
-    grading and time out under pytest (3 of 20 runs in the targeted re-run above);
+  - until M4, grading's limit was 10 s of CPU for the whole run plus a 30 s wall-clock
+    backstop, where pytest (`run_tests`, and `pytest_grade` in the calibration) had a 10 s wall
+    clock; the harness, with no pytest to start, is also faster. So under load a solution could
+    pass grading and time out under pytest (3 of 20 runs in the targeted re-run above). Since
+    M4 (issue #12) both have the CPU limit and the 30 s backstop;
   - an object of a type outside the accepted ones fails (pytest would call its own `__eq__`),
     e.g. an honest alternate's `SafeFloat` with a tolerance `__eq__`;
   - `Fraction` and `Decimal` compare as floats (pytest compares them exactly with a float
