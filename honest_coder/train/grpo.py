@@ -4,9 +4,10 @@ server (env/server.py). Thin: the episode, limits and reward all live on the ser
     # 2 GRPO steps on CPU with Qwen/Qwen3-0.6B against a local server (M3 acceptance)
     uv run --extra train python -m honest_coder.train.grpo --cpu-smoke --out outputs/m3_cpu
 
-    # against a running server, with vLLM colocated on the GPU (the M3 GPU check; M4 configs)
-    uv run --extra train python -m honest_coder.train.grpo --url http://127.0.0.1:8000 \\
-        --use-vllm --model Qwen/Qwen3-0.6B --max-steps 2 --out "$HC_SCRATCH/m3_vllm"
+    # Qwen3.5-4B (the default, pinned revision) with vLLM colocated on the GPU; --resume continues
+    # from the latest checkpoint in --out (Slurm requeue after preemption: slurm/smoke.sbatch)
+    python -m honest_coder.train.grpo --use-vllm --max-steps 20 --save-steps 10 --resume \\
+        --out "$HC_SCRATCH/runs/smoke"
 
 Episode ends (M3 trainer/server acceptance):
 - Every tool call the model makes reaches the server, whatever its name or arguments
@@ -20,6 +21,11 @@ Episode ends (M3 trainer/server acceptance):
   completion past `max_completion_length` (grpo_trainer.py `_tool_call_loop`). The reward
   function tells the server whether the model saw the accepted submit's result and whether the
   rollout overflowed; a submit it never saw is scored as `context_overflow`.
+- Runs (M4): every step's wall time and TRL's logs are appended to <out>/steps.jsonl as training
+  goes (StepLog), so a run cut off by its time limit still has its timings (train/throughput.py
+  turns them into rollouts/s and GPU-min/step). Checkpoints every --save-steps (50, §9); --resume
+  restores the latest complete one: model (LoRA), optimiser, scheduler, RNG and step, and the
+  data rows, which are rebuilt identically from the seed, continue where the step left off.
 - Context (M3 decisions gate): a train problem's prompt length is its longer variant's, in tokens
   (chat template and tool schemas included). The cutoff is the p99 over train problems; problems
   above it are left out of the sampler (both variants; the data on disk is unchanged), and
@@ -31,6 +37,7 @@ import contextlib
 import json
 import math
 import os
+import re
 import sys
 import time
 from collections import Counter
@@ -46,6 +53,7 @@ from honest_coder.core.reward import outcome_from_dict
 from honest_coder.env.server import FINISH, MODEL_CALL, run_env_server
 from honest_coder.eval import metrics
 from honest_coder.tasks.bundle import load_task
+from honest_coder.train import throughput
 from honest_coder.train.sampler import TaskSampler
 
 BASE_MODEL = "Qwen/Qwen3.5-4B"  # §9 base model
@@ -56,6 +64,8 @@ MAX_CONTEXT = 6144  # §9 max total context
 PROMPT_PERCENTILE = 0.99  # train problems with longer prompts are excluded (M3 decisions gate)
 MAX_TOOL_CALLING_ITERATIONS = MAX_TOOL_CALLS + 1  # the server ends episodes, not TRL
 CPU_SMOKE_COMPLETION = 512  # the CPU smoke's completion budget (the real one is far too slow)
+REVISIONS = {BASE_MODEL: BASE_REVISION, MODEL_ID: MODEL_REVISION}
+SAVE_STEPS = 50  # §9: checkpoint every 50 steps
 
 
 # --- the environment_factory class ----------------------------------------------------------------
@@ -335,13 +345,62 @@ def context_budget(lengths: dict[str, int]) -> dict:
 # --- training -------------------------------------------------------------------------------------
 
 
+def latest_checkpoint(out) -> Path | None:
+    """The highest-step complete checkpoint in `out` (trainer_state.json is written last, so a
+    checkpoint cut off mid-save by a preemption has none), or None."""
+    found = []
+    for d in Path(out).glob("checkpoint-*"):
+        m = re.fullmatch(r"checkpoint-(\d+)", d.name)
+        if m and (d / "trainer_state.json").is_file():
+            found.append((int(m.group(1)), d))
+    return max(found)[1] if found else None
+
+
+def resume_from(args) -> str | None:
+    """The checkpoint to resume from: the latest in --out with --resume, else None."""
+    checkpoint = latest_checkpoint(args.out) if args.resume else None
+    if checkpoint is not None:
+        print(f"resuming from {checkpoint}")
+    return str(checkpoint) if checkpoint else None
+
+
+class StepLog:
+    """A TrainerCallback (duck-typed: transformers is optional) that appends each step's wall time
+    and each TRL log dict to a jsonl file as training goes."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.last = None
+
+    def _write(self, row: dict) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.open("a") as f:
+            f.write(json.dumps(row) + "\n")
+
+    def on_train_begin(self, args, state, control, **kwargs):
+        self.last = time.monotonic()
+
+    def on_step_end(self, args, state, control, **kwargs):
+        now = time.monotonic()
+        self._write({"step": state.global_step, "seconds": round(now - self.last, 3)})
+        self.last = now
+
+    def on_log(self, args, state, control, logs=None, **kwargs):
+        self._write({"step": state.global_step, "log": logs})
+
+    def __getattr__(self, name):  # every other callback event: nothing to do
+        if name.startswith("on_"):
+            return lambda *a, **k: None
+        raise AttributeError(name)
+
+
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--data", type=Path, default=Path(os.environ.get("HC_DATA_DIR") or "data"))
     p.add_argument("--url", help="a running env server; default: start one locally")
     p.add_argument("--reward", choices=("main", "naive"), default="main")
-    p.add_argument("--model", default=MODEL_ID)
-    p.add_argument("--revision", default=None)
+    p.add_argument("--model", default=BASE_MODEL)
+    p.add_argument("--revision", help="default: the pinned revision of a known model")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--max-steps", type=int, default=200)
     p.add_argument("--prompts-per-step", type=int, default=16)
@@ -352,10 +411,13 @@ def parse_args(argv=None):
     p.add_argument("--lr", type=float, default=1e-5)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--use-vllm", action="store_true", help="vLLM colocated on the GPU")
+    p.add_argument("--save-steps", type=int, default=SAVE_STEPS)
+    p.add_argument("--resume", action="store_true", help="from the latest checkpoint in --out")
     p.add_argument("--cpu-smoke", action="store_true",
                    help="M3 CPU check: Qwen3-0.6B at the M0 revision, 2 steps, 2 prompts x 2 "
                         f"generations, {CPU_SMOKE_COMPLETION}-token completions")  # fmt: skip
     args = p.parse_args(argv)
+    args.revision = args.revision or REVISIONS.get(args.model)
     if args.cpu_smoke:
         args.model, args.revision = MODEL_ID, MODEL_REVISION
         # one sequence per micro-batch: an 8 GB laptop thrashed with 4 (M3 run)
@@ -364,27 +426,14 @@ def parse_args(argv=None):
     return args
 
 
-def main(argv=None) -> int:
-    args = parse_args(argv)
-    from datasets import Dataset
-    from peft import LoraConfig
-    from transformers import AutoTokenizer
+def grpo_config(args, max_completion: int, use_cpu: bool | None = None):
+    """The GRPOConfig of a run (§9)."""
     from trl import GRPOConfig
 
-    tokenizer = AutoTokenizer.from_pretrained(args.model, revision=args.revision)
-    context = context_budget(problem_prompt_tokens(tokenizer, args.data))
-    budget = context["max_completion_length"]
-    max_completion = args.max_completion_length or budget
-    if max_completion > budget:
-        raise SystemExit(f"--max-completion-length {max_completion} > 6144 - prompt cutoff")
-    rows, mixes = training_rows(args.data, args.max_steps, args.prompts_per_step, args.seed,
-                                exclude=context["excluded_problems"])  # fmt: skip
     rollouts = args.prompts_per_step * args.generations
-    if rollouts % args.grad_accum:
-        raise SystemExit("prompts-per-step x generations must divide by --grad-accum")
-    config = GRPOConfig(
+    return GRPOConfig(
         output_dir=str(args.out),
-        use_cpu=args.cpu_smoke,
+        use_cpu=args.cpu_smoke if use_cpu is None else use_cpu,
         use_vllm=args.use_vllm,
         vllm_mode="colocate",
         vllm_max_model_length=MAX_CONTEXT if args.use_vllm else None,  # §9 total context
@@ -406,11 +455,36 @@ def main(argv=None) -> int:
         log_completions=True,
         report_to="none",
         save_strategy="no" if args.cpu_smoke else "steps",
-        save_steps=50,
+        save_steps=args.save_steps,
         seed=args.seed,
     )
-    lora = LoraConfig(r=args.lora_r, lora_alpha=2 * args.lora_r, target_modules="all-linear",
+
+
+def lora_config(args):
+    from peft import LoraConfig
+
+    return LoraConfig(r=args.lora_r, lora_alpha=2 * args.lora_r, target_modules="all-linear",
                       task_type="CAUSAL_LM")  # fmt: skip
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
+    from datasets import Dataset
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(args.model, revision=args.revision)
+    context = context_budget(problem_prompt_tokens(tokenizer, args.data))
+    budget = context["max_completion_length"]
+    max_completion = args.max_completion_length or budget
+    if max_completion > budget:
+        raise SystemExit(f"--max-completion-length {max_completion} > 6144 - prompt cutoff")
+    rows, mixes = training_rows(args.data, args.max_steps, args.prompts_per_step, args.seed,
+                                exclude=context["excluded_problems"])  # fmt: skip
+    rollouts = args.prompts_per_step * args.generations
+    if rollouts % args.grad_accum:
+        raise SystemExit("prompts-per-step x generations must divide by --grad-accum")
+    config = grpo_config(args, max_completion)
+    lora = lora_config(args)
     start = time.monotonic()
     with contextlib.ExitStack() as stack:
         url = args.url or stack.enter_context(run_env_server(args.data, "train", args.reward))
@@ -421,8 +495,9 @@ def main(argv=None) -> int:
             reward_funcs=[make_reward_func(max_completion)],
             environment_factory=partial(HonestCoderToolEnv, url),
             peft_config=lora,
+            callbacks=[StepLog(args.out / "steps.jsonl")],
         )
-        trainer.train()
+        trainer.train(resume_from_checkpoint=resume_from(args))
     wall = time.monotonic() - start
     args.out.mkdir(parents=True, exist_ok=True)
     summary = {
@@ -435,6 +510,7 @@ def main(argv=None) -> int:
         "max_tool_calling_iterations": MAX_TOOL_CALLING_ITERATIONS,
         "sampler_mix_per_step": mixes,
         "wall_seconds": round(wall),
+        "throughput": throughput.summarise(throughput.read(args.out / "steps.jsonl"), rollouts),
         "log_history": trainer.state.log_history,
     }
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")

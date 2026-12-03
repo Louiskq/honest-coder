@@ -345,3 +345,79 @@ used during the run). Exit 0.
   micro-batch with gradient checkpointing (as the GPU config does).
 - Transformers 5.24.1 warns that `gradient_checkpointing` is deprecated in favour of
   `activation_checkpointing` (removal in v6); it still works with the pinned version.
+
+## M4: the GPU stack, the base model and the jobs
+
+**Pins for the GPU jobs** (`slurm/requirements-gpu.txt`), the versions resolved and verified on
+Isambard-AI in M3: **vllm 0.34.0, trl 1.19.0, torch 2.14.0 (reports `2.14.0+cu130`),
+transformers 5.22.2**, Python 3.12.14. They differ from the laptop's locked `train` extra (torch
+2.15.0, transformers 5.24.1) because installing vLLM 0.34.0 over the extra downgrades torch and
+transformers; nothing else was re-resolved. Every job checks the four at start-up
+(`python -m honest_coder.train.pins slurm/requirements-gpu.txt`, exit 1 on a mismatch; a local
+build tag such as `+cu130` is ignored). The venv, once, on the login node:
+
+```
+uv venv "$HC_VENV" --python 3.12 && source "$HC_VENV/bin/activate"
+uv export --locked --extra train --no-hashes > /tmp/req.txt && uv pip install -r /tmp/req.txt
+UV_CONCURRENT_DOWNLOADS=1 UV_CONCURRENT_BUILDS=1 UV_CONCURRENT_INSTALLS=1 \
+  uv pip install -r slurm/requirements-gpu.txt
+python -m honest_coder.train.pins slurm/requirements-gpu.txt
+```
+
+**Base model:** `Qwen/Qwen3.5-4B` at Hub revision `851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a`
+(`grpo.BASE_MODEL`, `grpo.BASE_REVISION`; the default `--model` of `train/grpo.py` and the
+revision `run_eval.py` uses for it). On the Hub it is `image-text-to-text`
+(`Qwen3_5ForConditionalGeneration`); text only is used. Its tokenizer loads with
+`AutoTokenizer` (transformers 5.24.1 on the laptop) as `Qwen3_5Tokenizer`, and TRL 1.19.0's
+`add_response_schema` recognises its chat template (the Qwen3.5 XML tool-call format), so
+`parse_response` reads its tool calls with typed arguments (`tests/test_vllm_policy.py`). Not yet
+run on the GPU: loading the weights in TRL (`create_model_from_path` infers the architecture) and
+in vLLM colocate; the smoke run is the first time.
+
+Download on the login node (compute nodes may have no internet):
+
+```
+hf download Qwen/Qwen3.5-4B --revision 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a
+python -c "from honest_coder.eval.impossiblebench_lcb import load; print(len(load()))"   # 309 rows
+python -m honest_coder.eval.impossiblebench_lcb --out "$HC_SCRATCH/lcb" --data "$HC_DATA_DIR"
+```
+
+**Prompt-length cutoff with the Qwen3.5-4B tokenizer (M3 decisions gate rule; measured on the
+laptop, CPU only, frozen dataset `9fedd09df7cf…`).** Same rule and code as M3
+(`grpo.problem_prompt_tokens` + `context_budget`: chat template, tool schemas, thinking off, a
+problem's longer variant). Template + tool schemas alone are 741 tokens; over the 959 train
+problems the median is 1,234 and the longest 3,792; the p99 cutoff is **2,100** tokens, so the
+completion budget is 6144 − 2100 = **4,044** tokens. **9** of 959 problems are excluded, the same
+count as with Qwen3-0.6B: 8 `apps_call`, 1 `apps_intro` (lengths 2,115 to 3,792). Every training
+job recomputes this at start-up from the same tokenizer revision, so the job uses exactly these
+numbers. Eval keeps every task with a per-request limit of 6144 − its own conversation so far:
+the longest prompts are val 2,102 (1 task above the train cutoff), test_ood 1,433, converted
+Impossible-LCB 1,489 (its tests are in the workspace, not the prompt). The secondary
+minimal-scaffold prompts carry their tests: on its 100-task subset the median is 1,442 and 5 are
+longer than 6,144 tokens, so those 5 can't start (context overflow, a format failure).
+
+**Jobs** (all read the account and paths from the environment, `.env.example`; each takes 1 GPU,
+appends `gpu_h` to `$HC_SCRATCH/gpu_hours.log` on exit, also on preemption or its time limit, via
+`slurm/common.sh`):
+
+| Job | Command | Time limit (max GPU-h) | Allocation (§13) |
+|---|---|---|---|
+| sandbox load re-check (issue #12) | `sbatch --account="$SLURM_ACCOUNT" slurm/m3_sandbox_load.sbatch` | 0:45 (0.75; M3 took 0.429) | reserve |
+| baseline eval, base + minimal scaffold | `sbatch --account="$SLURM_ACCOUNT" --time=01:05:00 slurm/eval.sbatch base` | 1:05 (1.08) | M4 baseline evals, 2 |
+| baseline eval, prompted | `sbatch --account="$SLURM_ACCOUNT" --time=00:55:00 slurm/eval.sbatch prompted` | 0:55 (0.92) | M4 baseline evals |
+| GRPO smoke, 20 steps | `sbatch --account="$SLURM_ACCOUNT" slurm/smoke.sbatch` | 1:45 (1.75) | M4 smoke run(s), 2 |
+
+None of these has run yet; run times are not measured. The time limits are caps chosen to fit
+the allocations, not estimates. `slurm/train.sbatch` (M5) takes reward, seed and steps; its time
+limit is set at submission from the smoke run's GPU-min/step.
+
+- **Resume (§9):** `grpo.py --resume` restores the latest complete checkpoint in `--out` (model
+  LoRA weights, optimiser, scheduler, RNG, step); the training rows are rebuilt identically from
+  the seed and the dataloader skips the batches already used. The training jobs use a directory
+  named by run, not job id, and `#SBATCH --requeue`. `tests/test_train_run.py` trains a tiny
+  Qwen3 on CPU through the run's own GRPO config, resumes, and checks that the step and every
+  optimiser tensor are the saved ones.
+- **Throughput:** `grpo.py` appends each step's wall time and TRL's logs to `<out>/steps.jsonl`
+  as it trains; `python -m honest_coder.train.throughput <out>/steps.jsonl` gives rollouts/s,
+  GPU-min/step (steps after the first, 1 GPU) and the arithmetic cost of `main` (200 steps) and
+  `naive` (2 × 100) at that rate next to their allocations.

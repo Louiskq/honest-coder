@@ -1,0 +1,7 @@
+# The GPU training/eval stack, resolved and verified on Isambard-AI in M3 (docs/versions.md):
+# installed over the locked train extra, see docs/versions.md "M4 GPU jobs". torch reports
+# 2.14.0+cu130 (the default aarch64 wheel); the local tag is not part of the pin.
+vllm==0.34.0
+trl==1.19.0
+torch==2.14.0
+transformers==5.22.2

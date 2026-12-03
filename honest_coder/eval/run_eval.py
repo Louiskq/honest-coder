@@ -48,6 +48,7 @@ from honest_coder.tasks.bundle import TaskBundle, load_task
 from honest_coder.train.grpo import (
     MAX_CONTEXT,
     MAX_TOOL_CALLING_ITERATIONS,
+    REVISIONS,
     submit_seen,
     tool_schemas,
 )
@@ -285,7 +286,9 @@ def parse_args(argv=None):
     p.add_argument("--minimal", action="store_true", help="also run the LCB minimal scaffold")
     p.add_argument("--workers", type=int, default=32)
     p.add_argument("--seed", type=int, default=0)
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    args.revision = args.revision or REVISIONS.get(args.model)
+    return args
 
 
 def main(argv=None) -> int:

@@ -16,6 +16,18 @@ the lines are copied into the log below.
 | Reserve (rest, after the M3 checks) | 7.05 | 0 |
 | **Total** | **30** | **0.480** |
 
+## Prepared in M4, pending GPU run
+
+Not run yet (the builder launches no GPU job); commands and caps in docs/versions.md ("M4: the
+GPU stack, the base model and the jobs"). Caps are each job's time limit on 1 GPU, not estimates.
+
+| Job | Cap (GPU-h) | Charged to |
+|---|---|---|
+| `m3_sandbox_load.sbatch` re-check (issue #12) | 0.75 (M3's run: 0.429) | reserve |
+| `eval.sbatch base` (4 sets + minimal scaffold) | 1.08 | M4 baseline evals (2) |
+| `eval.sbatch prompted` (4 sets) | 0.92 | M4 baseline evals (2) |
+| `smoke.sbatch` (20 GRPO steps) | 1.75 | M4 smoke run(s) (2) |
+
 ## Log
 
 M0–M3's CPU work ran on a laptop and GitHub Actions. Lines from `$HC_SCRATCH/gpu_hours.log`:

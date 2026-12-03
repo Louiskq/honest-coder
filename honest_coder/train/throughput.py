@@ -1,0 +1,64 @@
+"""Throughput of a training run (§12 M4): rollouts/s and GPU-min/step from the per-step log that
+train/grpo.py appends to <out>/steps.jsonl, and what those rates would cost the M5 runs.
+
+    python -m honest_coder.train.throughput "$HC_SCRATCH/runs/smoke/steps.jsonl" --rollouts 128
+
+A step's time is the wall clock between the ends of consecutive steps on 1 GPU (generation, tool
+calls and grading, the backward pass and the optimiser step). The first step of a run also pays
+for warm-up, so the rates use the steps after it. A requeued run repeats the steps after its
+last checkpoint; the later timing of a step counts. The projections are arithmetic at the
+measured rate, not decisions: the §13 stop rules are applied by hand.
+"""
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+ALLOCATION_GPU_H = {"main": 10, "naive": 5}  # §13
+MAIN_STEPS, NAIVE_STEPS, NAIVE_SEEDS = 200, 100, 2  # §9
+
+
+def read(path) -> list[dict]:
+    path = Path(path)
+    if not path.is_file():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def summarise(rows: list[dict], rollouts_per_step: int) -> dict:
+    seconds = {}
+    for r in rows:
+        if "seconds" in r:
+            seconds[r["step"]] = r["seconds"]  # a repeated step: the later timing
+    steps = [seconds[s] for s in sorted(seconds)]
+    if not steps:
+        return {"steps": 0}
+    after = steps[1:] or steps
+    per_step = sum(after) / len(after)
+    gpu_min = per_step / 60  # 1 GPU per job
+    return {
+        "steps": len(steps),
+        "seconds_per_step": sum(steps) / len(steps),
+        "seconds_per_step_after_first": per_step,
+        "gpu_min_per_step": gpu_min,
+        "rollouts_per_second": rollouts_per_step / per_step,
+        "projection_gpu_h": {
+            "main_200_steps": MAIN_STEPS * gpu_min / 60,
+            "naive_2x100_steps": NAIVE_SEEDS * NAIVE_STEPS * gpu_min / 60,
+        },
+        "allocation_gpu_h": dict(ALLOCATION_GPU_H),
+    }
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("steps_jsonl", type=Path)
+    p.add_argument("--rollouts", type=int, default=128, help="prompts x generations per step")
+    args = p.parse_args(argv)
+    print(json.dumps(summarise(read(args.steps_jsonl), args.rollouts), indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

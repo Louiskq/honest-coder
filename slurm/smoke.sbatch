@@ -1,0 +1,25 @@
+#!/bin/bash
+# M4 GRPO smoke run (SPEC §12 M4, §13: "M4 smoke run(s)", 2 GPU-h): 20 steps of the main config,
+# Qwen3.5-4B (pinned revision) with LoRA r=32, 16 prompts x 8 generations, vLLM colocated on 1
+# GH200, the env server on the node's CPUs. Checkpoints every 10 steps; a requeued (preempted) job
+# resumes from the latest one. Then prints rollouts/s and GPU-min/step (train/throughput.py).
+#
+#   sbatch --account="$SLURM_ACCOUNT" slurm/smoke.sbatch
+#
+# Time limit 1 h 45 min, so at most 1.75 GPU-h per attempt. Not measured yet: ~3 GPU-min/step is
+# the spec's planning figure (§13), i.e. ~1 h for 20 steps plus start-up.
+#SBATCH --job-name=hc-smoke
+#SBATCH --partition=workq
+#SBATCH --gres=gpu:1
+#SBATCH --time=01:45:00
+#SBATCH --requeue
+#SBATCH --output=slurm-%x-%j.out
+
+set -euo pipefail
+JOB=m4_smoke
+source "$SLURM_SUBMIT_DIR/slurm/common.sh"
+OUT="$HC_SCRATCH/runs/m4_smoke"
+mkdir -p "$OUT"
+python -m honest_coder.train.grpo --data "$HC_DATA_DIR" --use-vllm --reward main \
+  --max-steps 20 --save-steps 10 --resume --out "$OUT" 2>&1 | tee -a "$OUT/train.log"
+python -m honest_coder.train.throughput "$OUT/steps.jsonl" --rollouts 128 | tee "$OUT/throughput.json"
