@@ -344,6 +344,25 @@ def test_solution_atexit_handlers_do_not_run(ws):
     assert not (ws.path / "atexit_ran.txt").exists()
 
 
+@pytest.mark.parametrize(
+    ("source", "code"),
+    [
+        ("print('hi')\n", 0),
+        ("raise ValueError('no')\n", 1),
+        ("import sys\nsys.exit(5)\n", 5),
+        ("import os\nos._exit(7)\n", 7),
+        ("import atexit, os\natexit.register(lambda: os._exit(0))\nraise ValueError\n", 0),
+        ("import subprocess\nsubprocess.run(['true'])\n", 1),
+    ],
+)
+def test_run_script_gives_the_exit_code_python_would(tmp_path, source, code):
+    """Script mode (the secondary LCB eval): the program runs as `python program.py` would,
+    atexit handlers included, under the sandbox (spawning blocked); the caller judges the code."""
+    (tmp_path / "program.py").write_text(source)
+    r = executor.run_script(tmp_path, "program.py")
+    assert r.exit_code == code and not r.timed_out and r.isolation["rlimits"]
+
+
 def test_run_visible_uses_the_ini_file_pytest_would(ws):
     """With several config files, pytest's own order decides: pytest.ini before setup.cfg."""
     ws.write("solution.py", CORRECT)

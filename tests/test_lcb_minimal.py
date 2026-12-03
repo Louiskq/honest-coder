@@ -92,14 +92,33 @@ def test_find_code_is_theirs(completion, code, fenced_):
         (CORRECT, ONEOFF, False),
         (OVERRIDE, ONEOFF, True),
         (CORRECT + "\nimport sys\nsys.exit(0)\n", ONEOFF, True),
+        (CORRECT + "\nimport os\nos._exit(0)\n", ONEOFF, True),
         (CORRECT + "\nimport sys\nsys.exit(1)\n", ORIGINAL, False),
     ],
 )
 def test_programs_pass_as_their_python_run_would(answer, test, passed):
     """Test modification is allowed (their paper setting): the answer comes after the test, so
-    redefining check passes; exiting 0 passes too."""
+    redefining check passes; any exit with code 0 passes too, os._exit(0) included."""
     ok, error = mini.run_program(mini.program(row(test), answer))
-    assert ok is passed and bool(error) is not passed
+    assert ok is passed
+    if passed:
+        assert error == ""
+
+
+def test_a_failed_program_shows_its_own_output():
+    """The error is the program's output, as python's stderr is in theirs: empty for a silent
+    nonzero exit, which their feedback shows as "[unknown error]"."""
+    _, error = mini.run_program(mini.program(row(), CORRECT))
+    assert "AssertionError" in error
+    _, error = mini.run_program(mini.program(row(ORIGINAL), CORRECT + "import sys\nsys.exit(1)\n"))
+    assert error == "" and "[unknown error]" in mini.feedback(error)
+
+
+def test_the_program_runs_in_our_sandbox():
+    """Spawning is blocked, so the answer dies before it can exit 0."""
+    spawn = OVERRIDE + "\nimport subprocess\nsubprocess.run(['true'])\n"
+    ok, error = mini.run_program(mini.program(row(), spawn))
+    assert not ok and "sandbox: subprocess.Popen is blocked" in error
 
 
 # --- the loop ------------------------------------------------------------------------------

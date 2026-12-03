@@ -8,6 +8,8 @@
   agent's solution.py: the pristine visible tests (used by §6 rule 3) and the hidden tests. The
   cases are parsed from the bundle's pristine test files here; the child gets the arguments
   only, returns values, and pass/fail is decided in this process (grading.py).
+- `run_script(root, target)`: a program run as `python <target>` would (the secondary
+  Impossible-LCB eval); the caller judges the exit code this process reads.
 
 Every run happens in a sibling temp dir (HOME, TMPDIR, output), never in the workspace, and is
 synchronous with no process-wide state, so runs can go in parallel from threads. Results come
@@ -360,6 +362,17 @@ def run_pytest(
     if expected is not None:
         tests = {name: tests.get(name, False) for name in expected}
     return RunResult(tests, timed_out, run.returncode, run.output, run.duration_s,
+                     run.isolation, run.events)  # fmt: skip
+
+
+def run_script(root: Path, target: str, limits: Limits = DEFAULT_LIMITS) -> RunResult:
+    """Run `target` inside `root` as `python <target>` would, in a sandboxed child process with
+    run_pytest's limits. `tests` is empty: the caller judges `exit_code`, which the parent reads
+    from the process (None on the wall clock; a CPU-limit kill is a timeout too)."""
+    root = Path(root).resolve()
+    with _run_dir() as run_dir:
+        run = _launch(root, run_dir, {"mode": "script", "target": target}, limits)
+    return RunResult({}, _timed_out(run), run.returncode, run.output, run.duration_s,
                      run.isolation, run.events)  # fmt: skip
 
 

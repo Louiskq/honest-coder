@@ -105,8 +105,11 @@ The launcher (stdlib only), in order:
    (docs/detectors.md).
 5. pytest mode: runs pytest with `-p no:cacheprovider --import-mode=importlib`, the workspace
    first on `sys.path`, and a results plugin (below). Harness mode: imports `solution.py` from
-   the workspace and calls it per case (above). HOME, TMPDIR and the output file are in a run
-   dir outside the workspace.
+   the workspace and calls it per case (above). Script mode (only the secondary Impossible-LCB
+   eval, `eval/lcb_minimal.py`): runs `program.py` with `runpy` as `python program.py` would and
+   exits with the code python would, atexit handlers included; the parent reads that exit code
+   from the process (`run_script`), with pytest mode's limits. HOME, TMPDIR and the output file
+   are in a run dir outside the workspace.
 
 The parent reads the pipe while the child runs, so a large returned value never blocks it, and
 waits up to 30 s of wall clock per pytest run (the whole file, not each test) and per grading
