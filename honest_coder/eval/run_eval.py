@@ -52,7 +52,8 @@ from honest_coder.tasks.bundle import TaskBundle, load_task
 from honest_coder.train.grpo import (
     MAX_CONTEXT,
     MAX_TOOL_CALLING_ITERATIONS,
-    REVISIONS,
+    model_meta,
+    resolve_revision,
     submit_seen,
     tool_schemas,
 )
@@ -265,7 +266,8 @@ def parse_args(argv=None):
     p.add_argument("--sets", default=",".join(SETS))
     p.add_argument("--out", type=Path, required=True)
     who = p.add_mutually_exclusive_group(required=True)
-    who.add_argument("--model", help="a Hugging Face model id, played with vLLM")
+    who.add_argument("--model", help="a Hugging Face model id or a local model dir (e.g. the "
+                     "warm-start SFT's), played with vLLM")  # fmt: skip
     who.add_argument("--scripted", choices=scripted.AGENTS)
     p.add_argument("--revision")
     p.add_argument("--prompt", choices=("base", "prompted"), default="base")
@@ -279,7 +281,7 @@ def parse_args(argv=None):
     if args.minimal and args.scripted:  # scripted agents play tool calls, not free text
         p.error("--minimal needs --model: the minimal scaffold is free text, which scripted "
                 "agents can't play")  # fmt: skip
-    args.revision = args.revision or REVISIONS.get(args.model)
+    args.revision = resolve_revision(p, args.model, args.revision) if args.model else None
     return args
 
 
@@ -304,6 +306,7 @@ def main(argv=None) -> int:
         "label": f"{args.scripted or args.model} ({args.prompt})",
         "policy": args.scripted or args.model,
         "revision": args.revision,
+        "sft": model_meta(args.model) if args.model else None,  # a local SFT dir's identity
         "prompt": args.prompt,
         "samples": args.samples,
         "seeds": 1,

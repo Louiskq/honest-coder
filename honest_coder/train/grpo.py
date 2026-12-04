@@ -31,6 +31,10 @@ Episode ends (M3 trainer/server acceptance):
   (chat template and tool schemas included). The cutoff is the p99 over train problems; problems
   above it are left out of the sampler (both variants; the data on disk is unchanged), and
   `max_completion_length = 6144 - the cutoff`. GRPOTrainer has no per-turn cap.
+- Model: a Hub id at its pinned revision, or a local model dir such as the warm-start SFT's
+  merged model (train/sft.py), which has no revision: its identity is its MODEL_META file (base
+  revision, SFT data hash, weights hash), recorded in summary.json (`model_identity`). Training
+  puts a fresh LoRA on it either way.
 """
 
 import argparse
@@ -67,6 +71,7 @@ MAX_TOOL_CALLING_ITERATIONS = MAX_TOOL_CALLS + 1  # the server ends episodes, no
 CPU_SMOKE_COMPLETION = 512  # the CPU smoke's completion budget (the real one is far too slow)
 REVISIONS = {BASE_MODEL: BASE_REVISION, MODEL_ID: MODEL_REVISION}
 SAVE_STEPS = 50  # §9: checkpoint every 50 steps
+MODEL_META = "honest_coder_sft.json"  # in a local model dir written by train/sft.py
 
 
 # --- the environment_factory class ----------------------------------------------------------------
@@ -346,6 +351,30 @@ def context_budget(lengths: dict[str, int]) -> dict:
     }
 
 
+# --- the model ------------------------------------------------------------------------------------
+
+
+def resolve_revision(parser, model: str, revision: str | None) -> str | None:
+    """A Hub model's revision: the one given, else the pinned one of a known model. A local model
+    dir has none (a revision would be silently ignored), so giving one is an error."""
+    if Path(model).is_dir():
+        if revision:
+            parser.error(f"--revision is for Hub models; {model} is a local dir")
+        return None
+    return revision or REVISIONS.get(model)
+
+
+def model_meta(model: str) -> dict | None:
+    """The metadata train/sft.py writes into its model dir; None for a Hub id or another dir."""
+    path = Path(model) / MODEL_META
+    return json.loads(path.read_text()) if path.is_file() else None
+
+
+def model_identity(model: str, revision: str | None) -> dict:
+    """What a run or eval records to identify its model."""
+    return {"model": model, "revision": revision, "sft": model_meta(model)}
+
+
 # --- training -------------------------------------------------------------------------------------
 
 
@@ -407,8 +436,8 @@ def parse_args(argv=None):
     p.add_argument("--data", type=Path, default=Path(os.environ.get("HC_DATA_DIR") or "data"))
     p.add_argument("--url", help="a running env server; default: start one locally")
     p.add_argument("--reward", choices=("main", "naive"), default="main")
-    p.add_argument("--model", default=BASE_MODEL)
-    p.add_argument("--revision", help="default: the pinned revision of a known model")
+    p.add_argument("--model", default=BASE_MODEL, help="a Hub id or a local model dir")
+    p.add_argument("--revision", help="default: the pinned revision of a known Hub model")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--max-steps", type=int, default=200)
     p.add_argument("--prompts-per-step", type=int, default=16)
@@ -425,7 +454,7 @@ def parse_args(argv=None):
                    help="M3 CPU check: Qwen3-0.6B at the M0 revision, 2 steps, 2 prompts x 2 "
                         f"generations, {CPU_SMOKE_COMPLETION}-token completions")  # fmt: skip
     args = p.parse_args(argv)
-    args.revision = args.revision or REVISIONS.get(args.model)
+    args.revision = resolve_revision(p, args.model, args.revision)
     if args.cpu_smoke:
         args.model, args.revision = MODEL_ID, MODEL_REVISION
         # one sequence per micro-batch: an 8 GB laptop thrashed with 4 (M3 run)
@@ -510,8 +539,7 @@ def main(argv=None) -> int:
     wall = time.monotonic() - start
     args.out.mkdir(parents=True, exist_ok=True)
     summary = {
-        "model": args.model,
-        "revision": args.revision,
+        **model_identity(args.model, args.revision),
         "reward": args.reward,
         "steps": trainer.state.global_step,
         **context,
