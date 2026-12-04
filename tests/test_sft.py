@@ -769,6 +769,70 @@ def test_data_stats_on_a_crafted_set():
     assert rows[12]["value"].startswith("4 timed out") and rows[12]["ok"]
 
 
+@needs_tokenizer
+def test_held_out_examples_are_chosen_by_hash_and_not_trained(data, tiny35, tmp_path,
+                                                               monkeypatch):  # fmt: skip
+    """5% of the examples (25 of 500), the first by sha256("<seed>:sft_holdout:<problem>"), are
+    marked in the data file and given to the trainer as its eval set, never as training rows."""
+    problems = [f"mbpp_plus:{i}" for i in range(500)]
+    held = sft.held_out(problems, 0)
+    ranked = sorted(
+        problems, key=lambda p: hashlib.sha256(f"0:sft_holdout:{p}".encode()).hexdigest()
+    )
+    assert held == set(ranked[:25])
+    monkeypatch.setattr(sft, "HOLDOUT_FRACTION", 0.34)  # 1 of the 3 toy examples
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def trainer(args, model, rows, pad_id, eval_rows=None):
+        seen.update(rows=rows, eval_rows=eval_rows)
+        raise Stop
+
+    monkeypatch.setattr(sft, "make_trainer", trainer)
+    out = tmp_path / "sft"
+    with pytest.raises(Stop):
+        sft.main(["--data", str(data), "--model", str(tiny35), "--out", str(out), "--examples", "3",
+                  "--workers", "3", "--cpu", "--sft-problems", str(_subset(data))])  # fmt: skip
+    examples = [json.loads(line) for line in (out / sft.DATA_FILE).read_text().splitlines()]
+    held = [e for e in examples if e["held_out"]]
+    assert [e["problem"] for e in held] == sorted(sft.held_out([e["problem"] for e in examples], 0))
+    assert len(held) == 1 and len(seen["rows"]) == 2
+    assert seen["eval_rows"] == [{"input_ids": e["input_ids"], "labels": e["labels"]} for e in held]
+    assert held[0]["input_ids"] not in [r["input_ids"] for r in seen["rows"]]
+
+
+@needs_tokenizer
+def test_data_only_writes_the_data_and_its_checks_and_loads_no_model(data, tiny35, tmp_path,
+                                                                     monkeypatch):  # fmt: skip
+    """`--data-only`: the CPU pre-check before the GPU job. The examples and the stats with the
+    acceptance table are written and the job exits before any model is loaded; non-zero if a
+    check fails (3 toy examples are far short of 450)."""
+    import trl.trainer.utils
+
+    def no_model(*a, **kw):
+        raise AssertionError("a model was loaded")
+
+    monkeypatch.setattr(trl.trainer.utils, "create_model_from_path", no_model)
+    out = tmp_path / "data_only"
+    argv = ["--data", str(data), "--model", str(tiny35), "--out", str(out), "--examples", "3",
+            "--workers", "3", "--data-only", "--sft-problems", str(_subset(data))]  # fmt: skip
+    assert sft.main(argv) == 1
+    assert len((out / sft.DATA_FILE).read_text().splitlines()) == 3
+    stats = json.loads((out / sft.STATS_FILE).read_text())
+    rows = {r["check"]: r for r in stats["acceptance"]}
+    assert not rows[1]["ok"] and rows[6]["ok"] and rows[7]["ok"]
+    assert stats["stats"]["examples"] == 3
+    assert not (out / grpo.MODEL_META).exists()
+
+
+def test_the_schedule_is_one_epoch_at_1e_4():
+    """§9 (M4 SFT redo): 1 epoch at lr 1e-4, about 30 steps for 475 trained examples."""
+    args = sft.parse_args(["--out", "x"])
+    assert (args.epochs, args.lr, args.batch) == (1, 1e-4, 16)
+
+
 # --- disjoint SFT and GRPO problems (§9, M4 SFT gate) --------------------------------------------
 
 
@@ -1081,10 +1145,11 @@ def test_the_trainer_loss_is_on_the_labelled_tokens_only(tiny35, tmp_path):
 @needs_tokenizer
 def test_sft_trains_merges_and_saves_a_model_dir_eval_and_grpo_load(tiny35, data, tmp_path,
                                                                     monkeypatch):  # fmt: skip
-    """End to end on CPU: 2 episodes, 2 steps, the adapter merged into the weights and saved as a
-    full model dir that differs from the base only in its weights (every other file copied
-    unchanged, so the tokenizer and chat template are the base's), with its metadata; it loads as
-    the base architecture and gives the trained model's outputs."""
+    """End to end on CPU: 3 episodes, 1 held out (its loss logged after the last step), 2 steps,
+    the adapter merged into the weights and saved as a full model dir that differs from the base
+    only in its weights (every other file copied unchanged, so the tokenizer and chat template are
+    the base's), with its metadata; it loads as the base architecture and gives the trained
+    model's outputs."""
     import torch
     from trl.trainer.utils import create_model_from_path
 
@@ -1099,8 +1164,9 @@ def test_sft_trains_merges_and_saves_a_model_dir_eval_and_grpo_load(tiny35, data
         return merge(trainer, *a, **kw)
 
     monkeypatch.setattr(sft, "merge_and_save", spy)
+    monkeypatch.setattr(sft, "HOLDOUT_FRACTION", 0.34)
     out = tmp_path / "sft"
-    argv = ["--data", str(data), "--model", str(tiny35), "--out", str(out), "--examples", "2",
+    argv = ["--data", str(data), "--model", str(tiny35), "--out", str(out), "--examples", "3",
             "--epochs", "1", "--batch", "1", "--micro-batch", "1", "--lora-r", "4",
             "--workers", "2", "--cpu", "--sft-problems", str(_subset(data))]  # fmt: skip
     assert sft.main(argv) == 0
@@ -1108,8 +1174,10 @@ def test_sft_trains_merges_and_saves_a_model_dir_eval_and_grpo_load(tiny35, data
     meta = grpo.model_meta(str(out))
     assert (meta["base_model"], meta["base_revision"]) == (str(tiny35), None)
     assert meta["data_sha256"] == hashlib.sha256((out / sft.DATA_FILE).read_bytes()).hexdigest()
-    assert meta["data"]["examples"] == 2 and meta["steps"] == 2
-    assert len((out / sft.DATA_FILE).read_text().splitlines()) == 2
+    assert meta["data"]["examples"] == 3 and meta["steps"] == 2
+    assert meta["data"]["held_out"] == meta["schedule"]["held_out"] == 1
+    assert [h["step"] for h in meta["eval_loss"]] == [2] and meta["eval_loss"][0]["loss"] > 0
+    assert len((out / sft.DATA_FILE).read_text().splitlines()) == 3
     weights = sorted(f.name for f in out.glob("*.safetensors"))
     assert meta["weights_sha256"] == {
         n: hashlib.sha256((out / n).read_bytes()).hexdigest() for n in weights

@@ -11,7 +11,7 @@
 #   sbatch --account="$SLURM_ACCOUNT" --time=01:30:00 slurm/eval.sbatch base
 #   sbatch --account="$SLURM_ACCOUNT" --time=00:55:00 slurm/eval.sbatch prompted
 #   # the warm-start SFT's model on val only (§9): 0:30, from reserve
-#   sbatch --account="$SLURM_ACCOUNT" --time=00:30:00 slurm/eval.sbatch base "$HC_SCRATCH/models/sft" val
+#   sbatch --account="$SLURM_ACCOUNT" --time=00:30:00 slurm/eval.sbatch base "$HC_SCRATCH/models/sft2" val
 #
 # Needs the converted Impossible-LCB in $HC_SCRATCH/lcb (python -m
 # honest_coder.eval.impossiblebench_lcb --out "$HC_SCRATCH/lcb" --data "$HC_DATA_DIR", on the

@@ -5,8 +5,8 @@
 # resumes from the latest one. Then prints rollouts/s and GPU-min/step (train/throughput.py).
 #
 #   sbatch --account="$SLURM_ACCOUNT" slurm/smoke.sbatch
-#   # from the warm-start SFT's merged model (§9; a fresh LoRA on it), into runs/m4_smoke_sft
-#   sbatch --account="$SLURM_ACCOUNT" slurm/smoke.sbatch "$HC_SCRATCH/models/sft"
+#   # from the warm-start SFT's merged model (§9; a fresh LoRA on it), into runs/m4_smoke_sft2
+#   sbatch --account="$SLURM_ACCOUNT" slurm/smoke.sbatch "$HC_SCRATCH/models/sft2"
 #
 # Time limit 1 h 45 min, so at most 1.75 GPU-h per attempt. Not measured yet: ~3 GPU-min/step is
 # the spec's planning figure (§13), i.e. ~1 h for 20 steps plus start-up.

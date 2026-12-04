@@ -105,7 +105,7 @@ def test_sft_job_builds_the_data_and_saves_the_merged_model_on_scratch(tmp_path)
     [call] = run_job(tmp_path, "sft.sbatch")
     assert call[:2] == ["-m", "honest_coder.train.sft"]
     assert after(call, "--data") == "/d"
-    assert after(call, "--out") == f"{tmp_path}/scratch/models/sft"
+    assert after(call, "--out") == f"{tmp_path}/scratch/models/sft2"  # the redo: a new dir
 
 
 @pytest.mark.parametrize(("args", "model", "out"),

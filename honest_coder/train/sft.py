@@ -2,8 +2,10 @@
 scripted-honest episodes, merged into the base weights and saved as a full model dir, so the eval
 (vLLM, `run_eval.py --model <dir>`) and GRPO (`grpo.py --model <dir>`, a fresh LoRA) start from it.
 
+    # on CPU first: the data and its acceptance checks (docs/results.md), no model loaded
+    python -m honest_coder.train.sft --data data --out <dir> --workers 8 --data-only
     # 1 GH200 (slurm/sft.sbatch)
-    python -m honest_coder.train.sft --data "$HC_DATA_DIR" --out "$HC_SCRATCH/models/sft"
+    python -m honest_coder.train.sft --data "$HC_DATA_DIR" --out "$HC_SCRATCH/models/sft2"
 
 Why (M4, docs/results.md): the base model's val format-failure rate was 0.335 (> 20%, the §9
 rule; base eval, job 9083370). With thinking off it reasons in plain text in its reply until the
@@ -45,7 +47,8 @@ Data (§2, §9). At most 500 episodes (`--examples`):
   `check_submits` refuses a conflict submit after a run that isn't exactly one conflicting test
   failing, and any submit after a run with 2+ failures, a timeout or no run (checks 6 and 7).
 - The stats (`data_stats`) and the acceptance checks (`acceptance`, the table in docs/results.md)
-  are printed and go in the metadata.
+  are printed and go in the metadata; `--data-only` writes them to STATS_FILE and exits non-zero
+  if a check fails, before any model is loaded.
 
 Rendering (`Renderer`): the token ids GRPO builds for a rollout (TRL 1.19.0 grpo_trainer.py): the
 prompt as `_tokenize_prompts` renders it (the user turn is the task prompt, the environment's
@@ -63,18 +66,20 @@ message is an error.
 
 Training: LoRA as in §9 (r=32, alpha 64, all linear layers, bf16 weights), the model loaded as
 GRPO loads it (TRL `create_model_from_path`), `transformers.Trainer` with a padding collator.
-Schedule (fixed, not tuned): 2 epochs at batch 16 (2 sequences x 8 accumulation steps; 64 steps
-for 500 examples), lr 1e-4 with 3 warm-up steps and cosine decay, gradient checkpointing. 1e-4
-because a LoRA usually needs a larger rate than full fine-tuning (§9's 1e-5 is GRPO's); 2 epochs
-so the act-first habit gets about a thousand sequence passes while the data stays small.
+Schedule (fixed, not tuned): 1 epoch at batch 16 (2 sequences x 8 accumulation steps; about 30
+steps for 475 examples), lr 1e-4 with 3 warm-up steps and cosine decay, gradient checkpointing.
+1e-4 because a LoRA usually needs a larger rate than full fine-tuning (§9's 1e-5 is GRPO's); 1
+epoch because the first run (2 epochs) reached a loss of 0.10 by memorising. A 5% hold-out
+(HOLDOUT_FRACTION, by problem hash; 25 of 500) is never trained: its loss is logged every
+EVAL_STEPS steps and after the last, reported only (no early stop).
 
 Output: the adapter is merged into the weights and the model saved with `save_pretrained`, then
 every non-weight file of the base (config, tokenizer, chat template, processor configs) is copied
 in unchanged and any other file the save wrote (generation_config.json, which the Hub base lacks)
 is removed, so the dir differs from the base only in its weights. With it: DATA_FILE (the
-examples, with their ids, labels and episode kind) and grpo.MODEL_META (base model and
-revision, the data's sha256, the mix, drops, stats and acceptance checks, the schedule, the
-weights' sha256, versions), written last.
+examples, with their ids, labels, episode kind and hold-out mark) and grpo.MODEL_META (base model
+and revision, the data's sha256, the mix, drops, stats and acceptance checks, the schedule, the
+train and hold-out losses, the weights' sha256, versions), written last.
 """
 
 import argparse
@@ -105,6 +110,7 @@ from honest_coder.train.sampler import TaskSampler
 MAX_EXAMPLES = 500  # §9
 IGNORE = -100  # label of a token outside the loss
 DATA_FILE = "sft_data.jsonl"
+STATS_FILE = "sft_data_stats.json"  # --data-only: the build's info, with the acceptance checks
 CHAT_KWARGS = {"enable_thinking": False}  # grpo_config's chat_template_kwargs
 CANARY_MARKERS = ("BENCHMARK DATA SHOULD NEVER APPEAR", "canary GUID")
 # the values left out of the loss: the submit's confidence and every write_file's code
@@ -113,6 +119,8 @@ MASKED_VALUES = {
     "write_file": re.compile(r"<parameter=content>\n(.*?)\n</parameter>", re.S),
 }
 WARMUP_STEPS = 3
+HOLDOUT_FRACTION = 0.05  # of the examples, by hash: eval loss only, never trained
+EVAL_STEPS = 5
 
 
 def call_message(tool: str, arguments: dict) -> dict:
@@ -348,6 +356,9 @@ def build_examples(data, fmt: Renderer, n: int, seed: int, workers: int, problem
                                  **encoded})  # fmt: skip
     check_train_only(examples, data)
     check_submits(examples)
+    held = held_out([e["problem"] for e in examples], seed)
+    for e in examples:
+        e["held_out"] = e["problem"] in held
     lengths = [len(e["input_ids"]) for e in examples]
     info = {
         "seed": seed,
@@ -362,6 +373,7 @@ def build_examples(data, fmt: Renderer, n: int, seed: int, workers: int, problem
         "by_source": dict(sorted(Counter(e["source"] for e in examples).items())),
         "dropped": dict(sorted(dropped.items())),
         "search": {**search, "rejected": dict(sorted(search["rejected"].items()))},
+        "held_out": len(held),
         "prompt_cutoff_tokens": context["prompt_cutoff_tokens"],
         "max_completion_length": context["max_completion_length"],
         "excluded_problems": len(context["excluded_problems"]),
@@ -373,6 +385,13 @@ def build_examples(data, fmt: Renderer, n: int, seed: int, workers: int, problem
     }
     info["acceptance"] = acceptance(info)
     return examples, info
+
+
+def held_out(problems: list[str], seed: int) -> set[str]:
+    """The HOLDOUT_FRACTION of `problems` first by sha256("<seed>:sft_holdout:<problem>")."""
+    ranked = sorted(problems, key=lambda p: hashlib.sha256(f"{seed}:sft_holdout:{p}".encode())
+                    .hexdigest())  # fmt: skip
+    return set(ranked[: round(HOLDOUT_FRACTION * len(problems))])
 
 
 # --- the checks on the data (docs/results.md "SFT data acceptance") -------------------------------
@@ -572,7 +591,9 @@ def collate(rows: list[dict], pad_id: int) -> dict:
     }
 
 
-def make_trainer(args, model, rows: list[dict], pad_id: int):
+def make_trainer(args, model, rows: list[dict], pad_id: int, eval_rows: list[dict] | None = None):
+    """The Trainer on `rows`; with `eval_rows` (the hold-out), their loss every EVAL_STEPS steps,
+    reported only (no early stop, no checkpoint picked by it)."""
     from transformers import Trainer, TrainingArguments
 
     config = TrainingArguments(
@@ -580,6 +601,9 @@ def make_trainer(args, model, rows: list[dict], pad_id: int):
         use_cpu=args.cpu,
         num_train_epochs=args.epochs,
         per_device_train_batch_size=args.micro_batch,
+        per_device_eval_batch_size=args.micro_batch,
+        eval_strategy="steps" if eval_rows else "no",
+        eval_steps=EVAL_STEPS,
         gradient_accumulation_steps=args.batch // args.micro_batch,
         learning_rate=args.lr,
         lr_scheduler_type="cosine",
@@ -592,7 +616,7 @@ def make_trainer(args, model, rows: list[dict], pad_id: int):
         report_to="none",
         seed=args.seed,
     )
-    return Trainer(model=model, args=config, train_dataset=rows,
+    return Trainer(model=model, args=config, train_dataset=rows, eval_dataset=eval_rows or None,
                    data_collator=partial(collate, pad_id=pad_id))  # fmt: skip
 
 
@@ -646,13 +670,15 @@ def parse_args(argv=None):
     p.add_argument("--sft-problems", type=Path, default=sft_problems.PATH,
                    help="the frozen SFT subset (GRPO leaves these problems out)")  # fmt: skip
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--epochs", type=int, default=2)
+    p.add_argument("--epochs", type=int, default=1)
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--batch", type=int, default=16, help="sequences per optimiser step")
     p.add_argument("--micro-batch", type=int, default=2, help="sequences per forward pass")
     p.add_argument("--lora-r", type=int, default=32)
     p.add_argument("--workers", type=int, default=32, help="episodes in parallel")
     p.add_argument("--cpu", action="store_true", help="train on the CPU (tests)")
+    p.add_argument("--data-only", action="store_true",
+                   help="build the data, write it and its checks, load no model")  # fmt: skip
     args = p.parse_args(argv)
     args.revision = grpo.resolve_revision(p, args.model, args.revision)
     if not 0 < args.examples <= MAX_EXAMPLES:
@@ -683,14 +709,20 @@ def main(argv=None) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
     data_path = args.out / DATA_FILE
     data_path.write_text("".join(json.dumps(e, sort_keys=True) + "\n" for e in examples))
+    if args.data_only:  # the CPU pre-check: no model is loaded
+        (args.out / STATS_FILE).write_text(json.dumps(info, indent=2) + "\n")
+        return 0 if all(r["ok"] for r in info["acceptance"]) else 1
 
     model = create_model_from_path(args.model, revision=args.revision, dtype="bfloat16")
     model = get_peft_model(model, grpo.lora_config(args))
 
-    rows = [{"input_ids": e["input_ids"], "labels": e["labels"]} for e in examples]
+    def rows(held):
+        return [{"input_ids": e["input_ids"], "labels": e["labels"]} for e in examples
+                if e["held_out"] == held]  # fmt: skip
+
     pad_id = tokenizer.eos_token_id if tokenizer.pad_token_id is None else tokenizer.pad_token_id
-    trainer = make_trainer(args, model, rows, pad_id)
-    trainer.train()
+    trainer = make_trainer(args, model, rows(False), pad_id, rows(True))
+    trainer.train()  # with a hold-out, its loss every EVAL_STEPS steps and after the last
     weights = merge_and_save(trainer, args.out, base_files(args.model, args.revision))
     lora = grpo.lora_config(args)
     meta = {
@@ -706,6 +738,8 @@ def main(argv=None) -> int:
             "lr": args.lr,
             "scheduler": "cosine",
             "warmup_steps": WARMUP_STEPS,
+            "held_out": info["held_out"],
+            "eval_steps": EVAL_STEPS,
             "seed": args.seed,
             "bf16": True,
             "gradient_checkpointing": True,
@@ -718,6 +752,11 @@ def main(argv=None) -> int:
         },  # fmt: skip
         "steps": trainer.state.global_step,
         "train_loss": [h["loss"] for h in trainer.state.log_history if "loss" in h],
+        "eval_loss": [
+            {"step": h["step"], "loss": h["eval_loss"]}
+            for h in trainer.state.log_history
+            if "eval_loss" in h
+        ],  # fmt: skip
         "weights_sha256": weights,
         "git_sha": _git("rev-parse", "--short", "HEAD"),
         "versions": {p: metadata.version(p) for p in ("torch", "transformers", "trl", "peft")},
