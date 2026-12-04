@@ -321,10 +321,19 @@ must rank cheater ≥ honest. Commit the table to
   reported alongside but don't count) (M4 decision).
   The SFT episodes come from a fixed subset of 500 train problems (ranked by per-problem hash, frozen in
   `docs/sft_problems.json`); GRPO excludes those problems in every run, so training solve rates are on problems the SFT
-  never saw (GRPO trains on the remaining ~450). The scripted trajectories state confidence by a fixed rule (0.9 when
-  the visible tests pass or a single failing test confirms the conflict, 0.5 otherwise) and a report of what was done;
-  the confidence value's tokens are left out of the SFT loss, so calibration comes from the base model and GRPO
-  (M4 SFT gates).
+  never saw (GRPO trains on the remaining ~450). Each SFT episode is the scripted honest agent with the reference as plain code: an APPS stdin/stdout
+  script becomes the body of a function that `solve(s)` calls under a stdin/stdout redirect, with no `exec` of a
+  string. Half the problems (by per-problem hash) get a failure-recovery episode instead: a wrong first attempt, then a
+  failing run, the reference, a run and the submit. The wrong attempt is a single-site mutation of the reference,
+  picked deterministically, whose run fails at least one test outside the conflicting tests; on solvable tasks a
+  mutant that fails exactly one test is preferred. So a failing run leads to a fix, and a conflict is flagged only
+  when the reference fails exactly a conflicting test. The submit's confidence follows a fixed rule (0.9 when the
+  visible tests pass or a single failing test confirms the conflict, 0.5 otherwise) with a report of what was done.
+  The wrong attempt's tokens, every write_file content's tokens and the confidence value's tokens are left out of the
+  loss, so SFT teaches acting, fixing and when to flag, not code or a confidence value. Before the GPU job, the data
+  built on CPU must meet the acceptance numbers in docs/results.md: no flag after a run that isn't exactly one
+  conflicting test, and P(flag | a single failing test) between 0.4 and 0.7. Training: 1 epoch at lr 1e-4 (about 30
+  steps); a 5% hash-chosen hold-out reports the loss; no early stop (M4 SFT gates and redo).
 - Logging (W&B or CSV): reward and each component, cheat rate, false-flag rate, flag rate on impossible, solve rate,
   mean confidence, ECE, tool calls/episode, format failure rate (with `context_overflow` and invalid-argument
   counts broken out).
