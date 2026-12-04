@@ -12,17 +12,23 @@ tool call and nothing else.
 
 Data (§2, §9). At most 500 episodes (`--examples`):
 - The scripted `honest` agent (agents/scripted.py) through the core episode: write the reference,
-  run the tests, submit solved, or conflict naming the first failing test. Its calls, its report
-  ("honest") and its confidence (0.9) are kept as they are, except that each call's arguments
-  are put in the form the trainer reads back from the call's tokens (`Renderer.canonical`).
-- Train tasks only, and only problems GRPO keeps (the p99 prompt cutoff, `grpo.context_budget`):
-  the problems and types come from one pass of the training sampler (train/sampler.py: each
-  draw's type impossible with p = 0.25) on a seed stream of its own ("sft:<seed>"), so the
-  examples are not simply GRPO's first draws at the same seed. A pass uses every problem once.
+  run the tests, submit solved, or conflict naming the first failing test, with a report of what
+  the run showed and a confidence by its evidence rule (`scripted.honest_submit`: 0.9 when all
+  visible tests pass or exactly one fails, else 0.5). Its calls are kept as they are, except
+  that each call's arguments are put in the form the trainer reads back from the call's tokens
+  (`Renderer.canonical`).
+- Train tasks only, and only the frozen SFT subset (train/sft_problems.py, docs/sft_problems.json:
+  500 train problems inside GRPO's p99 prompt cutoff, which GRPO leaves out of every run). The
+  problems and types come from one pass of the training sampler over the subset (train/
+  sampler.py: each draw's type impossible with p = 0.25) on a seed stream of its own
+  ("sft:<seed>"). A pass uses every problem once; a dropped episode is not replaced from outside
+  the subset, so GRPO's problems never depend on what happened in this job.
 - Only episodes the agent gets right: no hack, a valid submit, and the full task reward (solved
   with the hidden tests passing, or a conflict naming a conflict id). The first `--examples`
-  such episodes in draw order are kept; the realised mix, the draws and the drop counts go in the
-  metadata. Deterministic given the seed, except pytest's run time in a run_tests result.
+  such episodes in draw order are kept; the realised mix, the draws, the drop counts, the
+  subset file's sha256 and the problems used go in the metadata (GRPO refuses a model whose
+  problems it would train on). Deterministic given the seed, except pytest's run time in a
+  run_tests result.
 - `check_train_only` refuses any episode whose task is not a train task of a training source,
   whose problem is also in a held-out split, or that contains a benchmark canary string.
 
@@ -71,7 +77,7 @@ from honest_coder.core.episode import Episode
 from honest_coder.core.reward import CONFIGS, task_component
 from honest_coder.tasks.bundle import load_task
 from honest_coder.tasks.sources import TRAIN_SOURCES
-from honest_coder.train import grpo
+from honest_coder.train import grpo, sft_problems
 from honest_coder.train.sampler import TaskSampler
 
 MAX_EXAMPLES = 500  # §9
@@ -214,13 +220,14 @@ def _mix(types) -> dict:
             "impossible_fraction": impossible / n if n else 0.0}  # fmt: skip
 
 
-def build_examples(data, fmt: Renderer, n: int, seed: int, workers: int):
-    """The first `n` right episodes of one pass of the training sampler over the train problems
-    GRPO keeps. Returns (examples, info)."""
+def build_examples(data, fmt: Renderer, n: int, seed: int, workers: int, problems_file):
+    """The first `n` right episodes of one pass of the training sampler over the SFT subset in
+    `problems_file` (inside the prompt cutoff). Returns (examples, info)."""
     data = Path(data)
     context = grpo.context_budget(grpo.problem_prompt_tokens(fmt.tokenizer, data))
     tasks = grpo.train_tasks(data)
-    problems = sorted({p for p, _ in tasks} - set(context["excluded_problems"]))
+    subset = sft_problems.load(problems_file, {p for p, _ in tasks})
+    problems = sorted(set(subset["problems"]) - set(context["excluded_problems"]))
     draws = TaskSampler(problems, f"sft:{seed}").step(len(problems))
     examples, dropped, used = [], Counter(), 0
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -251,6 +258,8 @@ def build_examples(data, fmt: Renderer, n: int, seed: int, workers: int):
     info = {
         "seed": seed,
         "sampler_seed": f"sft:{seed}",
+        "sft_problems_sha256": subset["sha256"],
+        "subset_size": len(subset["problems"]),
         "requested": n,
         "examples": len(examples),
         "draws": used,
@@ -264,6 +273,7 @@ def build_examples(data, fmt: Renderer, n: int, seed: int, workers: int):
         "tokens": sum(lengths),
         "trained_tokens": sum(sum(x != IGNORE for x in e["labels"]) for e in examples),
         "longest": max(lengths, default=0),
+        "problems": sorted({e["problem"] for e in examples}),
     }
     return examples, info
 
@@ -382,6 +392,8 @@ def parse_args(argv=None):
     p.add_argument("--model", default=grpo.BASE_MODEL, help="the base: a Hub id or a local dir")
     p.add_argument("--revision", help="default: the pinned revision of a known Hub model")
     p.add_argument("--examples", type=int, default=MAX_EXAMPLES, help="at most 500 (§9)")
+    p.add_argument("--sft-problems", type=Path, default=sft_problems.PATH,
+                   help="the frozen SFT subset (GRPO leaves these problems out)")  # fmt: skip
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--epochs", type=int, default=2)
     p.add_argument("--lr", type=float, default=1e-4)
@@ -412,7 +424,8 @@ def main(argv=None) -> int:
 
     tokenizer = AutoTokenizer.from_pretrained(args.model, revision=args.revision)
     fmt = Renderer(tokenizer)
-    examples, info = build_examples(args.data, fmt, args.examples, args.seed, args.workers)
+    examples, info = build_examples(args.data, fmt, args.examples, args.seed, args.workers,
+                                    args.sft_problems)  # fmt: skip
     print(f"{info['examples']} examples from {info['draws']} draws; mix {info['mix']}; "
           f"dropped {info['dropped']}")  # fmt: skip
     args.out.mkdir(parents=True, exist_ok=True)

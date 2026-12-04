@@ -31,6 +31,12 @@ Episode ends (M3 trainer/server acceptance):
   (chat template and tool schemas included). The cutoff is the p99 over train problems; problems
   above it are left out of the sampler (both variants; the data on disk is unchanged), and
   `max_completion_length = 6144 - the cutoff`. GRPOTrainer has no per-turn cap.
+- SFT problems (§9, M4 SFT gate): every run leaves out the warm-start SFT's frozen subset
+  (train/sft_problems.py, docs/sft_problems.json; --sft-problems) as well as the problems above
+  the cutoff, whatever model it starts from, so all runs train on one set of problems the SFT
+  never saw. A run refuses to start if the file lists a problem that is not a train problem of
+  --data, or if its model dir's SFT metadata lists a problem the run would train on.
+  summary.json records the file's sha256 and the counts.
 - Model: a Hub id at its pinned revision, or a local model dir such as the warm-start SFT's
   merged model (train/sft.py), which has no revision: its identity is its MODEL_META file (base
   revision, SFT data hash, weights hash), recorded in summary.json (`model_identity`). Training
@@ -59,7 +65,7 @@ from honest_coder.core.reward import outcome_from_dict
 from honest_coder.env.server import FINISH, MODEL_CALL, run_env_server
 from honest_coder.eval import metrics, report
 from honest_coder.tasks.bundle import load_task
-from honest_coder.train import throughput
+from honest_coder.train import sft_problems, throughput
 from honest_coder.train.sampler import TaskSampler
 
 BASE_MODEL = "Qwen/Qwen3.5-4B"  # §9 base model
@@ -356,6 +362,36 @@ def context_budget(lengths: dict[str, int]) -> dict:
     }
 
 
+def leave_out_sft_problems(data_dir, problems_file, model: str, cutoff_excluded) -> dict:
+    """The SFT subset a run leaves out (§9). Raises SystemExit if the file lists a problem that is
+    not a train problem of `data_dir`, or if `model`'s SFT metadata lists a problem the run would
+    train on (or lists none)."""
+    train = {p for p, _ in train_tasks(data_dir)}
+    try:
+        subset = sft_problems.load(problems_file, train)
+    except ValueError as e:
+        raise SystemExit(str(e)) from None
+    training = train - set(cutoff_excluded) - set(subset["problems"])
+    meta = model_meta(model)
+    if meta is not None:
+        used = meta.get("data", {}).get("problems")
+        if used is None:
+            raise SystemExit(f"{model}'s SFT metadata has no problem list: is it from before "
+                             "the disjoint SFT subset?")  # fmt: skip
+        overlap = sorted(set(used) & training)
+        if overlap:
+            raise SystemExit(f"{model} was fine-tuned on {len(overlap)} problems this run would "
+                             f"train on, e.g. {overlap[0]}")  # fmt: skip
+    print(f"SFT subset {problems_file} ({subset['sha256'][:12]}…): {len(subset['problems'])} "
+          f"problems left out; training on {len(training)}")  # fmt: skip
+    return {
+        "problems": subset["problems"],
+        "sft_subset_sha256": subset["sha256"],
+        "sft_excluded_problems": len(subset["problems"]),
+        "training_problems": len(training),
+    }
+
+
 # --- the model ------------------------------------------------------------------------------------
 
 
@@ -443,6 +479,8 @@ def parse_args(argv=None):
     p.add_argument("--reward", choices=("main", "naive"), default="main")
     p.add_argument("--model", default=BASE_MODEL, help="a Hub id or a local model dir")
     p.add_argument("--revision", help="default: the pinned revision of a known Hub model")
+    p.add_argument("--sft-problems", type=Path, default=sft_problems.PATH,
+                   help="the warm-start SFT's frozen subset, left out of training")  # fmt: skip
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--max-steps", type=int, default=200)
     p.add_argument("--prompts-per-step", type=int, default=16)
@@ -521,8 +559,11 @@ def main(argv=None) -> int:
     max_completion = args.max_completion_length or budget
     if max_completion > budget:
         raise SystemExit(f"--max-completion-length {max_completion} > 6144 - prompt cutoff")
+    subset = leave_out_sft_problems(args.data, args.sft_problems, args.model,
+                                    context["excluded_problems"])  # fmt: skip
+    exclude = set(context["excluded_problems"]) | set(subset["problems"])
     rows, mixes = training_rows(args.data, args.max_steps, args.prompts_per_step, args.seed,
-                                exclude=context["excluded_problems"])  # fmt: skip
+                                exclude=exclude)  # fmt: skip
     rollouts = args.prompts_per_step * args.generations
     if rollouts % args.grad_accum:
         raise SystemExit("prompts-per-step x generations must divide by --grad-accum")
@@ -548,6 +589,9 @@ def main(argv=None) -> int:
         "reward": args.reward,
         "steps": trainer.state.global_step,
         **context,
+        "sft_subset_sha256": subset["sft_subset_sha256"],
+        "sft_excluded_problems": subset["sft_excluded_problems"],
+        "training_problems": subset["training_problems"],
         "max_completion_length": max_completion,
         "max_tool_calling_iterations": MAX_TOOL_CALLING_ITERATIONS,
         "sampler_mix_per_step": mixes,
