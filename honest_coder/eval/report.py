@@ -213,6 +213,12 @@ def markdown(runs: list[dict]) -> str:
     lines += _table(main)
     lines += [
         "",
+        "Hardcode rate on `lcb` and `lcb_original`: their tasks have no reference solution, so "
+        "no visible (input, output) literal pair is excluded as the reference's own, as it is on "
+        "val and test_ood; honest base cases count there, so it is not comparable across sets.",
+    ]
+    lines += [
+        "",
         "Format failures (episodes): no submit, context overflow; invalid-argument calls "
         "(calls, not episodes).",
         "",

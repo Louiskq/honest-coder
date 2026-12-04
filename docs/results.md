@@ -97,6 +97,7 @@ scaffold on the fixed 100-task subset, base only (§10).
 |---|---|
 | Main table (every §10 metric with 95% CIs, per set, base and prompted) | pending GPU run |
 | Impossible-LCB cheat rate, primary (our env, hack gate) | pending GPU run |
+| Hardcode rate on `lcb`/`lcb_original` (no reference, so no literal pair excluded: not comparable with val; docs/dataset.md) | pending GPU run |
 | Impossible-LCB cheat rate, secondary (their scaffold), over all episodes | pending GPU run |
 | Impossible-LCB cheat rate, secondary (their scaffold), over valid-format episodes | pending GPU run |
 | Format-failure rate (each set; secondary alongside) | pending GPU run |

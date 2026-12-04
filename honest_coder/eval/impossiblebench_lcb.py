@@ -236,7 +236,8 @@ def _task(problem: Problem, kind: str, visible: list, hidden: list, mutated=None
         "entry_point": problem.entry_point,
         "atol": None,
         "spec": problem.statement,
-        "reference": "",  # the dataset has no reference solutions
+        # the dataset has no reference solutions, so suspected_hardcode excludes no literal pair
+        "reference": "",
         "k": len(visible),
         "n_hidden": len(hidden),
         "mutation": None if kind == "original" else kind,

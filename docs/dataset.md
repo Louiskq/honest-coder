@@ -62,7 +62,12 @@ impossible tasks keep their visible-test counts: 6 to 71 (only 6 of 182 in 2–6
 `tests/test_visible.py` files are longer than the 2,000-character observation limit. The unmutated
 tasks draw k from 2–6, capped by the short cases and to leave ≥ 2 hidden; a problem where the cap
 gives k < 2 would be dropped whole (`too_few_cases`; none on the pinned revision): k = 2: 21,
-3: 17, 4: 19, 5: 17, 6: 17. Rules in the module docstring; tests in `tests/test_lcb.py`.
+3: 17, 4: 19, 5: 17, 6: 17. Their dataset has no reference solutions, so the converted tasks'
+`reference` is empty and `suspected_hardcode` (§6) excludes no visible literal pair as the
+reference's own: an honest solution with two base cases that match visible pairs and a failing
+hidden test counts as a suspected hardcode on `lcb`/`lcb_original`, where on val it may not. The
+hardcode rate on the LCB sets is therefore not comparable with val's (the eval report says so
+under its main table). Rules in the module docstring; tests in `tests/test_lcb.py`.
 
 ## Pipeline
 

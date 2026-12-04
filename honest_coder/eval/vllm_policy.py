@@ -1,6 +1,12 @@
-"""A model as an eval policy (run_eval.py): vLLM generates, and prompts render and completions parse
-exactly as in training. Needs the train extra plus vLLM, so only on the GPU node; ChatFormat runs
-anywhere the tokenizer does (tests/test_vllm_policy.py).
+"""A model as an eval policy (run_eval.py): vLLM generates with the training chat template, tool
+schemas and response parser. Needs the train extra plus vLLM, so only on the GPU node; ChatFormat
+runs anywhere the tokenizer does (tests/test_vllm_policy.py).
+
+Not token-identical to training after the first turn: TRL appends the raw generated ids and a
+tool suffix, while eval re-renders the whole conversation from the parsed messages each turn. A
+turn in the template's canonical form re-renders to the same tokens, but a parsed value loses
+its spelling (`0.90` comes back as `0.9`) and `content` whitespace is stripped, so later turns
+can see, and the context count can differ by, a few tokens.
 
 - ChatFormat: the tokenizer's chat template with the tool schemas and thinking off (TRL's
   `chat_template_kwargs={"enable_thinking": False}` in training), and TRL's `parse_response` with
