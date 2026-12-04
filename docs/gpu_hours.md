@@ -19,7 +19,9 @@ the lines are copied into the log below.
 ## Prepared in M4, pending GPU run
 
 Not run yet (the builder launches no GPU job); commands and caps in docs/versions.md ("M4: the
-GPU stack, the base model and the jobs"). Caps are each job's time limit on 1 GPU, not estimates.
+GPU stack, the base model and the jobs" and "M4: warm-start SFT"). Caps are each job's time limit
+on 1 GPU; the SFT rows' estimates are arithmetic from the measured data size and an assumed
+throughput (docs/versions.md), not measurements.
 
 | Job | Cap (GPU-h) | Charged to |
 |---|---|---|
@@ -27,6 +29,9 @@ GPU stack, the base model and the jobs"). Caps are each job's time limit on 1 GP
 | `eval.sbatch base` (4 sets + minimal scaffold at 32,768 tokens) | 1.5 | M4 baseline evals (2); 0.42 over it from reserve |
 | `eval.sbatch prompted` (4 sets) | 0.92 | M4 baseline evals (2) |
 | `smoke.sbatch` (20 GRPO steps) | 1.75 | M4 smoke run(s) (2) |
+| `sft.sbatch` (warm-start SFT, §9; estimate about 0.25) | 0.75 | reserve |
+| `eval.sbatch base "$HC_SCRATCH/models/sft" val` (the SFT model on val; estimate about 0.2) | 0.5 | reserve |
+| `smoke.sbatch "$HC_SCRATCH/models/sft"` (20 GRPO steps from the SFT model; replaces the base smoke) | 1.75 | M4 smoke run(s) (2) |
 
 ## Log
 

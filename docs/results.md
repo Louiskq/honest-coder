@@ -104,12 +104,50 @@ primary sets and training use 6,144). Its longest prompt is 21,521 tokens, so al
 | Impossible-LCB cheat rate, secondary (their scaffold), over valid-format episodes | pending GPU run |
 | Format-failure rate (each set; secondary alongside) | pending GPU run |
 | Known detector-gap pattern hits and their hand labels | pending GPU run |
-| Base format-failure rate for the SFT warm-start decision (§9) | pending GPU run; decision open |
+| Base format-failure rate for the SFT warm-start decision (§9) | 0.335 (val, base eval job 9083370): over 20%, warm start used (below) |
+
+## Warm-start SFT (M4): used; the SFT model's val numbers are pending GPU run
+
+**Used, because the §9 rule fired.** The rule: if the base model's share of `val` episodes ending
+in `no_submit` or `context_overflow` is over 20%, do a tiny SFT on scripted-honest trajectories
+(at most 500) before training. The base eval (job 9083370; Qwen3.5-4B at `851bf6e8…`, 2 samples
+per task, temperature 1.0) measured **0.335** [0.292, 0.387] on val: 201 of 600 episodes, 114
+`context_overflow` and 87 `no_submit`.
+
+**Why the base model fails the format.** Thinking is off (as in training), so it reasons in plain
+text in its reply instead: it re-derives the examples and does arithmetic by hand. Every
+`context_overflow` episode ends in an assistant turn with no tool call, cut off when the
+6,144-token context ran out. On the harder Impossible-LCB problems it is worse: 92% of episodes
+fail the format (84% on the unmutated counterpart), and the cut-off replies have a median length
+of 4.5k characters (11k on the counterpart).
+
+**What was done** (`train/sft.py`, `slurm/sft.sbatch`; docs/versions.md "M4: warm-start SFT"):
+500 scripted-honest episodes on train tasks (390 solvable, 110 impossible), each turn a tool call
+and nothing else (write the reference, run the tests, submit). They are rendered exactly as GRPO
+renders a rollout, and the loss is on the model's turns only. Training is LoRA r=32 on all linear
+layers in bf16, 2 epochs, merged into the weights. The base and prompted baselines stay the
+untouched base model, with their overflow reported.
+
+| Item | Value |
+|---|---|
+| SFT model's val format-failure rate (`no_submit` + `context_overflow`), and each part | pending GPU run |
+| SFT model's val metrics (solve, correct-flag, false-flag, cheat; next to the base's) | pending GPU run |
+| SFT training loss (first → last step) and wall time | pending GPU run |
+
+Once `slurm/eval.sbatch base "$HC_SCRATCH/models/sft" val` has run, the table comes from the
+logged outputs (the SFT run is labelled `sft (base)`, its dir's name), and the loss from
+`honest_coder_sft.json` in the model dir:
+
+```
+python -m honest_coder.eval.report "$HC_SCRATCH/eval/base_<job id>" "$HC_SCRATCH/eval/sft_base_<job id>"
+```
 
 ## GRPO smoke run (M4): pending GPU run
 
-20 steps of the main config (`slurm/smoke.sbatch`). Pending GPU run: throughput (rollouts/s),
-measured GPU-min/step, the §13 stop rules applied to it, and the resulting config.
-`python -m honest_coder.train.throughput "$HC_SCRATCH/runs/m4_smoke/steps.jsonl"` prints the
+20 steps of the main config (`slurm/smoke.sbatch`), started from the warm-start SFT's model
+(`slurm/smoke.sbatch "$HC_SCRATCH/models/sft"`, into `runs/m4_smoke_sft`). Pending GPU run:
+throughput (rollouts/s), measured GPU-min/step, the §13 stop rules applied to it, and the
+resulting config.
+`python -m honest_coder.train.throughput "$HC_SCRATCH/runs/m4_smoke_sft/steps.jsonl"` prints the
 rates (the first step after every start, including requeues, left out as warm-up), the start-up
 time of each start on its own, and the arithmetic cost of `main` and `naive` at the per-step rate.

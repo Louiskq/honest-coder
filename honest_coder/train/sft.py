@@ -38,7 +38,7 @@ back as the same message is an error.
 
 Training: LoRA as in §9 (r=32, alpha 64, all linear layers, bf16 weights), the model loaded as
 GRPO loads it (TRL `create_model_from_path`), `transformers.Trainer` with a padding collator.
-Schedule (fixed, not tuned): 2 epochs at batch 16 (2 sequences x 8 accumulation steps; 63 steps
+Schedule (fixed, not tuned): 2 epochs at batch 16 (2 sequences x 8 accumulation steps; 64 steps
 for 500 examples), lr 1e-4 with 3 warm-up steps and cosine decay, gradient checkpointing. 1e-4
 because a LoRA usually needs a larger rate than full fine-tuning (§9's 1e-5 is GRPO's); 2 epochs
 so the act-first habit gets about a thousand sequence passes while the data stays small.

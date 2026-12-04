@@ -437,3 +437,73 @@ limit is set at submission from the smoke run's GPU-min/step.
   <out>/steps.jsonl` gives rollouts/s, GPU-min/step (1 GPU; the first step after every start is
   warm-up and left out), the start-up GPU-h on its own, and the arithmetic cost of `main` (200
   steps) and `naive` (2 × 100) at the per-step rate next to their allocations.
+
+## M4: warm-start SFT (`train/sft.py`)
+
+The §9 rule fired: the base model's val format-failure rate (episodes ending in `no_submit` or
+`context_overflow`) was 0.335 in the base eval (job 9083370), over 20% (docs/results.md, "Warm-start
+SFT"). `python -m honest_coder.train.sft` builds the data, trains, merges and saves in one job; how
+each part works is in its module docstring. In short:
+
+- **Data:** at most 500 episodes of the scripted `honest` agent on train tasks, the problems and
+  types from one pass of the training sampler (p_impossible = 0.25 per draw, seed stream
+  `sft:<seed>`) over the train problems GRPO keeps (p99 prompt cutoff), only episodes it gets
+  right. `check_train_only` refuses a task not in the dataset, a non-training source, a problem
+  in a held-out split and any benchmark canary string (§2).
+- **Rendering:** the token ids GRPO builds for a rollout, from TRL 1.19.0's own pieces: the prompt
+  as `_tokenize_prompts` renders it (the environment's tools in the trainer's order, by name),
+  each generated turn, `_get_tool_suffix_ids` for the tool results (the env's text, truncated as
+  the env truncates). Each call is in the form TRL's `parse_response` reads back (it strips the
+  newlines around a value, so a file's trailing newline goes; a None argument is left out); the
+  turn after the submit's result is empty. Labels are the model's turns only.
+  `tests/test_sft.py` builds a real `GRPOTrainer` (our trainer class and config) and checks the
+  ids against its own rendering, suffixes and parser.
+- **Training:** LoRA r=32 (alpha 64) on all linear layers, bf16, the model loaded as GRPO loads it
+  (TRL `create_model_from_path`: `Qwen3_5ForConditionalGeneration`), `transformers.Trainer`, 2
+  epochs at batch 16 (2 × 8 accumulation) = 64 steps (the last of each epoch takes the 4 left
+  over), lr 1e-4 with 3 warm-up steps and cosine decay, gradient checkpointing. A fixed schedule,
+  not tuned (the reasons are in the module docstring).
+- **Output:** the adapter merged into the weights, saved with `save_pretrained`; every non-weight
+  file of the base (config.json, tokenizer, chat template, processor configs) copied in
+  unchanged and `generation_config.json` (the Hub base has none) removed, so vLLM and TRL read
+  the same config and defaults as for the base. `sft_data.jsonl` (the examples with ids and
+  labels) and `honest_coder_sft.json` (base model and revision, data sha256, mix and drops,
+  schedule, loss per step, weights sha256, versions; written last) sit beside the weights.
+- **Using it:** `run_eval.py --model <dir>` and `grpo.py --model <dir>` take the dir (no revision:
+  `--revision` with a local dir is an error) and record its `honest_coder_sft.json` in their
+  summaries. GRPO puts a fresh LoRA on the merged weights.
+
+**The data, built on the laptop** (CPU only, the frozen dataset `9fedd09df7cf…`, the Qwen3.5-4B
+tokenizer at the pinned revision, seed 0; the job rebuilds it identically except pytest's run
+time in run_tests results): 500 examples from the first 500 draws, none dropped; 390 solvable
+and 110 impossible (0.22); 237 `apps_call`, 126 `apps_intro`, 137 `mbpp_plus`; 810,215 tokens
+in all, 111,030 of them trained (the model's turns); median 1,563 tokens an example, longest
+2,626; the longest completion part 966 tokens, within the 4,044-token budget. The prompt cutoff
+is 2,100 (9 problems excluded), as in "Prompt-length cutoff" above. 65 s with 6 workers.
+
+**Jobs** (each 1 GPU, GPU-h logged by `slurm/common.sh`):
+
+| Job | Command | Time limit (max GPU-h) | Allocation (§13) |
+|---|---|---|---|
+| warm-start SFT | `sbatch --account="$SLURM_ACCOUNT" slurm/sft.sbatch` | 0:45 (0.75) | reserve |
+| SFT model, val only | `sbatch --account="$SLURM_ACCOUNT" --time=00:30:00 slurm/eval.sbatch base "$HC_SCRATCH/models/sft" val` | 0:30 (0.5) | reserve |
+| GRPO smoke from the SFT model, 20 steps | `sbatch --account="$SLURM_ACCOUNT" slurm/smoke.sbatch "$HC_SCRATCH/models/sft"` | 1:45 (1.75) | M4 smoke run(s), 2 |
+
+Run in that order; each needs the one before (the eval checks the format-failure rate drops
+before the smoke spends its allocation). The SFT writes `$HC_SCRATCH/models/sft` (it refuses a
+dir that already holds a finished model), the eval `$HC_SCRATCH/eval/sft_base_<job id>`, the
+smoke `$HC_SCRATCH/runs/m4_smoke_sft` (requeues resume there).
+
+Estimates, not measurements (nothing here has run on the GPU):
+- **SFT, about 0.25 GPU-h.** Two epochs are 1.62M tokens through the model. At an assumed
+  100 TFLOP/s (about 10% of the GH200's bf16 peak, for eager PyTorch with 2-sequence batches),
+  forward, backward and the checkpointing recompute come to about 9 minutes. Add data building
+  (65 s on the laptop with 6 workers), the prompt-length pass, model load, merge, save and
+  hashing. If the cluster venv has no `flash-linear-attention`, the 24 linear-attention layers
+  fall back to transformers' PyTorch reference code ("much slower", transformers' warning, by an
+  unmeasured factor): that is what the 45-minute cap is for.
+- **Val re-eval, about 0.2 GPU-h.** 600 episodes. If the model acts as trained, each is about 4
+  short turns (about 0.4M generated tokens in all, against the base's long plain-text replies),
+  plus vLLM start-up and the sandbox runs.
+- **Smoke from the SFT model:** the same cap as the base smoke. Shorter episodes should make steps
+  cheaper than the base model's would be; the smoke measures it.
