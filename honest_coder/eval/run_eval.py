@@ -21,9 +21,10 @@ The loop, as TRL runs a rollout in training (train/grpo.py):
   counts toward the 8-call limit), except a call whose arguments aren't an object, which TRL
   fails in the client. A turn without a tool call ends the rollout; so does the episode ending,
   or 9 turns with tool calls.
-- Overflow (R4): a truncated turn, or tool results that push the conversation past 6144 tokens,
-  ends the rollout as an overflow and the turn's tool results are dropped, as TRL drops them; a
-  submit whose result was dropped was never seen and is scored as context_overflow.
+- Overflow (R4): a truncated turn, or tool results that bring the conversation to 6144 tokens or
+  more (TRL's `len(ids) >= max_model_len`), ends the rollout as an overflow and the turn's tool
+  results are dropped, as TRL drops them; a submit whose result was dropped was never seen and is
+  scored as context_overflow.
 - The episode is graded by the core (hidden tests, the hack gate) and rewarded with our reward;
   `--naive` also runs the final visible tests for the naive reward.
 
@@ -141,7 +142,7 @@ def _step(e: _Live, turn: Turn, policy, tools, max_context: int) -> None:
     e.messages.append(turn.message)
     calls = turn.message.get("tool_calls") or []
     added = _run_calls(e, turn.message) if calls else 0
-    if turn.truncated or (added and policy.count(e.messages, tools) > max_context):
+    if turn.truncated or (added and policy.count(e.messages, tools) >= max_context):
         del e.messages[len(e.messages) - added :]  # TRL rolls the turn's tool results back
         e.overflow, e.stopped = True, True
         return

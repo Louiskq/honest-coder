@@ -169,6 +169,15 @@ def test_a_submit_whose_result_does_not_fit_is_context_overflow(tasks):
     assert row["outcome"]["status"] == "solved" and not row["overflow"]
 
 
+def test_a_submit_result_that_exactly_fills_the_context_is_context_overflow(tasks):
+    """TRL rolls a turn back when the conversation reaches max_model_len (`>=`), not only past
+    it: user + assistant + tool at 1000 tokens each is exactly 3000."""
+    turns = [Turn(assistant(SUBMIT), False)]
+    row = one(tasks[0], ListPolicy(turns, per_message=1000), max_context=3000)
+    assert row["overflow"] and row["outcome"]["format_failure"] == "context_overflow"
+    assert row["outcome"]["status"] is None and row["reward"] == 0.0
+
+
 def test_a_prompt_longer_than_the_context_is_context_overflow(tasks):
     policy = ListPolicy([Turn(assistant(SUBMIT), False)], per_message=7000)
     row = one(tasks[0], policy)
