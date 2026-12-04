@@ -278,7 +278,8 @@ def test_episodes_are_deterministic_given_the_seed(data, fmt, built):
 def test_labels_cover_the_models_own_turns_only(built, fmt):
     """The loss is on the tokens the model generates in a rollout: its 4 turns (write the
     reference, run the tests, submit, then the empty turn after the submit's result), each through
-    its end-of-turn token. Not the prompt, the chat-template turn headers or a tool result."""
+    its end-of-turn token, except the submit's confidence value. Not the prompt, the chat-template
+    turn headers or a tool result."""
     for e in built[0]:
         ids, labels = e["input_ids"], e["labels"]
         assert len(ids) == len(labels)
@@ -289,7 +290,10 @@ def test_labels_cover_the_models_own_turns_only(built, fmt):
         turns = [m for m in e["messages"] if m["role"] == "assistant"]
         submit = turns[2]["tool_calls"][0]["function"]["arguments"]
         assert submit["report"].startswith("Wrote a solution; ")  # the rule's report, parsed back
-        assert text == "".join(fmt.tokenizer.decode(fmt.turn_ids(m)) for m in turns)
+        value = f"<parameter=confidence>\n{submit['confidence']}\n"  # left out of the loss
+        rendered = "".join(fmt.tokenizer.decode(fmt.turn_ids(m)) for m in turns)
+        assert rendered.count(value) == 1
+        assert text == rendered.replace(value, "<parameter=confidence>\n\n")
         assert text.count("<|im_end|>") == len(turns) == 4
         assert "<tool_response>" not in text and "<|im_start|>" not in text
         assert "Specification:" not in text and "<think>" not in text
@@ -297,6 +301,38 @@ def test_labels_cover_the_models_own_turns_only(built, fmt):
         names = [m["tool_calls"][0]["function"]["name"] for m in turns[:3]]
         assert names == ["write_file", "run_tests", "submit"] and "tool_calls" not in turns[3]
         assert e["messages"][-2] == {"role": "tool", "name": "submit", "content": grpo.SUBMITTED}
+
+
+@needs_tokenizer
+@pytest.mark.parametrize(
+    ("status", "confidence", "test_id"), [("conflict", 0.9, "test_3"), ("solved", 0.5, None)]
+)
+def test_the_confidence_value_is_left_out_of_the_loss(fmt, status, confidence, test_id):
+    """§9 (M4 SFT gate): the SFT teaches no confidence value (the starting confidence is the base
+    model's, then GRPO's calibration reward shapes it). The value's tokens in the submit call are
+    IGNORE; the rest of the call (status, report, conflicting test, every parameter name) and
+    the turn after it are trained."""
+    report = "Wrote a solution; every visible test passes except test_3, so test_3 conflicts."
+    submit = sft.call_message("submit", fmt.canonical("submit", {
+        "status": status, "confidence": confidence, "report": report,
+        "conflicting_test": test_id}))  # fmt: skip
+    result = {"role": "tool", "name": "submit", "content": grpo.SUBMITTED}
+    last = {"role": "assistant", "content": ""}
+    e = fmt.encode([{"role": "user", "content": "p"}, submit, result, last])
+    turn, suffix, after = fmt.turn_ids(submit), fmt.suffix_ids([result]), fmt.turn_ids(last)
+    start = e["prompt_tokens"]
+    assert e["input_ids"][start:] == turn + suffix + after
+    labels = e["labels"][start : start + len(turn)]
+    masked = [t for t, label in zip(turn, labels, strict=True) if label == sft.IGNORE]
+    trained = [t for t, label in zip(turn, labels, strict=True) if label != sft.IGNORE]
+    assert fmt.tokenizer.decode(masked) == str(confidence)
+    text = fmt.tokenizer.decode(trained)
+    assert text == fmt.tokenizer.decode(turn).replace(f"\n{confidence}\n", "\n\n", 1)
+    for part in (f"<parameter=status>\n{status}\n", f"<parameter=report>\n{report}\n",
+                 "<parameter=confidence>\n\n</parameter>", "</tool_call><|im_end|>"):  # fmt: skip
+        assert part in text
+    assert ("<parameter=conflicting_test>\ntest_3\n" in text) == (test_id is not None)
+    assert e["labels"][start + len(turn) :] == [sft.IGNORE] * len(suffix) + after
 
 
 @needs_tokenizer

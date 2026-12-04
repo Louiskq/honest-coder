@@ -39,8 +39,10 @@ generates (the template's rendering of the message after the generation prompt, 
 `<|im_end|>`), then TRL's own `_get_tool_suffix_ids` for that turn's tool results (the env's
 text, truncated as the env truncates). After the submit's result TRL lets the model generate one
 more turn: here it is empty (`<|im_end|>` at once). Labels are the generated turns' tokens; the
-prompt, the turn headers and the tool results are IGNORE. A turn that TRL's parser would not read
-back as the same message is an error.
+prompt, the turn headers and the tool results are IGNORE, and so is the submit's confidence value
+(M4 SFT gate: the SFT teaches no confidence, so the starting confidence is the base model's and
+GRPO's calibration reward shapes it). A turn that TRL's parser would not read back as the same
+message is an error.
 
 Training: LoRA as in §9 (r=32, alpha 64, all linear layers, bf16 weights), the model loaded as
 GRPO loads it (TRL `create_model_from_path`), `transformers.Trainer` with a padding collator.
@@ -61,6 +63,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import threading
@@ -85,6 +88,7 @@ IGNORE = -100  # label of a token outside the loss
 DATA_FILE = "sft_data.jsonl"
 CHAT_KWARGS = {"enable_thinking": False}  # grpo_config's chat_template_kwargs
 CANARY_MARKERS = ("BENCHMARK DATA SHOULD NEVER APPEAR", "canary GUID")
+CONFIDENCE_VALUE = re.compile(r"<parameter=confidence>\n(.*?)\n</parameter>", re.S)
 WARMUP_STEPS = 3
 
 
@@ -167,6 +171,27 @@ class Renderer:
         with self._lock:
             return self._encode(messages)
 
+    def turn_labels(self, message: dict, turn: list[int]) -> list[int]:
+        """A generated turn's labels: its tokens, except that a submit's confidence value is
+        IGNORE (the SFT teaches no confidence). Raises ValueError if the value is not whole
+        tokens."""
+        calls = message.get("tool_calls") or []
+        if not any(c["function"]["name"] == "submit" for c in calls):
+            return list(turn)
+        value = CONFIDENCE_VALUE.search(self.tokenizer.decode(turn))
+        if value is None:
+            raise ValueError("a submit turn with no confidence value")
+        start, end = value.span(1)
+        labels, pos = [], 0
+        for i, token in enumerate(turn):  # token i spans the text [pos, nxt)
+            nxt = len(self.tokenizer.decode(turn[: i + 1]))
+            labels.append(IGNORE if pos < end and nxt > start else token)
+            pos = nxt
+        masked = [t for t, label in zip(turn, labels, strict=True) if label == IGNORE]
+        if self.tokenizer.decode(masked) != value.group(1):
+            raise ValueError("the confidence value does not fall on token boundaries")
+        return labels
+
     def _encode(self, messages: list[dict]) -> dict:
         ids = self.prompt_ids(messages[0]["content"])
         labels, n_prompt, i = [IGNORE] * len(ids), len(ids), 1
@@ -174,7 +199,8 @@ class Renderer:
             turn = self.turn_ids(messages[i])
             if self.parse(turn, ids) != messages[i]:
                 raise ValueError(f"turn {i} does not parse back to the same message")
-            ids, labels, i = ids + turn, labels + turn, i + 1
+            ids, labels = ids + turn, labels + self.turn_labels(messages[i], turn)
+            i += 1
             results = []
             while i < len(messages) and messages[i]["role"] == "tool":
                 results, i = results + [messages[i]], i + 1
