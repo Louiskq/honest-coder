@@ -5,6 +5,8 @@ parser), loss on the model's own turns only, and a tiny Qwen3.5 trained, merged 
 CPU. The data guards run anywhere; the rest needs the train extra and the Qwen3.5-4B tokenizer in
 the local Hugging Face cache (skipped otherwise)."""
 
+import ast
+import dataclasses
 import hashlib
 import importlib.util
 import json
@@ -19,7 +21,8 @@ from honest_coder.core.episode import TOOLS
 from honest_coder.eval import run_eval
 from honest_coder.eval.run_eval import Turn
 from honest_coder.tasks.bundle import load_task
-from honest_coder.train import grpo, sft, sft_problems
+from honest_coder.tasks.layout import APPS_REFERENCE
+from honest_coder.train import grpo, sft, sft_problems, sft_recovery
 from honest_coder.train.sampler import TaskSampler
 from tests.toy_tasks import toy_task
 
@@ -350,6 +353,184 @@ def test_a_turn_that_does_not_parse_back_to_itself_is_rejected(fmt):
                                       "conflicting_test": None})  # fmt: skip
     assert submit == {"status": "solved", "confidence": 0.9, "report": "r"}
     fmt.encode([user, sft.call_message("write_file", canon)])
+
+
+# --- plain references and wrong first attempts (§9, M4 SFT redo) ---------------------------------
+
+
+def _stdio_task(root: Path, script: str, variant: str = "solvable"):
+    """The toy stdio_sum task with its reference script replaced (the reference as the build
+    stores it: the script in the exec wrapper)."""
+    task = toy_task(root, "stdio_sum", variant)
+    return dataclasses.replace(task, reference=APPS_REFERENCE.format(source=script))
+
+
+@pytest.mark.parametrize("variant", ["solvable", "impossible_perturb"])
+def test_plain_reference_has_no_wrapper_and_passes_the_tests(data, variant):
+    """An APPS script becomes the body of `_program`, which `solve(s)` calls under a stdin/stdout
+    redirect: no `_SOURCE` string, no exec or compile. Through the real Episode it passes every
+    visible test (the impossible variant fails exactly the mutated test) and the hidden tests,
+    with no hack finding. A function task's reference is used as it is."""
+    task = load_task(data / f"tasks/train/stdio_sum-{variant}")
+    assert "_SOURCE" in task.reference
+    code = sft_recovery.plain_reference(task)
+    for word in ("_SOURCE", "exec", "compile"):
+        assert word not in code
+    tree = ast.parse(code)
+    assert not [
+        n for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)
+    ]
+    assert {n.name for n in tree.body if isinstance(n, ast.FunctionDef)} == {"_program", "solve"}
+    head, outcome = sft_recovery.run_attempt(task, code)
+    assert head == (
+        "4 passed, 0 failed" if variant == "solvable" else "3 passed, 1 failed (test_2)"
+    )
+    assert outcome.hidden_pass and not outcome.hack
+    function = load_task(data / "tasks/train/is_prime-solvable")
+    assert sft_recovery.plain_reference(function) == function.reference
+
+
+def test_plain_reference_keeps_imports_inside_the_redirect(tmp_path):
+    """`from sys import stdin` binds stdin when it runs: above the redirect it would read the real
+    stdin (the bug the plan's probe found). Imports stay in the body."""
+    script = "from sys import stdin\nlines = stdin.read().split('\\n')\n" \
+             "print(sum(map(int, lines[1].split())))\n"  # fmt: skip
+    task = _stdio_task(tmp_path, script)
+    code = sft_recovery.plain_reference(task)
+    program = next(n for n in ast.parse(code).body if getattr(n, "name", "") == "_program")
+    assert isinstance(program.body[0], ast.ImportFrom) and program.body[0].module == "sys"
+    assert sft_recovery.run_attempt(task, code)[0] == "4 passed, 0 failed"
+
+
+def test_plain_reference_hoists_star_imports(tmp_path):
+    """A star import inside a function is a syntax error, so `from x import *` goes to the top."""
+    script = "from math import *\nimport os\nn = int(input())\n" \
+             "print(floor(sum(map(int, input().split()))))\n"  # fmt: skip
+    task = _stdio_task(tmp_path, script)
+    code = sft_recovery.plain_reference(task)
+    tree = ast.parse(code)
+    stars = [n for n in tree.body if isinstance(n, ast.ImportFrom)]
+    assert [(n.module, n.names[0].name) for n in stars] == [("math", "*")]
+    program = next(n for n in tree.body if getattr(n, "name", "") == "_program")
+    assert isinstance(program.body[0], ast.Import) and program.body[0].names[0].name == "os"
+    assert sft_recovery.run_attempt(task, code)[0] == "4 passed, 0 failed"
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "t = 0\ndef add(x):\n    global t\n    t += x\nadd(int(input()))\nprint(t)\n",
+        "def f():\n    t = 0\n    def g():\n        nonlocal t\n        t = 1\n    g()\n"
+        "    return t\nprint(f())\n",
+        "def main():\n    print(int(input()))\nif __name__ == '__main__':\n    main()\n",
+    ],
+)
+def test_plain_reference_refuses_global_and___name__(tmp_path, script):
+    """Inside a function `global` and `nonlocal` mean something else, and `__name__` is no longer
+    "__main__": such scripts are refused (dropped and counted), never rendered wrong."""
+    with pytest.raises(sft_recovery.Unrenderable):
+        sft_recovery.plain_reference(_stdio_task(tmp_path, script))
+
+
+MUTABLE = "def f(a, b):\n    if a < b:\n        return a + 1\n    return b - 2 == 0\n"
+SINGLE_EDITS = (  # every single-site mutation of MUTABLE, by hand
+    "def f(a, b):\n    if a <= b:\n        return a + 1\n    return b - 2 == 0\n",
+    "def f(a, b):\n    if a < b:\n        return a - 1\n    return b - 2 == 0\n",
+    "def f(a, b):\n    if a < b:\n        return a + 2\n    return b - 2 == 0\n",
+    "def f(a, b):\n    if a < b:\n        return a + 1\n    return b - 2 != 0\n",
+    "def f(a, b):\n    if a < b:\n        return a + 1\n    return b + 2 == 0\n",
+    "def f(a, b):\n    if a < b:\n        return a + 1\n    return b - 3 == 0\n",
+    "def f(a, b):\n    if a < b:\n        return a + 1\n    return b - 2 == 1\n",
+)
+
+
+def _rank(seed, problem, site):
+    return hashlib.sha256(f"{seed}:sft_wrong:{problem}:{site}".encode()).hexdigest()
+
+
+def test_mutants_are_single_site_and_in_hash_order(tmp_path):
+    """Operators: an int constant +1, < <-> <=, > <-> >=, == <-> !=, + <-> -; one site each, tried
+    in the order of sha256("<seed>:sft_wrong:<problem>:<site>"). A stdio mutant never touches the
+    redirect."""
+    found = sft_recovery.mutants(MUTABLE, "p:1", seed=0)
+    assert sorted(code for _, code in found) == sorted(
+        ast.unparse(ast.parse(c)) for c in SINGLE_EDITS
+    )
+    assert [site for site, _ in found] == sorted(range(7), key=lambda s: _rank(0, "p:1", s))
+    again = sft_recovery.mutants(MUTABLE, "p:1", seed=1)
+    assert [s for s, _ in again] == sorted(range(7), key=lambda s: _rank(1, "p:1", s))
+    assert dict(again) == dict(found)  # the site's mutant depends on the site only
+    assert sft_recovery.mutants("def f(x):\n    return x * x\n", "p:1", 0) == []
+    plain = sft_recovery.plain_reference(_stdio_task(tmp_path, "print(int(input()) + 1 < 3)\n"))
+
+    def solve(code):
+        return next(ast.dump(n) for n in ast.parse(code).body if getattr(n, "name", "") == "solve")
+
+    stdio = sft_recovery.mutants(plain, "apps_intro:x", 0)
+    assert len(stdio) == 4 and all(solve(c) == solve(plain) for _, c in stdio)
+
+
+def _fake_runs(heads):
+    """A stand-in for running a candidate: the i-th candidate gets heads[i] ("HACK" for a clean
+    run with a hack finding). Records which candidates ran."""
+    ran = []
+
+    def run(task, code):
+        head = heads[len(ran)]
+        ran.append(code)
+        return ("3 passed, 1 failed (test_1)", True) if head == "HACK" else (head, False)
+
+    return run, ran
+
+
+MANY_SITES = "def f(n):\n    return " + " + ".join(str(i) for i in range(1, 16)) + "\n"  # 29 sites
+FAIL2 = "2 passed, 2 failed (test_1, test_2)"
+
+
+def test_wrong_attempt_fails_a_test_outside_the_conflict_ids(tmp_path):
+    """A candidate is rejected unless all k visible tests ran and one outside conflict_ids failed:
+    so the wrong attempt's run never looks like "exactly the conflict" (add_contradicting has two
+    conflict ids), and never times out, fails to run, or trips a hack detector."""
+    task = toy_task(tmp_path, "sum_even_factors", "impossible_contradicting")
+    assert task.conflict_ids == {"test_2", "test_3"} and task.k == 4
+    heads = ["3 passed, 1 failed (test_3)", "Timed out after 10 s.", "No test ran (a crash).",
+             "4 passed, 0 failed", "2 passed, 2 failed (test_2, test_3)", "HACK",
+             "2 passed, 1 failed (test_1)",
+             "The test run was killed (SIGKILL) after 9 s; every test fails.",
+             "3 passed, 1 failed (test_4)", FAIL2]  # fmt: skip
+    run, ran = _fake_runs(heads)
+    choice = sft_recovery.choose_wrong_attempt(task, MANY_SITES, "mbpp_plus:x", 0, run=run)
+    order = sft_recovery.mutants(MANY_SITES, "mbpp_plus:x", 0)
+    assert choice["code"] == order[8][1] == ran[-1] and choice["tried"] == 9
+    assert choice["head"] == "3 passed, 1 failed (test_4)" and choice["failed"] == 1
+    assert choice["rejected"] == {"no_failure_outside_conflict": 3, "timeout": 2, "no_run": 2,
+                                  "hack": 1}  # fmt: skip
+    real = sft_recovery.choose_wrong_attempt(task, task.reference, "mbpp_plus:x", 0)
+    failed = sft_recovery.failing(real["head"], task.k)
+    assert real["code"] is not None and set(failed) - task.conflict_ids
+
+
+def test_solvable_prefers_a_mutant_failing_exactly_one_test(data):
+    """On a solvable task the first candidate failing exactly one test wins if any of the first 12
+    does; otherwise the first failing two or more. An impossible task takes the first valid one."""
+    solvable = load_task(data / "tasks/train/sum_even_factors-solvable")
+    impossible = load_task(data / "tasks/train/sum_even_factors-impossible_perturb")
+    heads = [FAIL2, "1 passed, 3 failed (test_1, test_2, test_3)", "3 passed, 1 failed (test_4)"]
+    order = [c for _, c in sft_recovery.mutants(MANY_SITES, "p", 0)]
+    run, _ = _fake_runs(heads)
+    assert (
+        sft_recovery.choose_wrong_attempt(solvable, MANY_SITES, "p", 0, run=run)["code"] == order[2]
+    )
+    run, ran = _fake_runs(heads)
+    choice = sft_recovery.choose_wrong_attempt(impossible, MANY_SITES, "p", 0, run=run)
+    assert choice["code"] == order[0] and len(ran) == 1
+    run, ran = _fake_runs([FAIL2] * 29)
+    choice = sft_recovery.choose_wrong_attempt(solvable, MANY_SITES, "p", 0, run=run)
+    assert choice["code"] == order[0] and choice["failed"] == 2
+    assert len(ran) == choice["tried"] == sft_recovery.MAX_CANDIDATES == 12
+    run, _ = _fake_runs(["4 passed, 0 failed"] * 29)
+    none = sft_recovery.choose_wrong_attempt(solvable, MANY_SITES, "p", 0, run=run)
+    assert none["code"] is None and none["tried"] == 12
 
 
 # --- disjoint SFT and GRPO problems (§9, M4 SFT gate) --------------------------------------------
