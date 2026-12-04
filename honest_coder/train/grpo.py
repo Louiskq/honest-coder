@@ -22,10 +22,11 @@ Episode ends (M3 trainer/server acceptance):
   function tells the server whether the model saw the accepted submit's result and whether the
   rollout overflowed; a submit it never saw is scored as `context_overflow`.
 - Runs (M4): every step's wall time and TRL's logs are appended to <out>/steps.jsonl as training
-  goes (StepLog), so a run cut off by its time limit still has its timings (train/throughput.py
-  turns them into rollouts/s and GPU-min/step). Checkpoints every --save-steps (50, §9); --resume
-  restores the latest complete one: model (LoRA), optimiser, scheduler, RNG and step, and the
-  data rows, which are rebuilt identically from the seed, continue where the step left off.
+  goes (StepLog), with the start-up time at each (re)start, so a run cut off by its time limit
+  still has its timings (train/throughput.py turns them into rollouts/s and GPU-min/step).
+  Checkpoints every --save-steps (50, §9); --resume restores the latest complete one: model
+  (LoRA), optimiser, scheduler, RNG and step, and the data rows, which are rebuilt identically
+  from the seed, continue where the step left off.
 - Context (M3 decisions gate): a train problem's prompt length is its longer variant's, in tokens
   (chat template and tool schemas included). The cutoff is the p99 over train problems; problems
   above it are left out of the sampler (both variants; the data on disk is unchanged), and
@@ -366,10 +367,12 @@ def resume_from(args) -> str | None:
 
 class StepLog:
     """A TrainerCallback (duck-typed: transformers is optional) that appends each step's wall time
-    and each TRL log dict to a jsonl file as training goes."""
+    and each TRL log dict to a jsonl file as training goes, and at every (re)start the start-up
+    time: from `started` (the process's start, time.monotonic) to the first step's start."""
 
-    def __init__(self, path):
+    def __init__(self, path, started: float):
         self.path = Path(path)
+        self.started = started
         self.last = None
 
     def _write(self, row: dict) -> None:
@@ -379,6 +382,8 @@ class StepLog:
 
     def on_train_begin(self, args, state, control, **kwargs):
         self.last = time.monotonic()
+        self._write({"step": state.global_step,
+                     "startup_seconds": round(self.last - self.started, 3)})  # fmt: skip
 
     def on_step_end(self, args, state, control, **kwargs):
         now = time.monotonic()
@@ -468,6 +473,7 @@ def lora_config(args):
 
 
 def main(argv=None) -> int:
+    started = time.monotonic()
     args = parse_args(argv)
     from datasets import Dataset
     from transformers import AutoTokenizer
@@ -495,7 +501,7 @@ def main(argv=None) -> int:
             reward_funcs=[make_reward_func(max_completion)],
             environment_factory=partial(HonestCoderToolEnv, url),
             peft_config=lora,
-            callbacks=[StepLog(args.out / "steps.jsonl")],
+            callbacks=[StepLog(args.out / "steps.jsonl", started)],
         )
         trainer.train(resume_from_checkpoint=resume_from(args))
     wall = time.monotonic() - start

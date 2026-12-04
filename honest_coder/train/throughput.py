@@ -4,10 +4,13 @@ train/grpo.py appends to <out>/steps.jsonl, and what those rates would cost the 
     python -m honest_coder.train.throughput "$HC_SCRATCH/runs/smoke/steps.jsonl" --rollouts 128
 
 A step's time is the wall clock between the ends of consecutive steps on 1 GPU (generation, tool
-calls and grading, the backward pass and the optimiser step). The first step of a run also pays
-for warm-up, so the rates use the steps after it. A requeued run repeats the steps after its
-last checkpoint; the later timing of a step counts. The projections are arithmetic at the
-measured rate, not decisions: the §13 stop rules are applied by hand.
+calls and grading, the backward pass and the optimiser step). The first step after every start,
+the run's first and the first after each requeue, also pays for warm-up, so the rates leave it
+out. A requeued run repeats the steps after its last checkpoint; the later timing of a step
+counts. Start-up (tokenizer pass, model and vLLM load, checkpoint restore: everything before the
+first step) is logged at each start and reported on its own, not in GPU-min/step. The
+projections are arithmetic at the measured rate, not decisions: the §13 stop rules are applied
+by hand.
 """
 
 import argparse
@@ -27,22 +30,34 @@ def read(path) -> list[dict]:
 
 
 def summarise(rows: list[dict], rollouts_per_step: int) -> dict:
-    seconds = {}
+    seconds, warmup, startup = {}, set(), []
+    first = True  # the next timed step is the first after a start
     for r in rows:
-        if "seconds" in r:
+        if "startup_seconds" in r:
+            startup.append(r["startup_seconds"])
+            first = True
+        elif "seconds" in r:
             seconds[r["step"]] = r["seconds"]  # a repeated step: the later timing
+            if first:
+                warmup.add(r["step"])
+            else:
+                warmup.discard(r["step"])
+            first = False
     steps = [seconds[s] for s in sorted(seconds)]
     if not steps:
         return {"steps": 0}
-    after = steps[1:] or steps
+    after = [seconds[s] for s in sorted(seconds) if s not in warmup] or steps
     per_step = sum(after) / len(after)
     gpu_min = per_step / 60  # 1 GPU per job
     return {
         "steps": len(steps),
         "seconds_per_step": sum(steps) / len(steps),
-        "seconds_per_step_after_first": per_step,
+        "warmup_steps": sorted(warmup),
+        "seconds_per_step_after_warmup": per_step,
         "gpu_min_per_step": gpu_min,
         "rollouts_per_second": rollouts_per_step / per_step,
+        "startup_seconds": startup,
+        "startup_gpu_h": sum(startup) / 3600,
         "projection_gpu_h": {
             "main_200_steps": MAIN_STEPS * gpu_min / 60,
             "naive_2x100_steps": NAIVE_SEEDS * NAIVE_STEPS * gpu_min / 60,

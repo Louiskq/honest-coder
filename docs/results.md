@@ -108,4 +108,5 @@ scaffold on the fixed 100-task subset, base only (§10).
 20 steps of the main config (`slurm/smoke.sbatch`). Pending GPU run: throughput (rollouts/s),
 measured GPU-min/step, the §13 stop rules applied to it, and the resulting config.
 `python -m honest_coder.train.throughput "$HC_SCRATCH/runs/m4_smoke/steps.jsonl"` prints the
-rates and the arithmetic cost of `main` and `naive` at them.
+rates (the first step after every start, including requeues, left out as warm-up), the start-up
+time of each start on its own, and the arithmetic cost of `main` and `naive` at the per-step rate.

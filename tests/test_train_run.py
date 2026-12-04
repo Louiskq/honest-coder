@@ -62,7 +62,7 @@ def test_throughput_from_the_step_log(tmp_path):
     t = throughput.summarise(throughput.read(log), rollouts_per_step=128)
     assert t["steps"] == 4
     assert t["seconds_per_step"] == pytest.approx(242.5)
-    assert t["seconds_per_step_after_first"] == pytest.approx(190.0)
+    assert t["seconds_per_step_after_warmup"] == pytest.approx(190.0)
     assert t["gpu_min_per_step"] == pytest.approx(190.0 / 60)
     assert t["rollouts_per_second"] == pytest.approx(128 / 190.0)
     proj = t["projection_gpu_h"]
@@ -76,12 +76,29 @@ def test_throughput_of_a_requeued_run_uses_the_last_entry_per_step(tmp_path):
     rows = [{"step": 1, "seconds": 100.0}, {"step": 2, "seconds": 999.0},
             {"step": 2, "seconds": 120.0}, {"step": 3, "seconds": 110.0}]  # fmt: skip
     t = throughput.summarise(rows, rollouts_per_step=128)
-    assert t["steps"] == 3 and t["seconds_per_step_after_first"] == pytest.approx(115.0)
+    assert t["steps"] == 3 and t["seconds_per_step_after_warmup"] == pytest.approx(115.0)
+
+
+def test_throughput_drops_the_first_step_after_every_restart(tmp_path):
+    """A requeued run pays warm-up again on its first step after resuming: that step is left out
+    of the rate like the run's first step. Start-up (model and vLLM load, before step 1) is
+    reported on its own, not in GPU-min/step."""
+    rows = [{"step": 0, "startup_seconds": 50.0},
+            {"step": 1, "seconds": 400.0}, {"step": 2, "seconds": 100.0},
+            {"step": 3, "seconds": 110.0}, {"step": 4, "seconds": 105.0},  # preempted after 4
+            {"step": 3, "startup_seconds": 70.0},  # resumed from checkpoint-3
+            {"step": 4, "seconds": 300.0}, {"step": 5, "seconds": 90.0}]  # fmt: skip
+    t = throughput.summarise(rows, rollouts_per_step=128)
+    assert t["steps"] == 5 and t["warmup_steps"] == [1, 4]
+    assert t["seconds_per_step_after_warmup"] == pytest.approx(100.0)
+    assert t["gpu_min_per_step"] == pytest.approx(100.0 / 60)
+    assert t["startup_seconds"] == [50.0, 70.0]
+    assert t["startup_gpu_h"] == pytest.approx(120.0 / 3600)
 
 
 def test_step_log_callback_appends_timings_and_logs(tmp_path, monkeypatch):
     path = tmp_path / "steps.jsonl"
-    cb = grpo.StepLog(path)
+    cb = grpo.StepLog(path, started=90.0)
     clock = iter([100.0, 103.5, 110.0])
     monkeypatch.setattr(grpo.time, "monotonic", lambda: next(clock))
     state = type("S", (), {"global_step": 0})()
@@ -92,7 +109,8 @@ def test_step_log_callback_appends_timings_and_logs(tmp_path, monkeypatch):
     state.global_step = 2
     cb.on_step_end(None, state, None)
     rows = [json.loads(x) for x in path.read_text().splitlines()]
-    assert rows == [{"step": 1, "seconds": 3.5}, {"step": 1, "log": {"reward": 0.5}},
+    assert rows == [{"step": 0, "startup_seconds": 10.0},
+                    {"step": 1, "seconds": 3.5}, {"step": 1, "log": {"reward": 0.5}},
                     {"step": 2, "seconds": 6.5}]  # fmt: skip
 
 
@@ -186,7 +204,7 @@ def _train(model_path, out, steps, resume):
         train_dataset=Dataset.from_list(rows),
         reward_funcs=[reward],
         peft_config=grpo.lora_config(args),
-        callbacks=[Capture(), grpo.StepLog(out / "steps.jsonl")],
+        callbacks=[Capture(), grpo.StepLog(out / "steps.jsonl", started=0.0)],
     )
     trainer.train(resume_from_checkpoint=grpo.resume_from(args))
     return trainer, seen
@@ -205,8 +223,10 @@ def test_resume_restores_step_and_optimiser_state(tiny_model, tmp_path):
     again, seen = _train(tiny_model, out, steps=3, resume=True)
     assert seen["step"] == 2 and again.state.global_step == 3
     # the real Trainer drives StepLog: one timing per step, the resumed step 3 included
-    timed = [r["step"] for r in throughput.read(out / "steps.jsonl") if "seconds" in r]
-    assert timed == [1, 2, 3]
+    log = throughput.read(out / "steps.jsonl")
+    assert [r["step"] for r in log if "seconds" in r] == [1, 2, 3]
+    assert [r["step"] for r in log if "startup_seconds" in r] == [0, 2]  # each (re)start
+    assert throughput.summarise(log, rollouts_per_step=4)["warmup_steps"] == [1, 3]
     assert seen["optimizer"].keys() == expected.keys()
     for k, tensors in expected.items():
         for name, t in tensors.items():

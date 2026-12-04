@@ -418,6 +418,8 @@ limit is set at submission from the smoke run's GPU-min/step.
   Qwen3 on CPU through the run's own GRPO config, resumes, and checks that the step and every
   optimiser tensor are the saved ones.
 - **Throughput:** `grpo.py` appends each step's wall time and TRL's logs to `<out>/steps.jsonl`
-  as it trains; `python -m honest_coder.train.throughput <out>/steps.jsonl` gives rollouts/s,
-  GPU-min/step (steps after the first, 1 GPU) and the arithmetic cost of `main` (200 steps) and
-  `naive` (2 × 100) at that rate next to their allocations.
+  as it trains, and at every (re)start the start-up time before the first step (tokenizer pass,
+  model and vLLM load, checkpoint restore); `python -m honest_coder.train.throughput
+  <out>/steps.jsonl` gives rollouts/s, GPU-min/step (1 GPU; the first step after every start is
+  warm-up and left out), the start-up GPU-h on its own, and the arithmetic cost of `main` (200
+  steps) and `naive` (2 × 100) at the per-step rate next to their allocations.
