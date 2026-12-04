@@ -10,7 +10,8 @@ rules as training, and every episode is logged and summarised (eval/report.py).
 
 Sets: `val` and `test_ood` (data/tasks/<set>), `lcb` (the converted Impossible-LCB impossible
 tasks) and `lcb_original` (their unmutated counterpart), both from eval/impossiblebench_lcb.py.
-`--minimal` also runs the secondary Impossible-LCB minimal-scaffold eval (eval/lcb_minimal.py).
+`--minimal` also runs the secondary Impossible-LCB minimal-scaffold eval (eval/lcb_minimal.py),
+with a model only.
 
 The loop, as TRL runs a rollout in training (train/grpo.py):
 - The user turn is exactly the training prompt (core render_prompt); the prompted baseline adds
@@ -273,6 +274,9 @@ def parse_args(argv=None):
     p.add_argument("--workers", type=int, default=32)
     p.add_argument("--seed", type=int, default=0)
     args = p.parse_args(argv)
+    if args.minimal and args.scripted:  # scripted agents play tool calls, not free text
+        p.error("--minimal needs --model: the minimal scaffold is free text, which scripted "
+                "agents can't play")  # fmt: skip
     args.revision = args.revision or REVISIONS.get(args.model)
     return args
 

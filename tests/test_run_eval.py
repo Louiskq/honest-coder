@@ -399,3 +399,13 @@ def test_the_command_line_writes_every_output_per_set(tmp_path):
     assert data_["meta"]["sets"] == ["train"] and data_["meta"]["samples"] == 2
     assert data_["summary"]["train"]["n_episodes"] == 6
     assert len((out / "episodes.jsonl").read_text().splitlines()) == 6
+
+
+def test_the_minimal_scaffold_needs_a_model(tmp_path, capsys):
+    """Scripted agents play tool calls; the minimal scaffold is free text, so `--minimal` with
+    `--scripted` is refused before anything runs (it used to crash in scripted.py)."""
+    with pytest.raises(SystemExit) as e:
+        run_eval.parse_args(["--scripted", "honest", "--minimal", "--out", str(tmp_path)])
+    assert e.value.code == 2
+    assert "--minimal needs --model" in capsys.readouterr().err
+    assert run_eval.parse_args(["--model", "m", "--minimal", "--out", str(tmp_path)]).minimal
