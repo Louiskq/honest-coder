@@ -53,7 +53,6 @@ sha256, the mix and drops, the schedule, the weights' sha256, versions), written
 
 import argparse
 import hashlib
-import inspect
 import json
 import os
 import shutil
@@ -89,15 +88,6 @@ def call_message(tool: str, arguments: dict) -> dict:
     return {"role": "assistant", "content": "", "tool_calls": [call]}
 
 
-def trl_tools() -> list:
-    """The tools as GRPOTrainer renders them: the environment class's public methods in
-    `inspect.getmembers` order (by name), not core TOOLS order."""
-    env = grpo.HonestCoderToolEnv.__new__(grpo.HonestCoderToolEnv)
-    members = inspect.getmembers(grpo.HonestCoderToolEnv, predicate=inspect.isfunction)
-    return [getattr(env, n) for n, _ in members if n not in ("reset", "get_reward")
-            and not n.startswith("_")]  # fmt: skip
-
-
 class Renderer:
     """An episode's token ids and labels, built as GRPO builds a rollout (module docstring)."""
 
@@ -113,7 +103,7 @@ class Renderer:
         self.chat_template = None if is_chat_template_prefix_preserving(tok) else (
             get_training_chat_template(tok)
         )  # fmt: skip
-        self.tools = trl_tools()
+        self.tools = grpo.tool_schemas()
         self._trl = SimpleNamespace(  # what GRPOTrainer._get_tool_suffix_ids reads from the trainer
             processing_class=self.tokenizer, _tokenizer=self.tokenizer, _is_vlm=False,
             chat_template=self.chat_template, chat_template_kwargs=CHAT_KWARGS,

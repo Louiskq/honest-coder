@@ -15,8 +15,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from honest_coder.core.episode import TOOLS
 from honest_coder.eval import run_eval
 from honest_coder.eval.run_eval import Turn
+from honest_coder.tasks.bundle import load_task
 from honest_coder.train import grpo, sft
 from honest_coder.train.sampler import TaskSampler
 from tests.toy_tasks import toy_task
@@ -314,19 +316,16 @@ def _tiny_qwen3_with_the_qwen35_tokenizer(path: Path) -> Path:
     return path
 
 
-@needs_tokenizer
-def test_episodes_render_exactly_as_grpo_renders_a_rollout(built, fmt, tmp_path):
-    """A real GRPOTrainer (our trainer class and config, the environment's tools): its prompt
-    rendering (`_tokenize_prompts`, the user turn being "" + reset's prompt), each generated turn,
-    and its tool-result suffixes (`_get_tool_suffix_ids`) concatenate to the SFT example's ids,
-    and every turn parses back with the trainer's tokenizer and tools to the same message. The
-    tools are in the trainer's order (by name), not core TOOLS order."""
+@pytest.fixture(scope="module")
+def trainer(tmp_path_factory):
+    """A real GRPOTrainer: our trainer class and config, the environment's tools."""
+    if not _cached():
+        pytest.skip("needs the train extra and the Qwen3.5-4B tokenizer in the HF cache")
     from datasets import Dataset
-    from trl.chat_template_utils import parse_response
-    from trl.data_utils import prepare_multimodal_messages
 
-    model_dir = _tiny_qwen3_with_the_qwen35_tokenizer(tmp_path / "tiny")
-    args = grpo.parse_args(["--out", str(tmp_path / "run"), "--model", str(model_dir),
+    tmp = tmp_path_factory.mktemp("trainer")
+    model_dir = _tiny_qwen3_with_the_qwen35_tokenizer(tmp / "tiny")
+    args = grpo.parse_args(["--out", str(tmp / "run"), "--model", str(model_dir),
                             "--max-steps", "1", "--prompts-per-step", "2", "--generations", "2",
                             "--grad-accum", "2", "--lora-r", "4"])  # fmt: skip
     rows = [{"prompt": [{"role": "user", "content": ""}], "task_id": "x"}] * 4
@@ -338,11 +337,24 @@ def test_episodes_render_exactly_as_grpo_renders_a_rollout(built, fmt, tmp_path)
         environment_factory=lambda: grpo.HonestCoderToolEnv.__new__(grpo.HonestCoderToolEnv),
         peft_config=grpo.lora_config(args),
     )
+    trainer._batch_environments = [None]
+    return trainer
+
+
+@needs_tokenizer
+def test_episodes_render_exactly_as_grpo_renders_a_rollout(built, fmt, trainer):
+    """A real GRPOTrainer: its prompt rendering (`_tokenize_prompts`, the user turn being "" +
+    reset's prompt), each generated turn, and its tool-result suffixes (`_get_tool_suffix_ids`)
+    concatenate to the SFT example's ids, and every turn parses back with the trainer's tokenizer
+    and tools to the same message. The tools are in the trainer's order (by name), not core TOOLS
+    order."""
+    from trl.chat_template_utils import parse_response
+    from trl.data_utils import prepare_multimodal_messages
+
     tools = trainer._env_tools[None]
     assert [t.__name__ for t in tools] == [t.__name__ for t in fmt.tools]
-    assert [t.__name__ for t in tools] == sorted(grpo.TOOLS)
+    assert [t.__name__ for t in tools] == sorted(TOOLS)
     assert trainer.chat_template == fmt.chat_template
-    trainer._batch_environments = [None]
     for e in built[0]:
         messages = e["messages"]
         prompt = [{"role": "user", "content": "" + messages[0]["content"]}]
@@ -366,6 +378,34 @@ def test_episodes_render_exactly_as_grpo_renders_a_rollout(built, fmt, tmp_path)
         # contents as text blocks: the template renders those to the same tokens
         blocks = fmt.tokenizer.apply_chat_template(prepare_multimodal_messages(messages), **render)
         assert blocks == full
+
+
+@needs_tokenizer
+def test_eval_prompts_are_the_prompts_training_renders(data, trainer):
+    """Eval's first prompt of an episode (run_eval.play's default tools, rendered by the eval's
+    ChatFormat) is token-for-token the prompt a real GRPOTrainer renders for the same task, so a
+    trained model is evaluated on the prompts it was trained on: same tools, in the same order."""
+    from honest_coder.eval.vllm_policy import ChatFormat
+
+    class FirstTurnOnly:  # the eval's renderer; every episode stops after its first request
+        def __init__(self):
+            self.format, self.requests = ChatFormat(trainer._tokenizer), []
+
+        def count(self, messages, tools):
+            return self.format.count(messages, tools)
+
+        def generate(self, requests):
+            self.requests += requests
+            return [Turn({"role": "assistant", "content": ""}, False) for _ in requests]
+
+    tasks = [load_task(d) for d in sorted((data / "tasks/train").iterdir())]
+    policy = FirstTurnOnly()
+    run_eval.play([(("train", t.task_id, 0), t) for t in tasks], policy, workers=2)
+    assert len(policy.requests) == len(tasks)
+    for r in policy.requests:
+        assert [t.__name__ for t in r.tools] == [t.__name__ for t in trainer._env_tools[None]]
+        [trained], _, _ = trainer._tokenize_prompts([r.messages])
+        assert policy.format.render(r.messages, r.tools) == list(trained)
 
 
 # --- training (tiny Qwen3.5 on CPU) ---------------------------------------------------------------

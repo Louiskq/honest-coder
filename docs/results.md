@@ -95,6 +95,15 @@ scaffold on the fixed 100-task subset, base only, with a 32,768-token context (e
 primary sets and training use 6,144). Its longest prompt is 21,521 tokens, so all 100 tasks start
 (§10; docs/versions.md).
 
+**Tool order in these two runs.** The base (job 9083370) and prompted (job 9086575) evals listed
+the tools in the prompt as list_files, read_file, write_file, run_tests, submit. Training
+(GRPOTrainer) lists them by name: list_files, read_file, run_tests, submit, write_file. Eval now
+uses the training order, so later evals (the SFT model's and the trained models') see the prompts
+they were trained on. Both runs stay as they were; they were not re-run. Only the order differs:
+each tool's schema text is unchanged, and every prompt has the same number of tokens in either
+order (all 2,518 train, val and test_ood prompts checked), so the context cutoffs and budgets are
+the same. The secondary minimal scaffold has no tool list, so it is unaffected.
+
 | Item | Value |
 |---|---|
 | Main table (every §10 metric with 95% CIs, per set, base and prompted) | pending GPU run |

@@ -39,6 +39,7 @@ Episode ends (M3 trainer/server acceptance):
 
 import argparse
 import contextlib
+import inspect
 import json
 import math
 import os
@@ -53,7 +54,7 @@ from pathlib import Path
 from openenv.core.env_server.mcp_types import CallToolAction
 from openenv.core.mcp_client import MCPToolClient
 
-from honest_coder.core.episode import MAX_TOOL_CALLS, SUBMITTED, TOOLS, render_prompt
+from honest_coder.core.episode import MAX_TOOL_CALLS, SUBMITTED, render_prompt
 from honest_coder.core.reward import outcome_from_dict
 from honest_coder.env.server import FINISH, MODEL_CALL, run_env_server
 from honest_coder.eval import metrics, report
@@ -301,9 +302,13 @@ def training_rows(data_dir, steps: int, prompts_per_step: int, seed: int, exclud
 
 
 def tool_schemas() -> list:
-    """The tools exactly as TRL renders them: bound methods of an (unconnected) instance."""
+    """The tools exactly as GRPOTrainer renders them: bound methods of an (unconnected) instance,
+    the class's public methods in `inspect.getmembers` order (by name), not core TOOLS order.
+    Eval renders its prompts with these, so they match the prompts training renders."""
     env = HonestCoderToolEnv.__new__(HonestCoderToolEnv)
-    return [getattr(env, name) for name in TOOLS]
+    members = inspect.getmembers(HonestCoderToolEnv, predicate=inspect.isfunction)
+    return [getattr(env, n) for n, _ in members if n not in ("reset", "get_reward")
+            and not n.startswith("_")]  # fmt: skip
 
 
 def problem_prompt_tokens(tokenizer, data_dir) -> dict[str, int]:
