@@ -12,7 +12,15 @@ can see, and the context count can differ by, a few tokens.
   `chat_template_kwargs={"enable_thinking": False}` in training), and TRL's `parse_response` with
   the response schema TRL adds for the template, so a tool call is read the same way TRL reads it.
 - VLLMPolicy: one `LLM.generate` call per round over every active episode, temperature 1.0 (the
-  training temperature), a per-request seed from (seed, episode, turn), max_model_len 6144.
+  training temperature), a per-request seed from (seed, episode, turn), max_model_len 6144, or
+  16,384 when the run includes the secondary minimal scaffold (run_eval `--minimal`, §10). Each
+  request's max_tokens keeps it within its own eval's context, whatever the engine's.
+- gpu_memory_utilization 0.85 at either length, on one GH200 (about 95 GiB): the cache gets
+  roughly 65 GiB after the bf16 weights and activations. Only the 8 full-attention layers of
+  Qwen3.5-4B keep a per-token KV cache (4 KV heads x 256 dims x K and V x 2 bytes = 32 KiB a
+  token, so 512 MiB for one 16,384-token sequence); the 24 linear-attention layers keep a fixed
+  state per sequence (about 50 MiB in float32). vLLM checks at start-up that one sequence of
+  max_model_len fits and queues the rest, so 16,384 needs no other setting.
 """
 
 import hashlib

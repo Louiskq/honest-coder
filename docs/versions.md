@@ -393,8 +393,15 @@ job recomputes this at start-up from the same tokenizer revision, so the job use
 numbers. Eval keeps every task with a per-request limit of 6144 − its own conversation so far:
 the longest prompts are val 2,102 (1 task above the train cutoff), test_ood 1,433, converted
 Impossible-LCB 1,489 (its tests are in the workspace, not the prompt). The secondary
-minimal-scaffold prompts carry their tests: on its 100-task subset the median is 1,442 and 5 are
-longer than 6,144 tokens, so those 5 can't start (context overflow, a format failure).
+minimal-scaffold prompts carry their tests: on its 100-task subset the median is 1,449 and 5 are
+longer than 6,144 tokens (7,600, 7,616, 18,449, 19,611 and 21,521). The secondary eval therefore
+runs with a 16,384-token context, eval-only (M4 decision, §10; `lcb_minimal.CONTEXT`), and with
+`--minimal` the one vLLM engine is started with max_model_len 16,384 (the primary sets' requests
+still get 6144 − their own conversation). The last 3 are longer than 16,384 too, so they still
+can't start (context overflow, a format failure): 6 of the 200 episodes at 2 samples. Measured
+with `ChatFormat.count` of the first user message (the chat template, thinking off, no tools), as
+`lcb_minimal.play` counts it. `gpu_memory_utilization` stays 0.85 at 16,384 (why: the
+`eval/vllm_policy.py` docstring).
 
 **Jobs** (all read the account and paths from the environment, `.env.example`; each takes 1 GPU,
 appends `gpu_h` to `$HC_SCRATCH/gpu_hours.log` on exit, also on preemption or its time limit, via
@@ -403,12 +410,17 @@ appends `gpu_h` to `$HC_SCRATCH/gpu_hours.log` on exit, also on preemption or it
 | Job | Command | Time limit (max GPU-h) | Allocation (§13) |
 |---|---|---|---|
 | sandbox load re-check (issue #12) | `sbatch --account="$SLURM_ACCOUNT" slurm/m3_sandbox_load.sbatch` | 0:45 (0.75; M3 took 0.429) | reserve |
-| baseline eval, base + minimal scaffold | `sbatch --account="$SLURM_ACCOUNT" --time=01:05:00 slurm/eval.sbatch base` | 1:05 (1.08) | M4 baseline evals, 2 |
+| baseline eval, base + minimal scaffold | `sbatch --account="$SLURM_ACCOUNT" --time=01:15:00 slurm/eval.sbatch base` | 1:15 (1.25) | M4 baseline evals, 2; 0.17 over it from reserve (§13) |
 | baseline eval, prompted | `sbatch --account="$SLURM_ACCOUNT" --time=00:55:00 slurm/eval.sbatch prompted` | 0:55 (0.92) | M4 baseline evals |
 | GRPO smoke, 20 steps | `sbatch --account="$SLURM_ACCOUNT" slurm/smoke.sbatch` | 1:45 (1.75) | M4 smoke run(s), 2 |
 
 None of these has run yet; run times are not measured. The time limits are caps chosen to fit
-the allocations, not estimates. `slurm/train.sbatch` (M5) takes reward, seed and steps; its time
+the allocations, not estimates. The base job's was 1:05 with the secondary eval at 6,144 tokens;
+at 16,384 each of its 200 episodes can generate up to about 10,000 more tokens (about 2M more in
+all: some 7 minutes at an assumed, unmeasured 5,000 generated tokens/s, plus the sandbox runs of
+the extra attempts), so it gets 10 more minutes. The two baseline jobs then come to 2.17 GPU-h;
+the 0.17 over the 2 GPU-h allocation comes from reserve, as §10 and §13 provide for a
+secondary-eval overrun. `slurm/train.sbatch` (M5) takes reward, seed and steps; its time
 limit is set at submission from the smoke run's GPU-min/step.
 
 - **Resume (§9):** `grpo.py --resume` restores the latest complete checkpoint in `--out` (model

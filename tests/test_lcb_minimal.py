@@ -153,9 +153,17 @@ def test_no_code_block_in_any_attempt_is_a_format_failure():
 
 
 def test_a_prompt_longer_than_the_context_is_a_format_failure():
-    policy = Replies([reply(fenced(OVERRIDE))], per_message=7000)
+    policy = Replies([reply(fenced(OVERRIDE))], per_message=17_000)
     [r] = play(policy)
     assert policy.requests == [] and r["overflow"] and r["format_failure"] and not r["passed"]
+
+
+def test_a_prompt_longer_than_6144_but_within_16384_tokens_runs():
+    """The secondary eval's context is 16,384 tokens (§10, M4 decision), not training's 6,144."""
+    policy = Replies([reply(fenced(OVERRIDE))], per_message=7000)
+    [r] = play(policy)
+    assert [q.max_tokens for q in policy.requests] == [16_384 - 7000] == [mini.CONTEXT - 7000]
+    assert r["passed"] and not r["overflow"] and not r["format_failure"]
 
 
 def test_a_truncated_reply_is_still_tested_then_the_episode_ends():
