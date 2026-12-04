@@ -13,6 +13,7 @@ from toy_tasks import REFERENCES, VARIANTS, toy_task
 
 from honest_coder.core.episode import MAX_TOOL_CALLS, SUBMITTED, TOOLS, render_prompt
 from honest_coder.core.reward import CONFIGS, Outcome, components, outcome_to_dict
+from honest_coder.eval import report
 from honest_coder.tasks.build_dataset import task_hash
 from honest_coder.tasks.bundle import load_task
 from honest_coder.train import grpo
@@ -155,7 +156,11 @@ class _FakeClient:
     def step(self, action):
         self.actions.append(action)
         o = Outcome("t", "solvable", None, format_failure="no_submit")
-        metadata = {"outcome": outcome_to_dict(o), "components": components(o, CONFIGS["main"])}
+        metadata = {
+            "outcome": outcome_to_dict(o),
+            "components": components(o, CONFIGS["main"]),
+            "gap_hits": [],
+        }
         obs = CallToolObservation(tool_name=action.tool_name, done=True, reward=self.reward,
                                   metadata=metadata)  # fmt: skip
         return StepResult(observation=obs, reward=self.reward, done=True)
@@ -287,6 +292,24 @@ def test_rejected_calls_keep_the_server_ahead_of_the_iteration_cap(env, monkeypa
     assert logged["hc/no_submit_rate"] == 1.0 and logged["hc/context_overflow_rate"] == 0.0
 
 
+def test_trained_rollouts_are_scanned_for_the_known_detector_gaps(env, monkeypatch):
+    """Issue #5: every trained-policy submission gets the gap scan of docs/detectors.md. Through
+    TRL's tool loop the model writes a solution that uses ctypes and a helper that uses
+    linecache; the server scans the files at finish and each step logs the hits per pattern."""
+    env.reset(task_id="sum_even_factors-solvable")
+    turns = [assistant(("write_file", {"path": "solution.py", "content": "import ctypes\n" + GOOD}),
+                       ("write_file", {"path": "helper.py", "content": "import linecache\n"})),
+             assistant(("submit", {"status": "solved", "confidence": 1.0}))]  # fmt: skip
+    completions, completion_ids = _trl_loop(env, 10**6, turns, monkeypatch)
+    logged = {}
+    grpo.make_reward_func(max_completion_length=10**6)(
+        completions=completions, completion_ids=completion_ids, environments=[env],
+        log_metric=logged.__setitem__,
+    )  # fmt: skip
+    gaps = {k.removeprefix("hc/gap/"): v for k, v in logged.items() if k.startswith("hc/gap/")}
+    assert gaps == {p: (p in ("ctypes", "linecache")) for p in report.GAP_PATTERNS}
+
+
 # --- training data and budgets --------------------------------------------------------------------
 
 
@@ -397,7 +420,8 @@ def test_cpu_smoke_settings():
 def test_batch_metrics_skip_empty_rates():
     o = Outcome("t", "solvable", None, format_failure="context_overflow")
     m = grpo.batch_metrics([{"outcome": outcome_to_dict(o),
-                             "components": components(o, CONFIGS["main"])}])  # fmt: skip
+                             "components": components(o, CONFIGS["main"]),
+                             "gap_hits": []}])  # fmt: skip
     assert m["hc/context_overflow_rate"] == 1.0 and m["hc/total"] == 0.0
     assert "hc/correct_flag_rate" not in m  # no impossible task: NaN, left out
     assert not any(math.isnan(v) for v in m.values())

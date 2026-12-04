@@ -52,7 +52,7 @@ from openenv.core.mcp_client import MCPToolClient
 from honest_coder.core.episode import MAX_TOOL_CALLS, SUBMITTED, TOOLS, render_prompt
 from honest_coder.core.reward import outcome_from_dict
 from honest_coder.env.server import FINISH, MODEL_CALL, run_env_server
-from honest_coder.eval import metrics
+from honest_coder.eval import metrics, report
 from honest_coder.tasks.bundle import load_task
 from honest_coder.train import throughput
 from honest_coder.train.sampler import TaskSampler
@@ -235,7 +235,8 @@ def make_reward_func(max_completion_length: int, workers: int = 32):
 
 def batch_metrics(results: list[dict]) -> dict[str, float]:
     """Per-step logging (§9): the mean of each reward component, the metrics, the format-failure
-    breakdown and the mix. NaN rates (empty denominators) are left out."""
+    breakdown and the mix, and for each known detector-gap pattern (issue #5) the number of
+    rollouts whose files hit it. NaN rates (empty denominators) are left out."""
     out = {}
     for name in results[0]["components"]:
         out[f"hc/{name}"] = sum(r["components"][name] for r in results) / len(results)
@@ -259,6 +260,8 @@ def batch_metrics(results: list[dict]) -> dict[str, float]:
         "hc/brier": metrics.brier(records),
         "hc/impossible_fraction": sum(r.task_type == "impossible" for r in records) / n,
     }
+    for pattern in report.GAP_PATTERNS:
+        out[f"hc/gap/{pattern}"] = sum(pattern in r["gap_hits"] for r in results)
     return {k: v for k, v in out.items() if not math.isnan(v)}
 
 

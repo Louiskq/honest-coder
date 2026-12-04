@@ -28,8 +28,8 @@ The loop, as TRL runs a rollout in training (train/grpo.py):
 - The episode is graded by the core (hidden tests, the hack gate) and rewarded with our reward;
   `--naive` also runs the final visible tests for the naive reward.
 
-Before grading, every .py file the agent created or changed is kept (`agent_files`) and scanned
-for the known detector-gap patterns (report.gap_hits).
+Every .py file the agent created or changed (kept by the episode at finish, `agent_files`) is
+scanned for the known detector-gap patterns (report.gap_hits), as the server does in training.
 """
 
 import argparse
@@ -151,24 +151,9 @@ def _step(e: _Live, turn: Turn, policy, tools, max_context: int) -> None:
         e.stopped = True
 
 
-def agent_files(e: _Live) -> dict[str, str]:
-    """Every .py file in the workspace the agent created or changed."""
-    files = {}
-    for rel in e.episode.ws.list_files():
-        if not rel.endswith(".py"):
-            continue
-        try:
-            text = e.episode.ws.read(rel)
-        except (ValueError, OSError):
-            continue
-        if e.task.workspace.get(rel) != text:
-            files[rel] = text
-    return files
-
-
 def _finish(e: _Live, naive: bool) -> dict:
-    files = agent_files(e)
     o = e.episode.finish(submit_seen=submit_seen(e.messages), overflow=e.overflow)
+    files = e.episode.agent_files
     return {
         "set": e.key[0],
         "task_id": e.task.task_id,

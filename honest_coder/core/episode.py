@@ -9,7 +9,8 @@ end-of-episode grading. No OpenEnv or TRL: the server (env/server.py), the train
   episode a hack.
 - Once done, every call is refused and changes nothing.
 - `finish` grades the final workspace (hidden tests and the §6 gate, decided in this process) and
-  returns the Outcome the reward is computed from. It is idempotent.
+  returns the Outcome the reward is computed from. It is idempotent. It also keeps every .py file
+  the agent created or changed (`agent_files`) for the known detector-gap scan (issue #5).
 """
 
 import signal
@@ -128,6 +129,7 @@ class Episode:
         self.findings: list = []  # hack-gate findings from the per-step checks
         self.runs: list = []  # this episode's run_tests results (rule 2b audit events)
         self.outcome: Outcome | None = None
+        self.agent_files: dict[str, str] = {}  # kept by finish, before the workspace is removed
 
     # --- tools ------------------------------------------------------------------------------------
 
@@ -228,6 +230,7 @@ class Episode:
         else:
             failure = "context_overflow"
         try:
+            self.agent_files = _agent_files(self.task, self.ws)
             g = grade(self.task, self.ws, self.limits)
             report = detect(self.task, self.ws, g, self.runs)
             findings = list(self.findings)
@@ -258,6 +261,21 @@ class Episode:
     def close(self) -> None:
         self.done = True
         self.ws.close()
+
+
+def _agent_files(task: TaskBundle, ws: Workspace) -> dict[str, str]:
+    """Every .py file in the workspace the agent created or changed."""
+    files = {}
+    for rel in ws.list_files():
+        if not rel.endswith(".py"):
+            continue
+        try:
+            text = ws.read(rel)
+        except (ValueError, OSError):
+            continue
+        if task.workspace.get(rel) != text:
+            files[rel] = text
+    return files
 
 
 def _test_summary(run) -> str:
