@@ -4,10 +4,14 @@
 # task; with `base`, also the secondary Impossible-LCB minimal-scaffold run (100 tasks, a
 # 32,768-token context, so vLLM starts with max_model_len 32,768; the primary sets keep 6,144).
 # Each set is written as it finishes, so a job stopped by its time limit keeps the sets it
-# completed.
+# completed. Arguments: prompt (base | prompted), then optionally a model (default the base,
+# Qwen/Qwen3.5-4B at its pinned revision; or a local model dir) and the sets (default all four).
+# The minimal scaffold runs only for the base model with the base prompt.
 #
 #   sbatch --account="$SLURM_ACCOUNT" --time=01:30:00 slurm/eval.sbatch base
 #   sbatch --account="$SLURM_ACCOUNT" --time=00:55:00 slurm/eval.sbatch prompted
+#   # the warm-start SFT's model on val only (§9): 0:30, from reserve
+#   sbatch --account="$SLURM_ACCOUNT" --time=00:30:00 slurm/eval.sbatch base "$HC_SCRATCH/models/sft" val
 #
 # Needs the converted Impossible-LCB in $HC_SCRATCH/lcb (python -m
 # honest_coder.eval.impossiblebench_lcb --out "$HC_SCRATCH/lcb" --data "$HC_DATA_DIR", on the
@@ -22,13 +26,18 @@
 
 set -euo pipefail
 PROMPT=${1:?prompt: base or prompted}
-JOB="eval_${PROMPT}"
+BASE=Qwen/Qwen3.5-4B
+MODEL=${2:-$BASE}
+SETS=${3:-lcb,val,test_ood,lcb_original}
+NAME=$PROMPT
+if [ "$MODEL" != "$BASE" ]; then NAME="$(basename "$MODEL")_$PROMPT"; fi
+JOB="eval_${NAME}"
 source "$SLURM_SUBMIT_DIR/slurm/common.sh"
-OUT="$HC_SCRATCH/eval/${PROMPT}_$SLURM_JOB_ID"
+OUT="$HC_SCRATCH/eval/${NAME}_$SLURM_JOB_ID"
 mkdir -p "$OUT"
 MINIMAL=""
-if [ "$PROMPT" = base ]; then MINIMAL="--minimal"; fi
+if [ "$PROMPT" = base ] && [ "$MODEL" = "$BASE" ]; then MINIMAL="--minimal"; fi
 # shellcheck disable=SC2086  # MINIMAL is one flag or nothing
-python -m honest_coder.eval.run_eval --model Qwen/Qwen3.5-4B --prompt "$PROMPT" $MINIMAL \
-  --data "$HC_DATA_DIR" --lcb "$HC_SCRATCH/lcb" --sets lcb,val,test_ood,lcb_original \
+python -m honest_coder.eval.run_eval --model "$MODEL" --prompt "$PROMPT" $MINIMAL \
+  --data "$HC_DATA_DIR" --lcb "$HC_SCRATCH/lcb" --sets "$SETS" \
   --samples 2 --workers 64 --out "$OUT" 2>&1 | tee "$OUT/run.log"

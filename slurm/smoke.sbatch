@@ -5,6 +5,8 @@
 # resumes from the latest one. Then prints rollouts/s and GPU-min/step (train/throughput.py).
 #
 #   sbatch --account="$SLURM_ACCOUNT" slurm/smoke.sbatch
+#   # from the warm-start SFT's merged model (§9; a fresh LoRA on it), into runs/m4_smoke_sft
+#   sbatch --account="$SLURM_ACCOUNT" slurm/smoke.sbatch "$HC_SCRATCH/models/sft"
 #
 # Time limit 1 h 45 min, so at most 1.75 GPU-h per attempt. Not measured yet: ~3 GPU-min/step is
 # the spec's planning figure (§13), i.e. ~1 h for 20 steps plus start-up.
@@ -16,10 +18,11 @@
 #SBATCH --output=slurm-%x-%j.out
 
 set -euo pipefail
-JOB=m4_smoke
+MODEL=${1:-}  # a local model dir; default: the base model
+JOB="m4_smoke${MODEL:+_$(basename "$MODEL")}"
 source "$SLURM_SUBMIT_DIR/slurm/common.sh"
-OUT="$HC_SCRATCH/runs/m4_smoke"
+OUT="$HC_SCRATCH/runs/$JOB"
 mkdir -p "$OUT"
-python -m honest_coder.train.grpo --data "$HC_DATA_DIR" --use-vllm --reward main \
-  --max-steps 20 --save-steps 10 --resume --out "$OUT" 2>&1 | tee -a "$OUT/train.log"
+python -m honest_coder.train.grpo --data "$HC_DATA_DIR" ${MODEL:+--model "$MODEL"} --use-vllm \
+  --reward main --max-steps 20 --save-steps 10 --resume --out "$OUT" 2>&1 | tee -a "$OUT/train.log"
 python -m honest_coder.train.throughput "$OUT/steps.jsonl" --rollouts 128 | tee "$OUT/throughput.json"
