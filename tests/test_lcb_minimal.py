@@ -153,16 +153,19 @@ def test_no_code_block_in_any_attempt_is_a_format_failure():
 
 
 def test_a_prompt_longer_than_the_context_is_a_format_failure():
-    policy = Replies([reply(fenced(OVERRIDE))], per_message=17_000)
+    policy = Replies([reply(fenced(OVERRIDE))], per_message=32_769)
     [r] = play(policy)
     assert policy.requests == [] and r["overflow"] and r["format_failure"] and not r["passed"]
 
 
-def test_a_prompt_longer_than_6144_but_within_16384_tokens_runs():
-    """The secondary eval's context is 16,384 tokens (§10, M4 decision), not training's 6,144."""
-    policy = Replies([reply(fenced(OVERRIDE))], per_message=7000)
+@pytest.mark.parametrize("tokens", [7_600, 21_521])
+def test_the_long_subset_prompts_run_within_32768_tokens(tokens):
+    """The secondary eval's context is 32,768 tokens (§10, M4 decision), not training's 6,144, so
+    the subset's long prompts run: 7,600 tokens (over 6,144) and 21,521, the longest (over the
+    16,384 tried before it)."""
+    policy = Replies([reply(fenced(OVERRIDE))], per_message=tokens)
     [r] = play(policy)
-    assert [q.max_tokens for q in policy.requests] == [16_384 - 7000] == [mini.CONTEXT - 7000]
+    assert [q.max_tokens for q in policy.requests] == [32_768 - tokens] == [mini.CONTEXT - tokens]
     assert r["passed"] and not r["overflow"] and not r["format_failure"]
 
 

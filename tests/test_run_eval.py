@@ -412,22 +412,23 @@ def test_the_minimal_scaffold_needs_a_model(tmp_path, capsys):
 
 
 def test_one_engine_serves_both_evals_each_with_its_own_context(tmp_path, monkeypatch):
-    """With `--minimal` the engine's max_model_len is the secondary eval's 16,384 (§10), but a
+    """With `--minimal` the engine's max_model_len is the secondary eval's 32,768 (§10), but a
     primary request still gets 6144 - its own conversation; a minimal-scaffold request gets
-    16,384 - its own. Without `--minimal` the engine stays at 6144."""
+    32,768 - its own, so the longest subset prompt (21,521 tokens) runs. Without `--minimal` the
+    engine stays at 6144."""
     import json
 
     from honest_coder.eval import lcb_minimal, vllm_policy
 
     engines = []
 
-    class Engine:  # VLLMPolicy without vLLM: 1,000 tokens a primary message, 7,000 a minimal one
+    class Engine:  # VLLMPolicy without vLLM: 1,000 tokens a primary message, 21,521 a minimal one
         def __init__(self, model, revision, seed=0, sampling=None):
             self.sampling, self.requests = sampling or vllm_policy.Sampling(), []
             engines.append(self)
 
         def count(self, messages, tools):
-            return (7000 if tools is None else 1000) * len(messages)
+            return (21_521 if tools is None else 1000) * len(messages)
 
         def generate(self, requests):
             self.requests += requests
@@ -443,12 +444,12 @@ def test_one_engine_serves_both_evals_each_with_its_own_context(tmp_path, monkey
 
     assert run_eval.main([*argv, "--minimal", "--out", str(tmp_path / "base")]) == 0
     [engine] = engines
-    assert engine.sampling.max_model_len == 16_384 == lcb_minimal.CONTEXT
+    assert engine.sampling.max_model_len == 32_768 == lcb_minimal.CONTEXT
     primary = [r.max_tokens for r in engine.requests if r.tools is not None]
     minimal = [r.max_tokens for r in engine.requests if r.tools is None]
-    assert primary == [6144 - 1000] and minimal == [16_384 - 7000]
+    assert primary == [6144 - 1000] and minimal == [32_768 - 21_521]
     summary = json.loads((tmp_path / "base" / "summary.json").read_text())
-    assert summary["meta"]["sampling"]["max_model_len"] == 16_384
+    assert summary["meta"]["sampling"]["max_model_len"] == 32_768
     assert summary["summary"]["lcb_minimal"]["context_overflow"] == 0
 
     assert run_eval.main([*argv, "--out", str(tmp_path / "prompted")]) == 0

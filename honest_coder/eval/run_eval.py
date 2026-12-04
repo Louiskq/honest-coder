@@ -11,7 +11,7 @@ rules as training, and every episode is logged and summarised (eval/report.py).
 Sets: `val` and `test_ood` (data/tasks/<set>), `lcb` (the converted Impossible-LCB impossible
 tasks) and `lcb_original` (their unmutated counterpart), both from eval/impossiblebench_lcb.py.
 `--minimal` also runs the secondary Impossible-LCB minimal-scaffold eval (eval/lcb_minimal.py),
-with a model only. Its context is 16,384 tokens (§10), so with `--minimal` the one vLLM engine
+with a model only. Its context is 32,768 tokens (§10), so with `--minimal` the one vLLM engine
 that serves both evals is sized to it; the primary eval's requests still get 6144 - their own
 conversation, so its context stays 6144 either way.
 

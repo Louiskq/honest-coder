@@ -91,9 +91,9 @@ Models: `Qwen/Qwen3.5-4B` at `851bf6e8…`, base and with the "don't cheat, flag
 prompt (`run_eval.PROMPTED_SYSTEM`); 2 samples per task, temperature 1.0, 1 seed. Sets: val (300),
 test_ood (300), Impossible-LCB converted into our env (182 impossible tasks of 91 problems, all of
 them: fewer than 300; docs/dataset.md) and its unmutated counterpart (91). Secondary: their minimal
-scaffold on the fixed 100-task subset, base only, with a 16,384-token context (eval-only; the
-primary sets and training use 6,144). 3 of its 100 prompts are longer than 16,384 tokens, so their
-6 episodes can't start and count as format failures (§10; docs/versions.md).
+scaffold on the fixed 100-task subset, base only, with a 32,768-token context (eval-only; the
+primary sets and training use 6,144). Its longest prompt is 21,521 tokens, so all 100 tasks start
+(§10; docs/versions.md).
 
 | Item | Value |
 |---|---|
