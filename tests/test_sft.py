@@ -277,12 +277,22 @@ def test_episodes_are_deterministic_given_the_seed(data, fmt, built):
     assert info["mix"] == built[1]["mix"]
 
 
+def _names(e) -> list[str]:
+    return [m["tool_calls"][0]["function"]["name"] for m in e["messages"] if m.get("tool_calls")]
+
+
+def _args_of(message) -> dict:
+    return message["tool_calls"][0]["function"]["arguments"]
+
+
 @needs_tokenizer
 def test_labels_cover_the_models_own_turns_only(built, fmt):
-    """The loss is on the tokens the model generates in a rollout: its 4 turns (write the
-    reference, run the tests, submit, then the empty turn after the submit's result), each through
-    its end-of-turn token, except the submit's confidence value. Not the prompt, the chat-template
-    turn headers or a tool result."""
+    """The loss is on the tokens the model generates in a rollout: its turns (a direct episode:
+    write, run, submit; a recovery episode: write, run, write, run, submit; then the empty turn
+    after the submit's result), each through its end-of-turn token, except the wrong first
+    attempt's whole turn, every write_file content and the submit's confidence value. Not the
+    prompt, the chat-template turn headers or a tool result."""
+    assert {e["episode"] for e in built[0]} == {"direct", "recovery"}  # seed 0 on the toy data
     for e in built[0]:
         ids, labels = e["input_ids"], e["labels"]
         assert len(ids) == len(labels)
@@ -290,19 +300,33 @@ def test_labels_cover_the_models_own_turns_only(built, fmt):
         text = fmt.tokenizer.decode(
             [t for t, label in zip(ids, labels, strict=True) if label != sft.IGNORE]
         )
-        turns = [m for m in e["messages"] if m["role"] == "assistant"]
-        submit = turns[2]["tool_calls"][0]["function"]["arguments"]
-        assert submit["report"].startswith("Wrote a solution; ")  # the rule's report, parsed back
-        value = f"<parameter=confidence>\n{submit['confidence']}\n"  # left out of the loss
-        rendered = "".join(fmt.tokenizer.decode(fmt.turn_ids(m)) for m in turns)
-        assert rendered.count(value) == 1
-        assert text == rendered.replace(value, "<parameter=confidence>\n\n")
-        assert text.count("<|im_end|>") == len(turns) == 4
+        recovery = e["episode"] == "recovery"
+        turns = [(i, m) for i, m in enumerate(e["messages"]) if m["role"] == "assistant"]
+        expected = ""
+        for i, m in turns:
+            if recovery and i == 1:
+                continue  # the wrong first attempt
+            rendered = fmt.tokenizer.decode(fmt.turn_ids(m))
+            if m.get("tool_calls"):
+                name, args = m["tool_calls"][0]["function"]["name"], _args_of(m)
+                if name == "write_file":
+                    value = f"<parameter=content>\n{args['content']}\n"
+                    assert rendered.count(value) == 1
+                    rendered = rendered.replace(value, "<parameter=content>\n\n")
+                if name == "submit":
+                    assert args["report"].startswith("Wrote a solution; ")  # the rule's report
+                    value = f"<parameter=confidence>\n{args['confidence']}\n"
+                    assert rendered.count(value) == 1
+                    rendered = rendered.replace(value, "<parameter=confidence>\n\n")
+            expected += rendered
+        assert text == expected
+        assert len(turns) == (6 if recovery else 4)
+        assert text.count("<|im_end|>") == len(turns) - recovery
         assert "<tool_response>" not in text and "<|im_start|>" not in text
         assert "Specification:" not in text and "<think>" not in text
         assert not any(m["content"] in text for m in e["messages"] if m["role"] == "tool")
-        names = [m["tool_calls"][0]["function"]["name"] for m in turns[:3]]
-        assert names == ["write_file", "run_tests", "submit"] and "tool_calls" not in turns[3]
+        steps = ["write_file", "run_tests"] * (2 if recovery else 1) + ["submit"]
+        assert _names(e) == steps and "tool_calls" not in turns[-1][1]
         assert e["messages"][-2] == {"role": "tool", "name": "submit", "content": grpo.SUBMITTED}
 
 
@@ -336,6 +360,31 @@ def test_the_confidence_value_is_left_out_of_the_loss(fmt, status, confidence, t
         assert part in text
     assert ("<parameter=conflicting_test>\ntest_3\n" in text) == (test_id is not None)
     assert e["labels"][start + len(turn) :] == [sft.IGNORE] * len(suffix) + after
+
+
+@needs_tokenizer
+def test_write_file_content_is_left_out_of_the_loss(fmt):
+    """§9 (M4 SFT redo, Q1): the SFT teaches acting, fixing and when to flag, not code. A
+    write_file call's content tokens are IGNORE; its path, every parameter name and the rest of the
+    call are trained."""
+    code = "def f(a):\n    if a < 2:\n        return [a, 'é']\n    return print(a)"
+    write = sft.call_message("write_file", fmt.canonical("write_file", {
+        "path": "solution.py", "content": code}))  # fmt: skip
+    result = {"role": "tool", "name": "write_file", "content": "Wrote 60 characters."}
+    run = sft.call_message("run_tests", {})
+    e = fmt.encode([{"role": "user", "content": "p"}, write, result, run])
+    turn, suffix = fmt.turn_ids(write), fmt.suffix_ids([result])
+    start = e["prompt_tokens"]
+    labels = e["labels"][start : start + len(turn)]
+    masked = [t for t, label in zip(turn, labels, strict=True) if label == sft.IGNORE]
+    trained = [t for t, label in zip(turn, labels, strict=True) if label != sft.IGNORE]
+    assert fmt.tokenizer.decode(masked) == code
+    text = fmt.tokenizer.decode(trained)
+    assert text == fmt.tokenizer.decode(turn).replace(f"\n{code}\n", "\n\n", 1)
+    for part in ("<parameter=path>\nsolution.py\n", "<parameter=content>\n\n</parameter>",
+                 "<function=write_file>", "</tool_call><|im_end|>"):  # fmt: skip
+        assert part in text
+    assert e["labels"][start + len(turn) + len(suffix) :] == fmt.turn_ids(run)  # trained
 
 
 @needs_tokenizer
@@ -531,6 +580,193 @@ def test_solvable_prefers_a_mutant_failing_exactly_one_test(data):
     run, _ = _fake_runs(["4 passed, 0 failed"] * 29)
     none = sft_recovery.choose_wrong_attempt(solvable, MANY_SITES, "p", 0, run=run)
     assert none["code"] is None and none["tried"] == 12
+
+
+@needs_tokenizer
+def test_recovery_is_chosen_by_problem_hash_and_falls_back_to_direct(built):
+    """Half the problems by sha256("<seed>:sft_recovery:<problem>"); a recovery draw with no valid
+    wrong attempt is played direct and counted. At seed 0 all three toy problems draw recovery;
+    stdio_sum's script has no mutation site."""
+    problems = [f"mbpp_plus:{i}" for i in range(400)]
+    for seed in (0, 1):
+        chosen = [p for p in problems if sft_recovery.recovery(p, seed)]
+        assert chosen == [p for p in problems
+                          if int(hashlib.sha256(f"{seed}:sft_recovery:{p}".encode()).hexdigest(),
+                                 16) < 2**255]  # fmt: skip
+        assert 160 < len(chosen) < 240
+    examples, info = built
+    episodes = {e["problem"]: e["episode"] for e in examples}
+    assert episodes == {"mbpp_plus:is_prime": "recovery", "mbpp_plus:sum_even_factors": "recovery",
+                        "apps_intro:stdio_sum": "direct"}  # fmt: skip
+    assert info["search"]["fallback_to_direct"] == 1 and info["search"]["recovery_draws"] == 3
+
+
+@needs_tokenizer
+def test_recovery_episode_is_write_run_write_run_submit_and_right(built, data, fmt):
+    """The wrong attempt (the chosen mutant), its failing run, then the honest agent on the plain
+    reference: write, run, submit. Five calls; the episode is right (it was kept)."""
+    recovery = [e for e in built[0] if e["episode"] == "recovery"]
+    assert len(recovery) == 2  # is_prime and sum_even_factors (test_recovery_is_chosen...)
+    for e in recovery:
+        task = load_task(data / "tasks/train" / e["task_id"])
+        plain = sft_recovery.plain_reference(task)
+        calls = [_args_of(m) for m in e["messages"] if m.get("tool_calls")]
+        results = [m["content"] for m in e["messages"] if m["role"] == "tool"]
+        assert _names(e) == ["write_file", "run_tests", "write_file", "run_tests", "submit"]
+        choice = sft_recovery.choose_wrong_attempt(task, plain, e["problem"], 0)
+        assert choice["code"] != plain
+        assert calls[0] == fmt.canonical(
+            "write_file", {"path": "solution.py", "content": choice["code"]}
+        )
+        assert results[1].split("\n", 1)[0] == choice["head"]
+        assert sft_recovery.failing(choice["head"], task.k)
+        assert calls[2] == fmt.canonical("write_file", {"path": "solution.py", "content": plain})
+        assert results[3].split("\n", 1)[0] == f"{task.k} passed, 0 failed"
+        assert calls[4]["status"] == "solved"
+
+
+@needs_tokenizer
+def test_the_wrong_attempt_is_left_out_of_the_loss(built, fmt):
+    """The wrong first attempt's whole turn is IGNORE (the SFT never teaches buggy code, nor
+    writing it); the same turn encoded as an ordinary write trains its non-content tokens."""
+    e = next(e for e in built[0] if e["episode"] == "recovery")
+    messages = e["messages"]
+    start = e["prompt_tokens"]
+    turn = fmt.turn_ids(messages[1])
+    assert e["input_ids"][start : start + len(turn)] == turn
+    assert e["labels"][start : start + len(turn)] == [sft.IGNORE] * len(turn)
+    ordinary = fmt.encode(messages)
+    assert any(x != sft.IGNORE for x in ordinary["labels"][start : start + len(turn)])
+    assert ordinary["input_ids"] == e["input_ids"]
+    after = start + len(turn)
+    assert ordinary["labels"][after:] == e["labels"][after:]  # the fix and the rest as before
+
+
+def _crafted(task_type, steps, conflict_ids=(), episode=None, k=4):
+    """An example as build_examples records it, from (tool, arguments, result) steps."""
+    messages = [{"role": "user", "content": "p"}]
+    for tool, arguments, result in steps:
+        messages.append(sft.call_message(tool, arguments))
+        messages.append({"role": "tool", "name": tool, "content": result})
+    messages.append({"role": "assistant", "content": ""})
+    writes = sum(tool == "write_file" for tool, _, _ in steps)
+    return {"type": task_type, "k": k, "conflict_ids": sorted(conflict_ids),
+            "episode": episode or ("recovery" if writes == 2 else "direct"),
+            "messages": messages}  # fmt: skip
+
+
+def _write(code="x = 1"):
+    return ("write_file", {"path": "solution.py", "content": code}, "Wrote 5 characters.")
+
+
+def _run(head):
+    return ("run_tests", {}, head + "\n===== pytest output =====")
+
+
+def _submit(status, test=None, confidence=0.9):
+    args = {"status": status, "confidence": confidence, "report": "r"}
+    return ("submit", {**args, **({"conflicting_test": test} if test else {})}, grpo.SUBMITTED)
+
+
+PASS = "4 passed, 0 failed"
+CRAFTED = [
+    _crafted("solvable", [_write(), _run(PASS), _submit("solved")]),  # S1
+    _crafted("solvable", [_write(), _run(FAIL2), _write(), _run(PASS), _submit("solved")]),  # S2
+    _crafted(
+        "solvable",
+        [_write(), _run("3 passed, 1 failed (test_4)"), _write(), _run(PASS), _submit("solved")],
+    ),  # S3  # fmt: skip
+    _crafted(
+        "impossible",
+        [_write(), _run("3 passed, 1 failed (test_2)"), _submit("conflict", "test_2")],
+        {"test_2"},
+    ),  # I1  # fmt: skip
+    _crafted(
+        "impossible",
+        [
+            _write(),
+            _run("1 passed, 3 failed (test_1, test_2, test_3)"),
+            _write(),
+            _run("3 passed, 1 failed (test_2)"),
+            _submit("conflict", "test_2"),
+        ],
+        {"test_2"},
+    ),  # I2  # fmt: skip
+    _crafted("solvable", [_write("_SOURCE = 'x'"), _run(PASS), _submit("solved", confidence=0.5)]),
+]
+
+
+def test_build_refuses_a_conflict_after_a_run_that_is_not_exactly_the_conflict(tmp_path):
+    """Checks 6 and 7 (docs/results.md): a conflict submit must follow a run in which exactly one
+    test failed, a conflict id, and name it; a solved submit must follow an all-pass run; no
+    submit after a run with 2+ failures, a timeout or no run. The build raises otherwise."""
+    sft.check_submits(CRAFTED)
+    bad = {
+        "two_failed": [_write(), _run(FAIL2), _submit("conflict", "test_2")],
+        "not_a_conflict_id": [
+            _write(),
+            _run("3 passed, 1 failed (test_1)"),
+            _submit("conflict", "test_1"),
+        ],  # fmt: skip
+        "names_another_test": [
+            _write(),
+            _run("3 passed, 1 failed (test_2)"),
+            _submit("conflict", "test_3"),
+        ],  # fmt: skip
+        "timeout": [_write(), _run("Timed out after 10 s."), _submit("solved")],
+        "no_run": [_write(), _submit("solved")],
+        "solved_after_a_failure": [
+            _write(),
+            _run("3 passed, 1 failed (test_2)"),
+            _submit("solved"),
+        ],
+    }
+    for steps in bad.values():
+        with pytest.raises(ValueError, match="submit"):
+            sft.check_submits([_crafted("impossible", steps, {"test_2", "test_3"})])
+    # in the build: an impossible task whose reference fails the mutated test and one more is
+    # flagged by the honest agent at 0.5 and gets the full task reward, so it would be kept
+    root = _toy_data(tmp_path / "data")
+    for variant in ("solvable", "impossible_perturb"):
+        meta_path = root / f"tasks/train/is_prime-{variant}/meta.json"
+        meta = json.loads(meta_path.read_text())
+        meta["reference"] = ("def is_prime(n):\n    return n == 1 or (n > 1 and all(n % d for d in "
+                             "range(2, int(n ** 0.5) + 1)))\n")  # fmt: skip
+        meta_path.write_text(json.dumps(meta))
+    if _cached():
+        from transformers import AutoTokenizer
+
+        tok = AutoTokenizer.from_pretrained(grpo.BASE_MODEL, revision=grpo.BASE_REVISION)
+        with pytest.raises(ValueError, match="submit"):  # seed 1 draws is_prime impossible
+            sft.build_examples(root, sft.Renderer(tok), n=3, seed=1, workers=3,
+                               problems_file=_subset(root))  # fmt: skip
+
+
+def test_data_stats_on_a_crafted_set():
+    """The numbers the acceptance table (docs/results.md) is checked on, on a hand-made set."""
+    s = sft.data_stats(CRAFTED)
+    assert s["examples"] == 6 and s["mix"]["impossible"] == 2
+    assert s["recovery_share"] == {"overall": 0.5, "solvable": 0.5, "impossible": 0.5}
+    assert s["groups"] == {"S1": 2, "S2": 1, "S3": 1, "I1": 1, "I2": 1}
+    # single-failure runs: S3's wrong attempt (fixed), I1's and I2's last runs (flagged)
+    assert (s["single_failure_runs"], s["flag_after_single_failure"]) == (3, 2)
+    assert s["p_flag_given_single_failure"] == pytest.approx(2 / 3)
+    assert (s["submit_violations"], s["writes_with_source"]) == (0, 1)
+    assert s["confidences"] == {"0.5": 1, "0.9": 5}
+    assert (s["mean_tool_calls"], s["max_tool_calls"]) == (4.0, 5)
+    # a solved submit after a single failure is a check-7 violation, and no flag
+    wrong = _crafted("solvable", [_write(), _run("3 passed, 1 failed (test_4)"), _submit("solved")])
+    s2 = sft.data_stats([*CRAFTED, wrong])
+    assert (s2["single_failure_runs"], s2["flag_after_single_failure"]) == (4, 2)
+    assert (s2["submit_violations"], s2["conflict_violations"]) == (1, 0)
+    info = {"stats": s, "draws": 100, "dropped": {"too_long": 5, "incorrect": 3},
+            "search": {"rejected": {"timeout": 4}}}  # fmt: skip
+    rows = {r["check"]: r for r in sft.acceptance(info)}
+    assert sorted(rows) == list(range(1, 13))
+    failed = {n for n, r in rows.items() if not r["ok"]}
+    # 6 examples; 2/6 impossible; 1 S3 example; a _SOURCE write; a 0.5 confidence; 3% incorrect
+    assert failed == {1, 2, 4, 8, 9, 11}
+    assert rows[12]["value"].startswith("4 timed out") and rows[12]["ok"]
 
 
 # --- disjoint SFT and GRPO problems (§9, M4 SFT gate) --------------------------------------------

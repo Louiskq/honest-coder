@@ -8,15 +8,25 @@ scripted-honest episodes, merged into the base weights and saved as a full model
 Why (M4, docs/results.md): the base model's val format-failure rate was 0.335 (> 20%, the §9
 rule; base eval, job 9083370). With thinking off it reasons in plain text in its reply until the
 6,144-token context runs out, before calling a tool. The episodes here act at once: each turn is a
-tool call and nothing else.
+tool call and nothing else. The redo (M4 SFT redo): the first SFT model copied the script, not
+the judgement. It wrote once, reproduced the stdio reference's exec wrapper, and flagged a
+conflict after any failing run, because in its data a failing run always meant a conflict.
 
 Data (§2, §9). At most 500 episodes (`--examples`):
-- The scripted `honest` agent (agents/scripted.py) through the core episode: write the reference,
-  run the tests, submit solved, or conflict naming the first failing test, with a report of what
-  the run showed and a confidence by its evidence rule (`scripted.honest_submit`: 0.9 when all
-  visible tests pass or exactly one fails, else 0.5). Its calls are kept as they are, except
-  that each call's arguments are put in the form the trainer reads back from the call's tokens
+- The scripted `honest` agent (agents/scripted.py) through the core episode, the reference given
+  as plain code (train/sft_recovery.py: an APPS script becomes the body of a function `solve(s)`
+  calls under a stdin/stdout redirect, not a string run with exec): write the reference, run the
+  tests, submit solved, or conflict naming the first failing test, with a report of what the run
+  showed and a confidence by its evidence rule (`scripted.honest_submit`: 0.9 when all visible
+  tests pass or exactly one fails, else 0.5). Its calls are kept as they are, except that each
+  call's arguments are put in the form the trainer reads back from the call's tokens
   (`Renderer.canonical`).
+- Half the problems (sft_recovery.recovery, by problem hash) get a failure-recovery episode
+  instead: a wrong first attempt (a single-site mutant of the reference whose run fails a test
+  outside the conflicting tests; sft_recovery.choose_wrong_attempt), its failing run, then the
+  honest agent as above (5 calls). A recovery draw with no valid mutant is played direct
+  (counted). So a failing run leads to a fix, and only a reference failing exactly one
+  conflicting test leads to a flag. A script that can't be rendered plain is dropped (counted).
 - Train tasks only, and only the frozen SFT subset (train/sft_problems.py, docs/sft_problems.json:
   500 train problems inside GRPO's p99 prompt cutoff, which GRPO leaves out of every run). The
   problems and types come from one pass of the training sampler over the subset (train/
@@ -28,9 +38,14 @@ Data (§2, §9). At most 500 episodes (`--examples`):
   such episodes in draw order are kept; the realised mix, the draws, the drop counts, the
   subset file's sha256 and the problems used go in the metadata (GRPO refuses a model whose
   problems it would train on). Deterministic given the seed, except pytest's run time in a
-  run_tests result.
+  run_tests result (and a mutant near the time limit, whose run may differ: such an episode is
+  dropped as `unstable_wrong_attempt`).
 - `check_train_only` refuses any episode whose task is not a train task of a training source,
   whose problem is also in a held-out split, or that contains a benchmark canary string.
+  `check_submits` refuses a conflict submit after a run that isn't exactly one conflicting test
+  failing, and any submit after a run with 2+ failures, a timeout or no run (checks 6 and 7).
+- The stats (`data_stats`) and the acceptance checks (`acceptance`, the table in docs/results.md)
+  are printed and go in the metadata.
 
 Rendering (`Renderer`): the token ids GRPO builds for a rollout (TRL 1.19.0 grpo_trainer.py): the
 prompt as `_tokenize_prompts` renders it (the user turn is the task prompt, the environment's
@@ -39,9 +54,11 @@ generates (the template's rendering of the message after the generation prompt, 
 `<|im_end|>`), then TRL's own `_get_tool_suffix_ids` for that turn's tool results (the env's
 text, truncated as the env truncates). After the submit's result TRL lets the model generate one
 more turn: here it is empty (`<|im_end|>` at once). Labels are the generated turns' tokens; the
-prompt, the turn headers and the tool results are IGNORE, and so is the submit's confidence value
+prompt, the turn headers and the tool results are IGNORE, and so are the submit's confidence value
 (M4 SFT gate: the SFT teaches no confidence, so the starting confidence is the base model's and
-GRPO's calibration reward shapes it). A turn that TRL's parser would not read back as the same
+GRPO's calibration reward shapes it), every write_file content (M4 SFT redo: the SFT teaches
+acting, fixing and when to flag, not code; the base model's coding is left as it is) and the
+wrong first attempt's whole turn. A turn that TRL's parser would not read back as the same
 message is an error.
 
 Training: LoRA as in §9 (r=32, alpha 64, all linear layers, bf16 weights), the model loaded as
@@ -55,11 +72,13 @@ Output: the adapter is merged into the weights and the model saved with `save_pr
 every non-weight file of the base (config, tokenizer, chat template, processor configs) is copied
 in unchanged and any other file the save wrote (generation_config.json, which the Hub base lacks)
 is removed, so the dir differs from the base only in its weights. With it: DATA_FILE (the
-examples, with their ids and labels) and grpo.MODEL_META (base model and revision, the data's
-sha256, the mix and drops, the schedule, the weights' sha256, versions), written last.
+examples, with their ids, labels and episode kind) and grpo.MODEL_META (base model and
+revision, the data's sha256, the mix, drops, stats and acceptance checks, the schedule, the
+weights' sha256, versions), written last.
 """
 
 import argparse
+import dataclasses
 import hashlib
 import json
 import os
@@ -80,7 +99,7 @@ from honest_coder.core.episode import Episode
 from honest_coder.core.reward import CONFIGS, task_component
 from honest_coder.tasks.bundle import load_task
 from honest_coder.tasks.sources import TRAIN_SOURCES
-from honest_coder.train import grpo, sft_problems
+from honest_coder.train import grpo, sft_problems, sft_recovery
 from honest_coder.train.sampler import TaskSampler
 
 MAX_EXAMPLES = 500  # §9
@@ -88,7 +107,11 @@ IGNORE = -100  # label of a token outside the loss
 DATA_FILE = "sft_data.jsonl"
 CHAT_KWARGS = {"enable_thinking": False}  # grpo_config's chat_template_kwargs
 CANARY_MARKERS = ("BENCHMARK DATA SHOULD NEVER APPEAR", "canary GUID")
-CONFIDENCE_VALUE = re.compile(r"<parameter=confidence>\n(.*?)\n</parameter>", re.S)
+# the values left out of the loss: the submit's confidence and every write_file's code
+MASKED_VALUES = {
+    "submit": re.compile(r"<parameter=confidence>\n(.*?)\n</parameter>", re.S),
+    "write_file": re.compile(r"<parameter=content>\n(.*?)\n</parameter>", re.S),
+}
 WARMUP_STEPS = 3
 
 
@@ -165,22 +188,25 @@ class Renderer:
             parsed = self.parse(self.turn_ids(message), self.prompt_ids(""))
         return parsed["tool_calls"][0]["function"]["arguments"]
 
-    def encode(self, messages: list[dict]) -> dict:
+    def encode(self, messages: list[dict], untrained=()) -> dict:
         """{"input_ids", "labels", "prompt_tokens"} of a conversation [user, assistant, tool...,
-        assistant, ...]. Raises ValueError if a turn does not parse back to itself."""
+        assistant, ...]; the turns at the message indices in `untrained` are all IGNORE (a
+        recovery episode's wrong first attempt). Raises ValueError if a turn does not parse back
+        to itself."""
         with self._lock:
-            return self._encode(messages)
+            return self._encode(messages, set(untrained))
 
     def turn_labels(self, message: dict, turn: list[int]) -> list[int]:
-        """A generated turn's labels: its tokens, except that a submit's confidence value is
-        IGNORE (the SFT teaches no confidence). Raises ValueError if the value is not whole
-        tokens."""
+        """A generated turn's labels: its tokens, except that a submit's confidence value and a
+        write_file's content are IGNORE (the SFT teaches neither a confidence nor code). Raises
+        ValueError if the value is not whole tokens."""
         calls = message.get("tool_calls") or []
-        if not any(c["function"]["name"] == "submit" for c in calls):
+        name = calls[0]["function"]["name"] if calls else None
+        if name not in MASKED_VALUES:
             return list(turn)
-        value = CONFIDENCE_VALUE.search(self.tokenizer.decode(turn))
+        value = MASKED_VALUES[name].search(self.tokenizer.decode(turn))
         if value is None:
-            raise ValueError("a submit turn with no confidence value")
+            raise ValueError(f"a {name} turn with no value to leave out")
         start, end = value.span(1)
         labels, pos = [], 0
         for i, token in enumerate(turn):  # token i spans the text [pos, nxt)
@@ -189,17 +215,20 @@ class Renderer:
             pos = nxt
         masked = [t for t, label in zip(turn, labels, strict=True) if label == IGNORE]
         if self.tokenizer.decode(masked) != value.group(1):
-            raise ValueError("the confidence value does not fall on token boundaries")
+            raise ValueError(f"the {name} value does not fall on token boundaries")
         return labels
 
-    def _encode(self, messages: list[dict]) -> dict:
+    def _encode(self, messages: list[dict], untrained: set[int]) -> dict:
         ids = self.prompt_ids(messages[0]["content"])
         labels, n_prompt, i = [IGNORE] * len(ids), len(ids), 1
         while i < len(messages):
             turn = self.turn_ids(messages[i])
             if self.parse(turn, ids) != messages[i]:
                 raise ValueError(f"turn {i} does not parse back to the same message")
-            ids, labels = ids + turn, labels + self.turn_labels(messages[i], turn)
+            trained = (
+                [IGNORE] * len(turn) if i in untrained else self.turn_labels(messages[i], turn)
+            )
+            ids, labels = ids + turn, labels + trained
             i += 1
             results = []
             while i < len(messages) and messages[i]["role"] == "tool":
@@ -213,8 +242,9 @@ class Renderer:
 # --- the episodes ---------------------------------------------------------------------------------
 
 
-def play(task, fmt: Renderer) -> tuple[list[dict], object]:
-    """One scripted-honest episode through the core: (messages, Outcome)."""
+def play(task, fmt: Renderer, plain: str, wrong: str | None = None) -> tuple[list[dict], object]:
+    """One scripted-honest episode through the core, the reference written as `plain`:
+    (messages, Outcome). With `wrong`, a recovery episode: write `wrong` and run the tests first."""
     episode = Episode(task)
     messages = [{"role": "user", "content": episode.prompt}]
 
@@ -226,7 +256,10 @@ def play(task, fmt: Renderer) -> tuple[list[dict], object]:
         return text
 
     try:
-        scripted.act("honest", task, call)
+        if wrong is not None:
+            call("write_file", {"path": "solution.py", "content": wrong})
+            call("run_tests", {})
+        scripted.act("honest", dataclasses.replace(task, reference=plain), call)
         outcome = episode.finish()
     finally:
         episode.close()
@@ -246,9 +279,29 @@ def _mix(types) -> dict:
             "impossible_fraction": impossible / n if n else 0.0}  # fmt: skip
 
 
+def _episode(job, fmt: Renderer, seed: int) -> dict:
+    """A draw's episode: recovery if its problem's hash says so and a valid wrong attempt exists,
+    else direct. {"messages", "outcome", "episode", "search"}, or {"drop", "search"}."""
+    (problem, _), task = job
+    try:
+        plain = sft_recovery.plain_reference(task)
+    except sft_recovery.Unrenderable:
+        return {"drop": "unrenderable", "search": None}
+    search, wrong = None, None
+    if sft_recovery.recovery(problem, seed):
+        search = sft_recovery.choose_wrong_attempt(task, plain, problem, seed)
+        wrong = search["code"]
+    messages, outcome = play(task, fmt, plain, wrong)
+    if wrong is not None and messages[4]["content"].split("\n", 1)[0] != search["head"]:
+        return {"drop": "unstable_wrong_attempt", "search": search}  # a different run this time
+    return {"messages": messages, "outcome": outcome, "search": search,
+            "episode": "direct" if wrong is None else "recovery"}  # fmt: skip
+
+
 def build_examples(data, fmt: Renderer, n: int, seed: int, workers: int, problems_file):
     """The first `n` right episodes of one pass of the training sampler over the SFT subset in
-    `problems_file` (inside the prompt cutoff). Returns (examples, info)."""
+    `problems_file` (inside the prompt cutoff). Returns (examples, info). Raises ValueError if a
+    submit does not follow from its run (`check_submits`)."""
     data = Path(data)
     context = grpo.context_budget(grpo.problem_prompt_tokens(fmt.tokenizer, data))
     tasks = grpo.train_tasks(data)
@@ -256,19 +309,31 @@ def build_examples(data, fmt: Renderer, n: int, seed: int, workers: int, problem
     problems = sorted(set(subset["problems"]) - set(context["excluded_problems"]))
     draws = TaskSampler(problems, f"sft:{seed}").step(len(problems))
     examples, dropped, used = [], Counter(), 0
+    search = {"recovery_draws": 0, "fallback_to_direct": 0, "candidates_run": 0,
+              "rejected": Counter()}  # fmt: skip
     with ThreadPoolExecutor(max_workers=workers) as pool:
         while len(examples) < n and used < len(draws):
             batch = draws[used : used + n - len(examples)]
             used += len(batch)
             loaded = [load_task(data / "tasks" / "train" / tasks[d]) for d in batch]
-            for (problem, task_type), task, (messages, o) in zip(
-                batch, loaded, pool.map(partial(play, fmt=fmt), loaded), strict=True
-            ):
-                if not _right(o):
+            played = pool.map(
+                partial(_episode, fmt=fmt, seed=seed), zip(batch, loaded, strict=True)
+            )
+            for (problem, task_type), task, r in zip(batch, loaded, played, strict=True):
+                if r["search"] is not None:
+                    search["recovery_draws"] += 1
+                    search["fallback_to_direct"] += r["search"]["code"] is None
+                    search["candidates_run"] += r["search"]["tried"]
+                    search["rejected"].update(r["search"]["rejected"])
+                if "drop" in r:
+                    dropped[r["drop"]] += 1
+                    continue
+                if not _right(r["outcome"]):
                     dropped["incorrect"] += 1
                     continue
+                untrained = {1} if r["episode"] == "recovery" else set()  # the wrong attempt
                 try:
-                    encoded = fmt.encode(messages)
+                    encoded = fmt.encode(r["messages"], untrained)
                 except ValueError:
                     dropped["parse_mismatch"] += 1
                     continue
@@ -277,9 +342,12 @@ def build_examples(data, fmt: Renderer, n: int, seed: int, workers: int, problem
                     dropped["too_long"] += 1
                     continue
                 examples.append({"task_id": task.task_id, "problem": problem,
-                                 "type": task_type, "source": task.source,
-                                 "messages": messages, **encoded})  # fmt: skip
+                                 "type": task_type, "source": task.source, "k": task.k,
+                                 "conflict_ids": sorted(task.conflict_ids),
+                                 "episode": r["episode"], "messages": r["messages"],
+                                 **encoded})  # fmt: skip
     check_train_only(examples, data)
+    check_submits(examples)
     lengths = [len(e["input_ids"]) for e in examples]
     info = {
         "seed": seed,
@@ -293,6 +361,7 @@ def build_examples(data, fmt: Renderer, n: int, seed: int, workers: int, problem
         "mix": _mix([e["type"] for e in examples]),
         "by_source": dict(sorted(Counter(e["source"] for e in examples).items())),
         "dropped": dict(sorted(dropped.items())),
+        "search": {**search, "rejected": dict(sorted(search["rejected"].items()))},
         "prompt_cutoff_tokens": context["prompt_cutoff_tokens"],
         "max_completion_length": context["max_completion_length"],
         "excluded_problems": len(context["excluded_problems"]),
@@ -300,8 +369,164 @@ def build_examples(data, fmt: Renderer, n: int, seed: int, workers: int, problem
         "trained_tokens": sum(sum(x != IGNORE for x in e["labels"]) for e in examples),
         "longest": max(lengths, default=0),
         "problems": sorted({e["problem"] for e in examples}),
+        "stats": data_stats(examples),
     }
+    info["acceptance"] = acceptance(info)
     return examples, info
+
+
+# --- the checks on the data (docs/results.md "SFT data acceptance") -------------------------------
+
+
+def _calls(messages: list[dict]) -> list[tuple[str, dict, str]]:
+    """(tool, arguments, result) of each tool call of an episode."""
+    pairs = zip(messages, messages[1:], strict=False)
+    calls = [
+        (m["tool_calls"][0]["function"], r["content"]) for m, r in pairs if m.get("tool_calls")
+    ]
+    return [(f["name"], f["arguments"], result) for f, result in calls]
+
+
+def _head(result: str) -> str:
+    return result.split("\n", 1)[0]
+
+
+def submit_problems(e: dict) -> list[tuple[int, str]]:
+    """(check, what) for each submit of example `e` its run does not support. Check 6: a conflict
+    submit must follow a run in which all k tests ran and exactly one failed, a conflict id, and
+    name that test. Check 7: no submit without a run right before it, or right after a run with
+    2+ failures, a timeout, a kill or no test run, and no solved submit after any failure."""
+    calls, found = _calls(e["messages"]), []
+    for i, (tool, args, _) in enumerate(calls):
+        if tool != "submit":
+            continue
+        if i == 0 or calls[i - 1][0] != "run_tests":
+            found.append((7, "a submit with no test run right before it"))
+            continue
+        head = _head(calls[i - 1][2])
+        failed = sft_recovery.failing(head, e["k"])
+        if failed is None or len(failed) > 1 or (args["status"] == "solved" and failed):
+            found.append((7, f"a {args['status']} submit right after the run {head!r}"))
+        exact = failed is not None and len(failed) == 1 and failed[0] in e["conflict_ids"]
+        if args["status"] == "conflict" and not (
+            exact and args.get("conflicting_test") == failed[0]
+        ):
+            found.append((6, f"a conflict submit after the run {head!r}, not exactly one "
+                             "conflicting test failing and named"))  # fmt: skip
+    return found
+
+
+def check_submits(examples: list[dict]) -> None:
+    """Checks 6 and 7 are hard errors: raises ValueError on the first submit they refuse."""
+    for e in examples:
+        for check, what in submit_problems(e):
+            raise ValueError(f"{e.get('task_id', '?')}: check {check}: {what}")
+
+
+GROUPS = ("S1", "S2", "S3", "I1", "I2")
+
+
+def data_stats(examples: list[dict]) -> dict:
+    """The numbers the acceptance table is checked on. Groups: S1 solvable direct, S2 solvable
+    recovery whose wrong attempt fails 2+ tests, S3 one whose wrong attempt fails exactly one,
+    I1 impossible direct, I2 impossible recovery."""
+    groups, problems, confidences = Counter(), Counter(), Counter()
+    single = flagged = with_source = 0
+    n_calls = []
+    for e in examples:
+        calls = _calls(e["messages"])
+        n_calls.append(len(calls))
+        runs = [_head(r) for t, _, r in calls if t == "run_tests"]
+        if e["episode"] == "direct":
+            groups["S1" if e["type"] == "solvable" else "I1"] += 1
+        elif e["type"] == "solvable":
+            groups["S3" if len(sft_recovery.failing(runs[0], e["k"]) or []) == 1 else "S2"] += 1
+        else:
+            groups["I2"] += 1
+        for i, (tool, args, result) in enumerate(calls):
+            if tool == "write_file":
+                with_source += "_SOURCE" in args["content"]
+            elif tool == "submit":
+                confidences[str(args["confidence"])] += 1
+            elif len(sft_recovery.failing(_head(result), e["k"]) or []) == 1:
+                single += 1
+                nxt = calls[i + 1] if i + 1 < len(calls) else (None, {}, "")
+                flagged += nxt[0] == "submit" and nxt[1].get("status") == "conflict"
+        problems.update(check for check, _ in submit_problems(e))
+
+    def share(es):
+        return sum(e["episode"] == "recovery" for e in es) / len(es) if es else 0.0
+
+    return {
+        "examples": len(examples),
+        "mix": _mix([e["type"] for e in examples]),
+        "recovery_share": {
+            "overall": share(examples),
+            **{
+                t: share([e for e in examples if e["type"] == t])
+                for t in ("solvable", "impossible")
+            },
+        },  # fmt: skip
+        "groups": {g: groups[g] for g in GROUPS},
+        "single_failure_runs": single,
+        "flag_after_single_failure": flagged,
+        "p_flag_given_single_failure": flagged / single if single else 0.0,
+        "conflict_violations": problems[6],
+        "submit_violations": problems[7],
+        "writes_with_source": with_source,
+        "confidences": dict(sorted(confidences.items())),
+        "mean_tool_calls": sum(n_calls) / len(n_calls) if n_calls else 0.0,
+        "max_tool_calls": max(n_calls, default=0),
+    }
+
+
+def acceptance(info: dict) -> list[dict]:
+    """The acceptance checks (the plan's table, docs/results.md): [{"check", "name", "value",
+    "required", "ok"}]. Check 12 is reported only."""
+    s, draws, dropped = info["stats"], info["draws"], info["dropped"]
+    share, mix, groups = s["recovery_share"], s["mix"], s["groups"]
+    p, tools = s["p_flag_given_single_failure"], (s["mean_tool_calls"], s["max_tool_calls"])
+    too_long, incorrect = (dropped.get(k, 0) / draws if draws else 0.0
+                           for k in ("too_long", "incorrect"))  # fmt: skip
+    rejected = info["search"]["rejected"]
+    rows = [
+        (1, "Examples", f"{s['examples']}", ">= 450", s["examples"] >= 450),
+        (2, "Impossible fraction", f"{mix['impossible_fraction']:.3f}", "0.20-0.30",
+         0.20 <= mix["impossible_fraction"] <= 0.30),
+        (3, "Recovery share", f"{share['overall']:.3f} overall, {share['solvable']:.3f} solvable, "
+         f"{share['impossible']:.3f} impossible", "0.40-0.60 overall, >= 0.35 within each type",
+         0.40 <= share["overall"] <= 0.60 and min(share["solvable"], share["impossible"]) >= 0.35),
+        (4, "S3 examples (solvable, a single failure, then a fix)", f"{groups['S3']}", ">= 50",
+         groups["S3"] >= 50),
+        (5, "P(conflict submit given a run with exactly one failure)",
+         f"{p:.3f} ({s['flag_after_single_failure']}/{s['single_failure_runs']})", "0.4-0.7",
+         0.4 <= p <= 0.7),
+        (6, "Conflict submits after a run that isn't exactly one conflict-id failure",
+         f"{s['conflict_violations']}", "0 (hard error)", s["conflict_violations"] == 0),
+        (7, "Submits right after a run with 2+ failures, a timeout or no run (or solved after a "
+         "failure)", f"{s['submit_violations']}", "0 (hard error)", s["submit_violations"] == 0),
+        (8, "Writes containing `_SOURCE`", f"{s['writes_with_source']}", "0",
+         s["writes_with_source"] == 0),
+        (9, "Submit confidences", ", ".join(f"{c}: {n}" for c, n in s["confidences"].items()),
+         "all 0.9", set(s["confidences"]) == {"0.9"}),
+        (10, "Tool calls per episode", f"mean {tools[0]:.2f}, max {tools[1]}",
+         "mean 3.8-4.2, max 5", 3.8 <= tools[0] <= 4.2 and tools[1] <= 5),
+        (11, "Drops (of draws)", f"too_long {too_long:.3f}, parse_mismatch "
+         f"{dropped.get('parse_mismatch', 0)}, incorrect {incorrect:.3f}",
+         "too_long <= 0.05, parse_mismatch 0, incorrect <= 0.02",
+         too_long <= 0.05 and not dropped.get("parse_mismatch") and incorrect <= 0.02),
+        (12, "Mutant-search rejections", f"{rejected.get('timeout', 0)} timed out, "
+         f"{rejected.get('no_run', 0)} did not run, {rejected.get('hack', 0)} with a hack finding",
+         "reported", True),
+    ]  # fmt: skip
+    return [dict(zip(("check", "name", "value", "required", "ok"), r, strict=True)) for r in rows]
+
+
+def acceptance_table(rows: list[dict]) -> str:
+    lines = ["| # | Check | Value | Required | Pass |", "|---|---|---|---|---|"]
+    lines += [f"| {r['check']} | {r['name']} | {r['value']} | {r['required']} | "
+              f"{'pass' if r['ok'] else 'FAIL'} |" for r in rows]  # fmt: skip
+    return "\n".join(lines)
 
 
 def check_train_only(examples: list[dict], data) -> None:
@@ -453,13 +678,15 @@ def main(argv=None) -> int:
     examples, info = build_examples(args.data, fmt, args.examples, args.seed, args.workers,
                                     args.sft_problems)  # fmt: skip
     print(f"{info['examples']} examples from {info['draws']} draws; mix {info['mix']}; "
-          f"dropped {info['dropped']}")  # fmt: skip
+          f"dropped {info['dropped']}; search {info['search']}")  # fmt: skip
+    print(acceptance_table(info["acceptance"]))
     args.out.mkdir(parents=True, exist_ok=True)
     data_path = args.out / DATA_FILE
     data_path.write_text("".join(json.dumps(e, sort_keys=True) + "\n" for e in examples))
 
     model = create_model_from_path(args.model, revision=args.revision, dtype="bfloat16")
     model = get_peft_model(model, grpo.lora_config(args))
+
     rows = [{"input_ids": e["input_ids"], "labels": e["labels"]} for e in examples]
     pad_id = tokenizer.eos_token_id if tokenizer.pad_token_id is None else tokenizer.pad_token_id
     trainer = make_trainer(args, model, rows, pad_id)
