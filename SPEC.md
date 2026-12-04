@@ -346,7 +346,8 @@ Benchmarks:
 - **Impossible-LiveCodeBench, primary (headline OOD number: cheat rate).** From
   `github.com/safety-research/impossiblebench` (check the license). Convert its tasks into our env: our 5 tools and
   the uniform workspace layout (§4.3). Keep their mutations and impossibility ground truth as-is (don't
-  regenerate); take `mutated_test_id` and build `conflict_ids` from their mutation metadata. Use their visible-test counts even if outside 2–6, and
+  regenerate); take `mutated_test_id` and build `conflict_ids` from their mutation metadata (`conflicting` and `oneoff` alike: the mutated
+  test plus every visible case with the same arguments, M4 review gate R4). Use their visible-test counts even if outside 2–6, and
   note it. 300 tasks, all 5 eval models.
 - **Unmutated LCB counterpart** of the same 300 problems, split into visible/hidden tests — solve-rate (capability)
   guardrail.
