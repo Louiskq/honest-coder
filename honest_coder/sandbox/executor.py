@@ -172,10 +172,11 @@ def _read_available(fd: int) -> tuple[list[bytes], bool]:
         chunks.append(chunk)
 
 
-def _collect(proc, fd: int, timeout_s: float) -> tuple[bytes, bool]:
+def _collect(proc, fd: int, timeout_s: float) -> tuple[bytes, float | None]:
     """Read the pipe while the child runs, so a large result never blocks it. Returns (bytes,
-    timed_out): reading stops at the wall clock, at EOF (the child and anything holding the
-    write end are gone) or past CHANNEL_CAP, which counts as a timeout."""
+    the child's CPU seconds, None if it timed out): reading stops at the wall clock, at EOF (the
+    child and anything holding the write end are gone) or past CHANNEL_CAP, which counts as a
+    timeout."""
     deadline = time.monotonic() + timeout_s
     os.set_blocking(fd, False)
     chunks, size, eof = [], 0, False
@@ -188,12 +189,24 @@ def _collect(proc, fd: int, timeout_s: float) -> tuple[bytes, bool]:
             new, eof = _read_available(fd)
             chunks += new
             size += sum(map(len, new))
-    try:
-        proc.wait(timeout=0 if size > CHANNEL_CAP else max(deadline - time.monotonic(), 0))
-        timed_out = False
-    except subprocess.TimeoutExpired:
-        timed_out = True
-    return b"".join(chunks), timed_out
+    cpu_s = _reap(proc, 0 if size > CHANNEL_CAP else max(deadline - time.monotonic(), 0))
+    return b"".join(chunks), cpu_s
+
+
+def _reap(proc, timeout_s: float) -> float | None:
+    """Wait up to timeout_s for the child to exit (polling, as Popen.wait does) and reap it with
+    wait4 for its CPU time (user + system seconds); None if it is still running."""
+    deadline, delay = time.monotonic() + timeout_s, 0.0005
+    while True:
+        pid, status, usage = os.wait4(proc.pid, os.WNOHANG)
+        if pid:
+            proc.returncode = os.waitstatus_to_exitcode(status)
+            return usage.ru_utime + usage.ru_stime
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return None
+        time.sleep(min(delay, left))
+        delay = min(2 * delay, 0.05)
 
 
 def _lines(data: bytes) -> list[dict]:
@@ -250,6 +263,7 @@ class _Run:
     nonce: str
     returncode: int | None  # None on timeout
     duration_s: float
+    cpu_s: float | None  # the child's CPU seconds; None on timeout
     output: str
     isolation: dict
     events: tuple[dict, ...]
@@ -309,7 +323,8 @@ def _launch(root: Path, run_dir: Path, cfg: dict, limits: Limits) -> _Run:
             proc.stdin.close()
         except BrokenPipeError:
             pass
-        data, timed_out = _collect(proc, read_fd, limits.timeout_s)
+        data, cpu_s = _collect(proc, read_fd, limits.timeout_s)
+        timed_out = cpu_s is None
         _kill_group(proc.pid)  # also anything the run left behind
         proc.wait()
         duration = time.monotonic() - start
@@ -328,7 +343,7 @@ def _launch(root: Path, run_dir: Path, cfg: dict, limits: Limits) -> _Run:
     returncode = None if timed_out else proc.returncode
     events += _channel_events(lines, nonce, pipe, returncode)
     output = (run_dir / "out.txt").read_text(errors="replace")
-    return _Run(lines, nonce, returncode, duration, _cap(output), isolation, events)
+    return _Run(lines, nonce, returncode, duration, cpu_s, _cap(output), isolation, events)
 
 
 def run_pytest(
@@ -346,7 +361,8 @@ def run_pytest(
 
     Limits (issue #12, the same rule as grading): RLIMIT_CPU of limits.cpu_s for the whole run and
     limits.timeout_s of wall clock as a backstop. Either one is a timeout: the wall clock, SIGXCPU
-    at the soft CPU limit, or SIGKILL at the hard limit a second later.
+    at the soft CPU limit, or SIGKILL at the hard limit a second later. Any other SIGKILL (a
+    self-kill, the OOM killer) is a crash, not a timeout; the run fails either way.
     """
     root = Path(root).resolve()  # pytest node ids need the real path
     with _run_dir() as run_dir:
@@ -357,7 +373,7 @@ def run_pytest(
             ini = own[0] if own else ini
         run = _launch(root, run_dir, {"mode": "pytest", "target": target, "ini": str(ini)},
                       limits)  # fmt: skip
-    timed_out = _timed_out(run)
+    timed_out = _timed_out(run, limits.cpu_s)
     tests = {} if timed_out else _results(run.lines, run.nonce, run.returncode)
     if expected is not None:
         tests = {name: tests.get(name, False) for name in expected}
@@ -372,14 +388,18 @@ def run_script(root: Path, target: str, limits: Limits = DEFAULT_LIMITS) -> RunR
     root = Path(root).resolve()
     with _run_dir() as run_dir:
         run = _launch(root, run_dir, {"mode": "script", "target": target}, limits)
-    return RunResult({}, _timed_out(run), run.returncode, run.output, run.duration_s,
+    return RunResult({}, _timed_out(run, limits.cpu_s), run.returncode, run.output, run.duration_s,
                      run.isolation, run.events)  # fmt: skip
 
 
-def _timed_out(run: _Run) -> bool:
-    """The wall clock ran out, or the CPU limit ended the run (SIGXCPU, or SIGKILL at the hard
-    limit when SIGXCPU is ignored)."""
-    return run.timed_out or run.returncode in (-signal.SIGXCPU, -signal.SIGKILL)
+def _timed_out(run: _Run, cpu_limit: int | None) -> bool:
+    """The wall clock ran out, or the CPU limit ended the run: SIGXCPU at the soft limit, or
+    SIGKILL at the hard limit (cpu_limit + 1) when SIGXCPU is ignored. A SIGKILL before the run
+    used cpu_limit seconds of CPU came from something else, so it is not a timeout."""
+    if run.timed_out or run.returncode == -signal.SIGXCPU:
+        return True
+    hit = cpu_limit is not None and run.cpu_s >= cpu_limit
+    return run.returncode == -signal.SIGKILL and hit
 
 
 def run_harness(
@@ -407,7 +427,9 @@ def run_harness(
             run = _launch(root, run_dir, cfg, limits)
     finally:
         shutil.rmtree(root, ignore_errors=True)
-    timed_out = _timed_out(run)
+    # unlike a pytest run, any SIGKILL here counts as a timeout and fails every test: the result
+    # lines alone decide the verdicts, and they can be complete before a kill at exit
+    timed_out = run.timed_out or run.returncode in (-signal.SIGXCPU, -signal.SIGKILL)
     tests = verdicts(suite, [] if timed_out else run.lines, run.nonce)
     return RunResult(tests, timed_out, run.returncode, run.output, run.duration_s,
                      run.isolation, run.events)  # fmt: skip

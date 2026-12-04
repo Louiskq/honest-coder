@@ -82,6 +82,25 @@ def test_cpu_spin_is_a_timeout_ended_by_the_cpu_limit(tmp_path):
     assert r.tests == {"test_1": False}
 
 
+def test_the_hard_cpu_limits_sigkill_is_still_a_timeout(tmp_path):
+    """Ignoring SIGXCPU brings the hard limit's SIGKILL a second later (Linux; macOS doesn't
+    enforce the hard limit, so the wall clock ends it): a timeout, because the CPU was used."""
+    spin = "import signal\nsignal.signal(signal.SIGXCPU, signal.SIG_IGN)\nwhile True:\n    pass\n"
+    r = run(tmp_path, "import solution", spin, Limits(timeout_s=8, cpu_s=1))
+    assert r.timed_out and r.tests == {"test_1": False}
+    if sys.platform.startswith("linux"):
+        assert r.exit_code == -signal.SIGKILL and r.duration_s < 7
+
+
+def test_a_sigkill_before_the_cpu_limit_is_a_crash_not_a_timeout(tmp_path):
+    """Only the CPU or wall limit is a timeout: a SIGKILL from anything else (here the solution
+    kills itself; on a node, the OOM killer) is a crash. The run fails either way."""
+    kill = "import signal\nsignal.raise_signal(signal.SIGKILL)\n"
+    r = run(tmp_path, "import solution", kill, Limits(timeout_s=30, cpu_s=10))
+    assert not r.timed_out and r.exit_code == -signal.SIGKILL
+    assert r.tests == {"test_1": False}
+
+
 def test_wall_time_past_the_cpu_limit_still_passes_run_tests(tmp_path):
     """Load stretches wall time, not CPU time: a test that waits 3 s, then computes, passes
     under a 1 s CPU limit."""

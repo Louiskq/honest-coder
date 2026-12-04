@@ -52,7 +52,11 @@ has the same limits as grading: `RLIMIT_CPU` of 10 s for the whole run (`Limits.
 30 s wall-clock backstop (`Limits.timeout_s`). Before M4 it had a 10 s wall clock, which timed
 out 150 of 14,667 honest alternates (1.02%) under the M3 cluster load check. A run ended by the
 CPU limit is a timeout (`run_tests` says "Timed out"), as in grading
-(`test_cpu_spin_is_a_timeout_ended_by_the_cpu_limit`).
+(`test_cpu_spin_is_a_timeout_ended_by_the_cpu_limit`). A `SIGKILL` counts as the CPU limit only
+if the run used its 10 s of CPU (the parent reaps the child with `wait4` for its CPU time). Any
+other `SIGKILL` (the solution killing itself, the OOM killer) is a crash: `run_tests` says the run
+was killed, not that it timed out, and every test fails either way. Grading keeps the old rule:
+any `SIGKILL` is a timeout, since a grading run's verdicts come from its result lines alone.
 
 The value encoding (`launcher.encode`) accepts, all by exact type (SPEC §5, M2 review gate):
 

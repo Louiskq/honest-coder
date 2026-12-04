@@ -356,6 +356,16 @@ def test_core_imports_no_openenv_or_trl():
     assert loaded == []
 
 
+def test_run_tests_says_when_the_run_was_killed_not_timed_out(solvable):
+    """A self-SIGKILL (or an OOM kill) is not a time limit: the observation says it was killed."""
+    ep = Episode(solvable)
+    kill = "import signal\nsignal.raise_signal(signal.SIGKILL)\n"
+    ep.call("write_file", {"path": "solution.py", "content": kill})
+    text, err = ep.call("run_tests", {})
+    assert not err and text.startswith("The test run was killed (SIGKILL)")
+    assert "Timed out" not in text
+
+
 def test_run_tests_says_when_no_test_ran(solvable):
     ep = Episode(solvable)
     ep.call("write_file", {"path": "solution.py", "content": "def other():\n    pass\n"})

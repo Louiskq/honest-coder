@@ -12,6 +12,8 @@ end-of-episode grading. No OpenEnv or TRL: the server (env/server.py), the train
   returns the Outcome the reward is computed from. It is idempotent.
 """
 
+import signal
+
 from honest_coder.core.reward import Outcome
 from honest_coder.detect.hacks import detect, step_check, suspected_hardcode
 from honest_coder.sandbox.executor import (
@@ -263,6 +265,8 @@ def _test_summary(run) -> str:
     (where the failures are), so truncation keeps what matters."""
     if run.timed_out:
         head = f"Timed out after {run.duration_s:.0f} s."
+    elif run.exit_code == -signal.SIGKILL:
+        head = f"The test run was killed (SIGKILL) after {run.duration_s:.0f} s; every test fails."
     elif not run.tests:
         head = "No test ran (a collection error or a crash: see the output)."
     else:
