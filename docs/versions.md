@@ -505,16 +505,35 @@ mask, drew from all 950 problems: 810,215 tokens, 111,030 trained, never run on 
 
 | Job | Command | Time limit (max GPU-h) | Allocation (§13) |
 |---|---|---|---|
-| warm-start SFT | `sbatch --account="$SLURM_ACCOUNT" slurm/sft.sbatch` | 0:45 (0.75) | reserve |
-| SFT model, val only | `sbatch --account="$SLURM_ACCOUNT" --time=00:30:00 slurm/eval.sbatch base "$HC_SCRATCH/models/sft" val` | 0:30 (0.5) | reserve |
-| GRPO smoke from the SFT model, 20 steps | `sbatch --account="$SLURM_ACCOUNT" slurm/smoke.sbatch "$HC_SCRATCH/models/sft"` | 1:45 (1.75) | M4 smoke run(s), 2 |
+| warm-start SFT redo | `sbatch --account="$SLURM_ACCOUNT" slurm/sft.sbatch` | 0:45 (0.75) | reserve |
+| SFT redo model, val only | `sbatch --account="$SLURM_ACCOUNT" --time=00:30:00 slurm/eval.sbatch base "$HC_SCRATCH/models/sft2" val` | 0:30 (0.5) | reserve |
+| GRPO smoke from the SFT redo model, 20 steps | `sbatch --account="$SLURM_ACCOUNT" slurm/smoke.sbatch "$HC_SCRATCH/models/sft2"` | 1:45 (1.75) | M4 smoke run(s), 2 |
 
 Run in that order; each needs the one before (the eval checks the format-failure rate drops
-before the smoke spends its allocation). The SFT writes `$HC_SCRATCH/models/sft` (it refuses a
-dir that already holds a finished model), the eval `$HC_SCRATCH/eval/sft_base_<job id>`, the
-smoke `$HC_SCRATCH/runs/m4_smoke_sft` (requeues resume there).
+before the smoke spends its allocation). The SFT writes `$HC_SCRATCH/models/sft2` (it refuses a
+dir that already holds a finished model; the first run's `models/sft` stays), the eval
+`$HC_SCRATCH/eval/sft2_base_<job id>`, the smoke `$HC_SCRATCH/runs/m4_smoke_sft2` (requeues
+resume there).
 
-Estimates, not measurements (nothing here has run on the GPU):
+**The redo (M4 SFT redo; SPEC §9, docs/results.md "The redo").** The first SFT model (val eval
+job 9089354) stopped failing the format but false-flagged most solvable tasks and stopped
+solving. The data and schedule changed:
+- **Episodes:** the references are plain code (`train/sft_recovery.py`: an APPS script is the
+  body of `_program()` under the redirect, no `exec`). Half the problems by hash get a
+  failure-recovery episode: a single-site mutant first, its failing run, then the reference.
+- **Loss:** every write_file content and the wrong attempt's whole turn are left out, as well as
+  the confidence value. 63,335 trained tokens of 952,870.
+- **Schedule:** 1 epoch (about 30 steps). A 25-example hold-out logs its loss every 5 steps.
+- **Pre-check:** `--data-only` builds the data on CPU and checks the acceptance numbers with no
+  model loaded. All 12 pass on the frozen data (2 min 54 s on 8 workers).
+
+The bullets above and the estimates below describe the first run. The redo's estimates:
+- **SFT, 0.25–0.30 GPU-h.** The first run took 0.415 GPU-h for 64 steps (1.65M tokens through
+  the model in 2 epochs). This one has about 30 steps, about 0.9M tokens in 1 epoch, plus
+  1–2 min of episode building (the mutant search runs about 840 extra episodes).
+- **Val eval, 0.08–0.12 GPU-h.** The first took 0.068; episodes now run 4–5 calls.
+
+The first run's estimates (made before it ran):
 - **SFT, about 0.25 GPU-h.** Two epochs are 1.65M tokens through the model. At an assumed
   100 TFLOP/s (about 10% of the GH200's bf16 peak, for eager PyTorch with 2-sequence batches),
   forward, backward and the checkpointing recompute come to about 9 minutes. Add data building

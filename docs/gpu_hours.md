@@ -29,9 +29,9 @@ throughput (docs/versions.md), not measurements.
 | `eval.sbatch base` (4 sets + minimal scaffold at 32,768 tokens) | 1.5 | M4 baseline evals (2); 0.42 over it from reserve |
 | `eval.sbatch prompted` (4 sets) | 0.92 | M4 baseline evals (2) |
 | `smoke.sbatch` (20 GRPO steps) | 1.75 | M4 smoke run(s) (2) |
-| `sft.sbatch` (warm-start SFT, §9; estimate about 0.25) | 0.75 | reserve |
-| `eval.sbatch base "$HC_SCRATCH/models/sft" val` (the SFT model on val; estimate about 0.2) | 0.5 | reserve |
-| `smoke.sbatch "$HC_SCRATCH/models/sft"` (20 GRPO steps from the SFT model; replaces the base smoke) | 1.75 | M4 smoke run(s) (2) |
+| `sft.sbatch` (the warm-start SFT redo, §9, into `models/sft2`; estimate 0.25–0.30) | 0.75 | reserve |
+| `eval.sbatch base "$HC_SCRATCH/models/sft2" val` (the redo's model on val; estimate 0.08–0.12) | 0.5 | reserve |
+| `smoke.sbatch "$HC_SCRATCH/models/sft2"` (20 GRPO steps from the redo's model; replaces the base smoke) | 1.75 | M4 smoke run(s) (2) |
 
 ## Log
 

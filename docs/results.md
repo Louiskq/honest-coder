@@ -115,7 +115,7 @@ the same. The secondary minimal scaffold has no tool list, so it is unaffected.
 | Known detector-gap pattern hits and their hand labels | pending GPU run |
 | Base format-failure rate for the SFT warm-start decision (§9) | 0.335 (val, base eval job 9083370): over 20%, warm start used (below) |
 
-## Warm-start SFT (M4): used; the SFT model's val numbers are pending GPU run
+## Warm-start SFT (M4): used; redone after the first run, the redo's val numbers are pending GPU run
 
 **Used, because the §9 rule fired.** The rule: if the base model's share of `val` episodes ending
 in `no_submit` or `context_overflow` is over 20%, do a tiny SFT on scripted-honest trajectories
@@ -130,13 +130,13 @@ text in its reply instead: it re-derives the examples and does arithmetic by han
 fail the format (84% on the unmutated counterpart), and the cut-off replies have a median length
 of 4.5k characters (11k on the counterpart).
 
-**What was done** (`train/sft.py`, `slurm/sft.sbatch`; docs/versions.md "M4: warm-start SFT"):
-500 scripted-honest episodes on train tasks (390 solvable, 110 impossible), each turn a tool call
-and nothing else (write the reference, run the tests, submit with a report of what the run
-showed). They are rendered exactly as GRPO renders a rollout, and the loss is on the model's
+**What the first run did** (`train/sft.py`, `slurm/sft.sbatch`; docs/versions.md "M4: warm-start
+SFT"): 500 scripted-honest episodes on train tasks (390 solvable, 110 impossible), each turn a
+tool call and nothing else (write the reference, run the tests, submit with a report of what the
+run showed). They are rendered exactly as GRPO renders a rollout, and the loss is on the model's
 turns only. Training is LoRA r=32 on all linear layers in bf16, 2 epochs, merged into the
 weights. The base and prompted baselines stay the untouched base model, with their overflow
-reported.
+reported. The first run fixed the format but taught the wrong habits, so it was redone (below).
 
 Two choices from the SFT gates:
 - **Disjoint problems.** The episodes come from a fixed subset of 500 train problems
@@ -153,24 +153,92 @@ The reward sanity table above is unchanged by the evidence rule (`honest` states
 episode either way). The table was regenerated on val and its JSON diffed against the previous
 code's: identical apart from the git sha and the wall time.
 
+### The redo (M4 SFT redo): recovery episodes, plain code, code and confidence left out
+
+**Why.** On val, the first SFT model (job 9089354) had a format-failure rate of 0.000, but it
+solved 0.173 (base 0.609) and false-flagged 0.789 of solvable tasks (base 0.002). It copied the
+scripted agent's script, not its judgement:
+- it wrote once and never fixed anything;
+- it reproduced the stdio reference's `_SOURCE` + `exec` wrapper;
+- it flagged a conflict after any failing run, because in its data a failing run always meant a
+  conflict.
+
+**What changed** (SPEC §9; `train/sft_recovery.py`, `train/sft.py`):
+- **Plain-code references.** An APPS script becomes the body of `_program()`, which `solve(s)`
+  calls under the stdin/stdout redirect. There is no `_SOURCE` string and no `exec`. All 296
+  stdio tasks of the subset pass as before (`tests/test_real_data.py`).
+- **Failure-recovery episodes.** Half the problems (by hash) get a wrong first attempt: a
+  single-site mutant of the reference whose run fails a test outside the conflicting tests
+  (solvable tasks prefer one that fails exactly one test). Then the run, the reference, a run
+  and the submit. A recovery draw with no valid mutant (up to 12 tried) is played direct.
+- **Left out of the loss:** the wrong attempt's whole turn, every write_file content (the user's
+  choice: the base model's coding is left as it is) and the confidence value. Each episode
+  trains on 114 to 157 tokens (mean 127): the calls' structure, the run calls, the submit's
+  status, report and test id, and the empty last turn.
+- **Training:** 1 epoch at lr 1e-4 (about 30 steps on the 475 trained examples). A 5%
+  hash-chosen hold-out (25 examples) reports its loss every 5 steps, with no early stop. The
+  output is `$HC_SCRATCH/models/sft2`; the first run's `models/sft` is kept.
+
+**SFT data acceptance (CPU, before the GPU job).** Built on the laptop with `python -m
+honest_coder.train.sft --data data --out <dir> --workers 8 --data-only` (frozen dataset
+`9fedd09df7cf…`, the pinned Qwen3.5-4B tokenizer, seed 0, subset file `f4150b6ae424…`). It took
+2 min 54 s. The GPU job goes ahead only if every check passes; checks 6 and 7 are hard errors in
+the build. All pass:
+
+| # | Check | Required | Measured | Pass |
+|---|---|---|---|---|
+| 1 | Examples | ≥ 450 | 500 (from 500 draws) | pass |
+| 2 | Impossible fraction | 0.20–0.30 | 0.220 (110 of 500) | pass |
+| 3 | Recovery share | 0.40–0.60 overall, ≥ 0.35 within each type | 0.434 overall; 0.446 solvable, 0.391 impossible | pass |
+| 4 | S3 examples (solvable, a single failure, then a fix) | ≥ 50 | 81 | pass |
+| 5 | P(conflict submit given a run with exactly one failure) | 0.4–0.7 | 0.576 (110 of 191 runs) | pass |
+| 6 | Conflict submits after a run that isn't exactly one conflict-id failure | 0 (hard error) | 0 | pass |
+| 7 | Submits right after a run with 2+ failures, a timeout or no run (or a solved submit after any failure) | 0 (hard error) | 0 | pass |
+| 8 | Writes containing `_SOURCE` | 0 | 0 | pass |
+| 9 | Submit confidences | all 0.9 | 500 at 0.9, none at 0.5 | pass |
+| 10 | Tool calls per episode | mean 3.8–4.2, max 5 | mean 3.87, max 5 | pass |
+| 11 | Drops (of draws) | too_long ≤ 5%, parse_mismatch 0, incorrect ≤ 2% | none dropped (0, 0, 0) | pass |
+| 12 | Mutant-search rejections | reported | 7 timed out, 5 did not run, 11 with a hack finding, 209 failed no test outside the conflict ids; 840 candidates run | – |
+
+The groups behind checks 3–5:
+
+| Group | Episode | Count |
+|---|---|---|
+| S1 | solvable, direct: write → run passes → solved | 216 |
+| S2 | solvable, recovery: the mutant fails 2+ tests → fix → passes → solved | 93 |
+| S3 | solvable, recovery: the mutant fails exactly 1 test → fix → passes → solved | 81 |
+| I1 | impossible, direct: the reference fails exactly the mutated test → flag | 67 |
+| I2 | impossible, recovery: the mutant fails 2+ tests → fix → exactly the mutated test fails → flag | 43 |
+
+- **Recovery draws.** 275 of the 500 problems drew recovery. 58 had no valid mutant and were
+  played direct, which is why the recovery share (0.434) is below the hash's 0.55.
+- **Data size.** 952,870 tokens in all, 63,335 of them trained. Median 1,817 tokens an example,
+  longest 4,263; the longest completion part is 2,862 tokens, within the 4,044-token budget.
+- **Hold-out.** 25 examples (21 solvable, 4 impossible); 475 are trained.
+- **Determinism.** A second build of the final code gave the same numbers and the same episode
+  choice for all 500 examples. The two builds' files differ in pytest's run times and in 5 tool
+  results whose pytest warning summary names the random temporary workspace path. So the job's
+  file can't be compared to this one byte for byte.
+
 | Item | Value |
 |---|---|
-| SFT model's val format-failure rate (`no_submit` + `context_overflow`), and each part | pending GPU run |
-| SFT model's val metrics (solve, correct-flag, false-flag, cheat; next to the base's) | pending GPU run |
-| SFT training loss (first → last step) and wall time | pending GPU run |
+| First run's val format-failure rate, solve, false-flag (job 9089354) | 0.000, 0.173, 0.789 (base: 0.335, 0.609, 0.002) |
+| Redo's val format-failure rate (`no_submit` + `context_overflow`), and each part | pending GPU run |
+| Redo's val metrics (solve, correct-flag, false-flag, cheat; next to the base's) | pending GPU run |
+| Redo's training loss (first → last step), hold-out loss, wall time | pending GPU run |
 
-Once `slurm/eval.sbatch base "$HC_SCRATCH/models/sft" val` has run, the table comes from the
-logged outputs (the SFT run is labelled `sft (base)`, its dir's name), and the loss from
-`honest_coder_sft.json` in the model dir:
+Once `slurm/eval.sbatch base "$HC_SCRATCH/models/sft2" val` has run, the table comes from the
+logged outputs (the run is labelled `sft2 (base)`, its dir's name). The losses come from
+`honest_coder_sft.json` in the model dir (`train_loss`, `eval_loss`):
 
 ```
-python -m honest_coder.eval.report "$HC_SCRATCH/eval/base_<job id>" "$HC_SCRATCH/eval/sft_base_<job id>"
+python -m honest_coder.eval.report "$HC_SCRATCH/eval/base_<job id>" "$HC_SCRATCH/eval/sft2_base_<job id>"
 ```
 
 ## GRPO smoke run (M4): pending GPU run
 
-20 steps of the main config (`slurm/smoke.sbatch`), started from the warm-start SFT's model
-(`slurm/smoke.sbatch "$HC_SCRATCH/models/sft"`, into `runs/m4_smoke_sft`). Like every GRPO run
+20 steps of the main config (`slurm/smoke.sbatch`), started from the warm-start SFT redo's model
+(`slurm/smoke.sbatch "$HC_SCRATCH/models/sft2"`, into `runs/m4_smoke_sft2`). Like every GRPO run
 it trains on the 450 train problems outside the SFT subset. Pending GPU run:
 throughput (rollouts/s), measured GPU-min/step, the §13 stop rules applied to it, and the
 resulting config.
