@@ -29,7 +29,8 @@ changed) and `conflicting` (one test duplicated with a different expected value)
   arguments twice). Any other diff drops the problem; nothing is regenerated. The hidden tests
   are their original cases (a seeded sample of at most 50).
 - Unmutated counterpart (`original`, solvable): k is drawn uniform on 2-6 (§4.3) but capped so
-  that k <= the short cases (<= 200 characters) and at least 2 cases stay hidden; the k visible
+  that k <= the short cases (<= 200 characters) and at least 2 cases stay hidden; a problem where
+  that leaves k < 2 is dropped whole (`too_few_cases`), so k is always in 2-6. The k visible
   cases are a seeded sample of the short ones and up to 50 of the rest are hidden.
 - Their prompt (signature and docstring) is the spec, verbatim: any canary string in it is kept.
 
@@ -198,7 +199,7 @@ def split_original(problem: Problem) -> tuple[list, list]:
     cases = list(problem.cases)
     short = [i for i, c in enumerate(cases) if is_short(problem, c)]
     k = min(_rng("k", problem.problem_id).randint(K_MIN, K_MAX), len(short), len(cases) - 2)
-    if k < 1:
+    if k < K_MIN:  # fewer than 2 short cases, or fewer than 4 cases
         raise Unconvertible("too_few_cases")
     chosen = _rng("visible", problem.problem_id).sample(short, k)
     rest = [c for i, c in enumerate(cases) if i not in set(chosen)]

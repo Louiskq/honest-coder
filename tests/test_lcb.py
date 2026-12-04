@@ -142,6 +142,21 @@ def test_unmutated_counterpart_splits_their_cases_into_visible_and_hidden():
     assert seen == sorted(map(canon, CASES))
 
 
+def _problem(n_short: int, n_long: int, pid: str) -> lcb.Problem:
+    cases = [((i,), i) for i in range(n_short)] + [(([i] * 100,), i) for i in range(n_long)]
+    return lcb.Problem(lcb.SOURCE, pid, PROMPT, (), "count_pairs", "function", tuple(cases), None)
+
+
+def test_unmutated_k_is_never_below_two():
+    """k is drawn from 2-6 and capped by the short cases: a problem with one short case (the rest
+    too long to show) can't give k >= 2 and is dropped; with two, k is always 2."""
+    for pid in (f"lcbhard_{i}" for i in range(20)):
+        with pytest.raises(lcb.Unconvertible, match="too_few_cases"):
+            lcb.split_original(_problem(1, 6, pid))
+        visible, hidden = lcb.split_original(_problem(2, 6, pid))
+        assert len(visible) == 2 and len(hidden) == 6
+
+
 def test_grading_finds_exactly_their_mutated_test(tmp_path):
     """Through our own grading path (the harness on the rendered files): a solution that returns
     the original values fails exactly the mutated test of each impossible task and passes every
