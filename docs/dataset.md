@@ -52,8 +52,12 @@ impossible tasks, 91 unmutated), 12 dropped whole (all three splits), by reason:
 (custom validators), `no_check_function` 2 (the `conflicting` test has no `check`), `syntax_error`
 1 (`lcbhard_77`'s `oneoff` and `conflicting` tests don't parse). Every `oneoff` is exactly one
 replaced expected value and every `conflicting` exactly one inserted case, so `mutated_test_id`
-and `conflict_ids` are read off the diff with nothing regenerated (one problem, `lcbhard_3`, has 3
-conflict ids: its original test already asserts the duplicated arguments twice). The impossible
+and `conflict_ids` are read off the diff with nothing regenerated. One rule for both kinds:
+`conflict_ids` is the mutated case plus every other visible case with the same arguments, since
+each of those contradicts it directly (as both ids of the pair do for §4.2's add-contradicting
+mutation). Their original tests sometimes assert the same arguments twice, so two tasks have more
+than the usual ids: `lcbhard_3`'s `conflicting` has 3, and `lcbhard_27`'s `oneoff` has 2 (its
+mutated `test_1` and the untouched `test_14` assert different values for the same call). The impossible
 tasks keep their visible-test counts: 6 to 71 (only 6 of 182 in 2–6), so most of their
 `tests/test_visible.py` files are longer than the 2,000-character observation limit. The unmutated
 tasks draw k from 2–6, capped to leave ≥ 2 hidden: k = 2: 21, 3: 17, 4: 19, 5: 17, 6: 17. Rules in

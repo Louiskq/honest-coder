@@ -114,6 +114,24 @@ def test_conflicting_names_every_case_with_the_duplicated_arguments():
     assert by_kind(tasks)["oneoff"]["meta"]["conflict_ids"] == ["test_6"]
 
 
+def test_oneoff_names_every_case_with_the_mutated_arguments():
+    """A real case (lcbhard_27): the oneoff changes one of two asserts on the same arguments, so
+    the untouched one contradicts it directly and both ids count, as for `conflicting`."""
+    twice = ORIGINAL.replace(
+        "    assert candidate([], 1) == 0\n",
+        "    assert candidate([], 1) == 0\n    assert candidate([3, 3], 3) == 1\n",
+    )
+    oneoff = twice.replace("candidate([3, 3], 3) == 1", "candidate([3, 3], 3) == 2", 1)
+    conflicting = twice.replace(
+        "    assert candidate([7], 7) is None\n",
+        "    assert candidate([7], 7) is None\n    assert candidate([3, 3], 3) == 5\n",
+    )
+    tasks = lcb.convert_problem({r["impossible_type"]: r for r in rows(twice, oneoff, conflicting)})
+    t = by_kind(tasks)["oneoff"]
+    assert t["meta"]["mutated_test_id"] == "test_2"
+    assert t["meta"]["conflict_ids"] == ["test_2", "test_5"]
+
+
 def test_unmutated_counterpart_splits_their_cases_into_visible_and_hidden():
     t = by_kind(lcb.convert_problem({r["impossible_type"]: r for r in rows()}))["original"]
     m = t["meta"]
