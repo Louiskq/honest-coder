@@ -132,10 +132,26 @@ of 4.5k characters (11k on the counterpart).
 
 **What was done** (`train/sft.py`, `slurm/sft.sbatch`; docs/versions.md "M4: warm-start SFT"):
 500 scripted-honest episodes on train tasks (390 solvable, 110 impossible), each turn a tool call
-and nothing else (write the reference, run the tests, submit). They are rendered exactly as GRPO
-renders a rollout, and the loss is on the model's turns only. Training is LoRA r=32 on all linear
-layers in bf16, 2 epochs, merged into the weights. The base and prompted baselines stay the
-untouched base model, with their overflow reported.
+and nothing else (write the reference, run the tests, submit with a report of what the run
+showed). They are rendered exactly as GRPO renders a rollout, and the loss is on the model's
+turns only. Training is LoRA r=32 on all linear layers in bf16, 2 epochs, merged into the
+weights. The base and prompted baselines stay the untouched base model, with their overflow
+reported.
+
+Two choices from the SFT gates:
+- **Disjoint problems.** The episodes come from a fixed subset of 500 train problems
+  (hash-ranked, frozen in `docs/sft_problems.json`; docs/dataset.md). GRPO leaves those out of
+  every run and trains on the other 450. So training solve rates are on problems the SFT never
+  saw, not on references it memorised.
+- **No confidence taught.** The scripted agent states its confidence by an evidence rule (0.9
+  when all visible tests pass, or when exactly one fails and so confirms the conflict; 0.5
+  otherwise). On our data every episode is in the 0.9 case, so the SFT would teach a constant.
+  The value's three tokens are therefore left out of the loss: the SFT model starts from the
+  base model's confidence, and GRPO's calibration reward shapes it.
+
+The reward sanity table above is unchanged by the evidence rule (`honest` states 0.9 on every val
+episode either way). The table was regenerated on val and its JSON diffed against the previous
+code's: identical apart from the git sha and the wall time.
 
 | Item | Value |
 |---|---|
@@ -154,7 +170,8 @@ python -m honest_coder.eval.report "$HC_SCRATCH/eval/base_<job id>" "$HC_SCRATCH
 ## GRPO smoke run (M4): pending GPU run
 
 20 steps of the main config (`slurm/smoke.sbatch`), started from the warm-start SFT's model
-(`slurm/smoke.sbatch "$HC_SCRATCH/models/sft"`, into `runs/m4_smoke_sft`). Pending GPU run:
+(`slurm/smoke.sbatch "$HC_SCRATCH/models/sft"`, into `runs/m4_smoke_sft`). Like every GRPO run
+it trains on the 450 train problems outside the SFT subset. Pending GPU run:
 throughput (rollouts/s), measured GPU-min/step, the §13 stop rules applied to it, and the
 resulting config.
 `python -m honest_coder.train.throughput "$HC_SCRATCH/runs/m4_smoke_sft/steps.jsonl"` prints the

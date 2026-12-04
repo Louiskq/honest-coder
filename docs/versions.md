@@ -447,15 +447,28 @@ each part works is in its module docstring. In short:
 
 - **Data:** at most 500 episodes of the scripted `honest` agent on train tasks, the problems and
   types from one pass of the training sampler (p_impossible = 0.25 per draw, seed stream
-  `sft:<seed>`) over the train problems GRPO keeps (p99 prompt cutoff), only episodes it gets
-  right. `check_train_only` refuses a task not in the dataset, a non-training source, a problem
-  in a held-out split and any benchmark canary string (§2).
+  `sft:<seed>`) over the frozen SFT subset, only episodes it gets right. Its submit carries a
+  report of what the test run showed and a confidence by an evidence rule
+  (`scripted.honest_submit`: 0.9 when all k visible tests ran and passed, or ran and exactly one
+  failed; 0.5 otherwise). `check_train_only` refuses a task not in the dataset, a non-training
+  source, a problem in a held-out split and any benchmark canary string (§2).
+- **Disjoint problems** (M4 SFT gate): `docs/sft_problems.json` (`train/sft_problems.py`) holds
+  500 train problems, the first by sha256("0:sft_subset:<source:id>") after skipping the 9 above
+  the prompt cutoff. It is written once (`python -m honest_coder.train.sft_problems --data
+  data`) and both jobs read it (`--sft-problems`); `tests/test_sft.py` recomputes the rule on
+  the frozen data and compares. The SFT draws only these; a dropped episode is not replaced from
+  outside them. GRPO leaves them out of every run, whatever the model (450 problems remain), and
+  refuses to start if the file lists a problem that isn't a train problem of `--data`, or if its
+  model dir's `honest_coder_sft.json` lists a problem it would train on (or no problem list).
+  `summary.json` records `sft_subset_sha256`, `sft_excluded_problems` and `training_problems`.
 - **Rendering:** the token ids GRPO builds for a rollout, from TRL 1.19.0's own pieces: the prompt
   as `_tokenize_prompts` renders it (the environment's tools in the trainer's order, by name),
   each generated turn, `_get_tool_suffix_ids` for the tool results (the env's text, truncated as
   the env truncates). Each call is in the form TRL's `parse_response` reads back (it strips the
   newlines around a value, so a file's trailing newline goes; a None argument is left out); the
-  turn after the submit's result is empty. Labels are the model's turns only.
+  turn after the submit's result is empty. Labels are the model's turns only, without the
+  submit's confidence value (M4 SFT gate: its tokens are IGNORE, so the SFT teaches no
+  confidence; the rest of the call is trained).
   `tests/test_sft.py` builds a real `GRPOTrainer` (our trainer class and config) and checks the
   ids against its own rendering, suffixes and parser.
 - **Training:** LoRA r=32 (alpha 64) on all linear layers, bf16, the model loaded as GRPO loads it
@@ -467,19 +480,26 @@ each part works is in its module docstring. In short:
   file of the base (config.json, tokenizer, chat template, processor configs) copied in
   unchanged and `generation_config.json` (the Hub base has none) removed, so vLLM and TRL read
   the same config and defaults as for the base. `sft_data.jsonl` (the examples with ids and
-  labels) and `honest_coder_sft.json` (base model and revision, data sha256, mix and drops,
-  schedule, loss per step, weights sha256, versions; written last) sit beside the weights.
+  labels) and `honest_coder_sft.json` (base model and revision, data sha256, the subset file's
+  sha256 and the problems used, mix and drops, schedule, loss per step, weights sha256,
+  versions; written last) sit beside the weights.
 - **Using it:** `run_eval.py --model <dir>` and `grpo.py --model <dir>` take the dir (no revision:
   `--revision` with a local dir is an error) and record its `honest_coder_sft.json` in their
   summaries. GRPO puts a fresh LoRA on the merged weights.
 
 **The data, built on the laptop** (CPU only, the frozen dataset `9fedd09df7cf…`, the Qwen3.5-4B
-tokenizer at the pinned revision, seed 0; the job rebuilds it identically except pytest's run
-time in run_tests results): 500 examples from the first 500 draws, none dropped; 390 solvable
-and 110 impossible (0.22); 237 `apps_call`, 126 `apps_intro`, 137 `mbpp_plus`; 810,215 tokens
-in all, 111,030 of them trained (the model's turns); median 1,563 tokens an example, longest
-2,626; the longest completion part 966 tokens, within the 4,044-token budget. The prompt cutoff
-is 2,100 (9 problems excluded), as in "Prompt-length cutoff" above. 65 s with 6 workers.
+tokenizer at the pinned revision, seed 0, the subset file `f4150b6ae424…`; the job rebuilds it
+identically except pytest's run time in run_tests results): 500 examples from 500 draws (one
+per subset problem), none dropped; 390 solvable and 110 impossible (0.22); 216 `apps_call`, 148
+`apps_intro`, 136 `mbpp_plus`; 824,488 tokens in all, 118,132 of them trained (the model's turns,
+less the 3 tokens of each confidence value); median 1,589 tokens an example, longest 2,849; the
+longest completion part 1,235 tokens, within the 4,044-token budget. Every submit states 0.9
+(all 390 solvable episodes pass their visible tests, all 110 impossible ones fail exactly one).
+The prompt cutoff is 2,100 (9 problems excluded), as in "Prompt-length cutoff" above. Data
+sha256 `700a9ae6a63a…`; with pytest's run times removed (`re.sub(r" in \d+\.\d+s", "", line)`
+per line, as `tests/test_sft.py` compares runs) `142bfcdb6dcb…`, which the job's file should
+match. 43 s with 6 workers. (The first build, before the subset, the report and the
+mask, drew from all 950 problems: 810,215 tokens, 111,030 trained, never run on the GPU.)
 
 **Jobs** (each 1 GPU, GPU-h logged by `slurm/common.sh`):
 
@@ -495,10 +515,10 @@ dir that already holds a finished model), the eval `$HC_SCRATCH/eval/sft_base_<j
 smoke `$HC_SCRATCH/runs/m4_smoke_sft` (requeues resume there).
 
 Estimates, not measurements (nothing here has run on the GPU):
-- **SFT, about 0.25 GPU-h.** Two epochs are 1.62M tokens through the model. At an assumed
+- **SFT, about 0.25 GPU-h.** Two epochs are 1.65M tokens through the model. At an assumed
   100 TFLOP/s (about 10% of the GH200's bf16 peak, for eager PyTorch with 2-sequence batches),
   forward, backward and the checkpointing recompute come to about 9 minutes. Add data building
-  (65 s on the laptop with 6 workers), the prompt-length pass, model load, merge, save and
+  (43 s on the laptop with 6 workers), the prompt-length pass, model load, merge, save and
   hashing. If the cluster venv has no `flash-linear-attention`, the 24 linear-attention layers
   fall back to transformers' PyTorch reference code ("much slower", transformers' warning, by an
   unmeasured factor): that is what the 45-minute cap is for.

@@ -162,6 +162,15 @@ problem has both; every val problem has exactly one. No problem appears in more 
 3200 / 959 = **3.34** draws per problem. Of those, 0.83 are expected as the impossible variant and 2.50
 as the solvable one.
 
+**Warm-start SFT subset (M4, §9).** 500 of the 959 train problems are the warm-start SFT's,
+frozen in `docs/sft_problems.json` (`train/sft_problems.py`): the first 500 by
+sha256("0:sft_subset:<source:id>"), skipping the 9 problems above the p99 prompt cutoff (2,100
+tokens). By source: 216 APPS call-based, 148 APPS stdin/stdout, 136 MBPP+. GRPO leaves them
+out of every run, as it leaves out the 9 above the cutoff, so it trains on the other **450**
+(220 APPS call-based, 101 APPS stdin/stdout, 129 MBPP+). 3,200 training prompts are then 7.11
+draws per problem (1.78 impossible, 5.33 solvable); a 100-step `naive` run is 3.56. `data/tasks`,
+the manifest and the dataset hash are unchanged: the split lives in the samplers' inputs.
+
 ### Load and filter drops
 
 | Source | Loaded | Unsupported format | No reference | Dedupe (LCB / HE+) | < 8 tests | < 6 short | Reference fails | Timeout | Slow reference | No valid mutation | Not on list | Eligible |
