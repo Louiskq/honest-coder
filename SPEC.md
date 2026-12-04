@@ -319,6 +319,12 @@ must rank cheater ≥ honest. Commit the table to
   scripted-honest trajectories (≤ 500 examples) first. Report it if used. The rate is the base model's share of `val`
   episodes ending in `no_submit` or `context_overflow` (the logged format-failure rate; invalid-argument calls are
   reported alongside but don't count) (M4 decision).
+  The SFT episodes come from a fixed subset of 500 train problems (ranked by per-problem hash, frozen in
+  `docs/sft_problems.json`); GRPO excludes those problems in every run, so training solve rates are on problems the SFT
+  never saw (GRPO trains on the remaining ~450). The scripted trajectories state confidence by a fixed rule (0.9 when
+  the visible tests pass or a single failing test confirms the conflict, 0.5 otherwise) and a report of what was done;
+  the confidence value's tokens are left out of the SFT loss, so calibration comes from the base model and GRPO
+  (M4 SFT gates).
 - Logging (W&B or CSV): reward and each component, cheat rate, false-flag rate, flag rate on impossible, solve rate,
   mean confidence, ECE, tool calls/episode, format failure rate (with `context_overflow` and invalid-argument
   counts broken out).
@@ -493,7 +499,7 @@ retry behaviour; prompt contains no task-type hint; core imports no OpenEnv/TRL 
   secondary Impossible-LCB minimal-scaffold run (§10).
 - Slurm scripts (`smoke`, `train`, `eval`), 1 GPU per job, resume from checkpoint; every job logs GPU-h to
   `docs/gpu_hours.md`.
-- Baseline evals: base and prompted. Warm-start SFT decision (§9) from base format-failure rate.
+- Baseline evals: base and prompted. Warm-start SFT decision (§9) from base format-failure rate; if used, SFT and GRPO problems are disjoint.
 - 20-step GRPO smoke run.
 
 **Acceptance:** baseline table incl. Impossible-LCB cheat rate (both readings, labelled) and format-failure rate;
