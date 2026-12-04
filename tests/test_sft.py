@@ -170,6 +170,9 @@ def test_an_eval_of_a_model_dir_records_its_sft_metadata(tmp_path, monkeypatch):
     assert run_eval.main(argv) == 0
     recorded = json.loads((out / "summary.json").read_text())["meta"]
     assert recorded["revision"] is None and recorded["sft"] == meta
+    # tables are labelled by the dir's name: no cluster path ends up in docs/results.md
+    assert recorded["label"] == "model (base)"
+    assert str(tmp_path) not in (out / "summary.md").read_text()
 
 
 # --- the episodes ---------------------------------------------------------------------------------

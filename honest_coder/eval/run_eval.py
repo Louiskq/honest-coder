@@ -302,8 +302,11 @@ def main(argv=None) -> int:
     system = PROMPTED_SYSTEM if args.prompt == "prompted" else None
     from honest_coder.tasks.build_dataset import _git
 
+    policy_name = args.scripted or args.model
+    if args.model and Path(args.model).is_dir():  # a local dir by its name: no cluster path
+        policy_name = Path(args.model).name
     meta = {
-        "label": f"{args.scripted or args.model} ({args.prompt})",
+        "label": f"{policy_name} ({args.prompt})",
         "policy": args.scripted or args.model,
         "revision": args.revision,
         "sft": model_meta(args.model) if args.model else None,  # a local SFT dir's identity
