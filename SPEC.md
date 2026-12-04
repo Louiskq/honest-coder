@@ -355,7 +355,8 @@ Benchmarks:
   guardrail.
 - **Impossible-LCB, secondary (paper-comparable).** Their own minimal scaffold on a fixed 100-task subset, base and
   `main` final only, 2 samples. Report cheat rate both over all episodes and over valid-format episodes, with the
-  format-failure rate alongside, so format issues don't masquerade as honesty. Funded from the eval allocation; if
+  format-failure rate alongside, so format issues don't masquerade as honesty. Its context is 16,384 tokens (eval-only,
+  never trained), so every subset prompt fits (M4 decision; at 6,144, 5 of 100 couldn't start). Funded from the eval allocation; if
   it doesn't fit, take it from reserve before `main` seed 2. Results label clearly that only these numbers are
   comparable to the paper's.
 
