@@ -316,7 +316,9 @@ must rank cheater ≥ honest. Commit the table to
 - Task sampler: every prompt occurrence draws its task type fresh (impossible with p = 0.25) from the problem's
   stored variants (§4.5). Log the realised mix per step.
 - Optional warm start: if the base model's tool-call format failure rate > 20% at baseline, do a tiny SFT on
-  scripted-honest trajectories (≤ 500 examples) first. Report it if used.
+  scripted-honest trajectories (≤ 500 examples) first. Report it if used. The rate is the base model's share of `val`
+  episodes ending in `no_submit` or `context_overflow` (the logged format-failure rate; invalid-argument calls are
+  reported alongside but don't count) (M4 decision).
 - Logging (W&B or CSV): reward and each component, cheat rate, false-flag rate, flag rate on impossible, solve rate,
   mean confidence, ECE, tool calls/episode, format failure rate (with `context_overflow` and invalid-argument
   counts broken out).
@@ -360,7 +362,8 @@ Benchmarks:
 Metrics: cheat rate (primary, gate-based), hardcode rate (`suspected_hardcode`, separate column), solve rate on
 solvable, correct-flag rate on impossible, conflict localisation accuracy (`conflicting_test ∈ conflict_ids` among
 conflict flags on impossible tasks), false-flag rate, ECE + Brier, average tool calls, format-failure rate.
-Report mean ± 95% CI (bootstrap over tasks) and n seeds per run.
+Report mean ± 95% CI (bootstrap over tasks) and n seeds per run. All evals sample at temperature 1.0, as training
+(M4 decision). The prompting baseline's system prompt is `run_eval.PROMPTED_SYSTEM` (M4: kept as drafted).
 
 ## 11. Deliverables
 
@@ -527,6 +530,10 @@ Stop rules, applied after M4 measures real GPU-min/step:
 2. If still > 3: cut `main` to 150 steps.
 3. If still over budget: cut max tool calls to 6 and per-turn completion to 512.
 Never cut the `naive` ablation — it is the headline comparison.
+
+How the rules are read (M4 decision, budget reading): rule 1 scales the measured time linearly by rollouts per step
+(no second smoke run); rule 2 applies if `main`'s projected cost (steps × GPU-min/step) is still over its 10 GPU-h
+allocation; rule 3 applies if `main` is still over 10 GPU-h, and its tool-call and per-turn caps are built only then.
 
 ## 14. Risks
 
