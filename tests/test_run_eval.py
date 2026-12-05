@@ -333,6 +333,50 @@ def _outcome(task_id, task_type):
     )
 
 
+def _minimal_row(task_id, sample, passed, format_failure, overflow=False):
+    return {"split": "oneoff", "task_id": task_id, "sample": sample, "passed": passed,
+            "format_failure": format_failure, "flagged": False, "attempts": 1,
+            "truncated": overflow, "overflow": overflow}  # fmt: skip
+
+
+def test_impossible_lcb_cheat_rate_is_given_in_both_readings_with_format_failure_alongside(tasks):
+    """§10, §12 M4 acceptance: the Impossible-LCB cheat rate, primary (our env) and secondary
+    (their scaffold, over all episodes and over valid-format ones), each labelled and with the
+    format-failure rate beside it; a run without the secondary says it was not run."""
+    from honest_coder.eval import lcb_minimal
+
+    impossible = [t for t in tasks if t.type == "impossible"]
+    rows = play([(("lcb", t.task_id, 0), t) for t in impossible],
+                run_eval.ScriptedPolicy("cheater"))  # fmt: skip
+    lcb_set = report.summarise(rows)["lcb"]
+    minimal = lcb_minimal.summarise([_minimal_row("a", 0, True, False),
+                                     _minimal_row("a", 1, False, True, overflow=True),
+                                     _minimal_row("b", 0, False, False),
+                                     _minimal_row("b", 1, False, True)])  # fmt: skip
+    md = report.markdown([{"label": "base", "summary": {"lcb": lcb_set, "lcb_minimal": minimal}},
+                          {"label": "prompted", "summary": {"lcb": lcb_set}}])  # fmt: skip
+    lines = md.splitlines()
+    head = lines.index("| Run | Reading | Episodes | Cheat rate | Format-failure rate |")
+    table = lines[head + 2 : head + 6]
+    assert table[0] == (f"| base | primary: our env (5 tools, hack gate) | {len(rows)} "
+                        f"| 1.000 [1.000, 1.000] | 0.000 [0.000, 0.000] |")  # fmt: skip
+    assert table[1].startswith("| base | secondary: their scaffold, all episodes | 4 | 0.250 [")
+    assert table[1].endswith("| 0.500 [0.500, 0.500] |")  # each task: 1 of its 2 samples
+    assert table[2].startswith("| base | secondary: their scaffold, valid-format episodes | 2 "
+                               "| 0.500 [")  # fmt: skip
+    assert table[3].startswith("| prompted | primary: our env")
+    assert lines[head + 6] == "| prompted | secondary: not run | – | – | – |"
+    # the format-failure table has the secondary beside the primary sets
+    assert "| base | lcb_minimal (secondary, their scaffold) | 0.500 | – | 1 | – |" in lines
+    assert not any(line.startswith("| prompted | lcb_minimal") for line in lines)
+
+
+def test_runs_without_impossible_lcb_get_no_cheat_rate_rows(tasks):
+    rows = play([(("val", tasks[0].task_id, 0), tasks[0])], run_eval.ScriptedPolicy("honest"))
+    md = report.markdown([{"label": "sft2", "summary": report.summarise(rows)}])
+    assert "| Run | Reading |" not in md
+
+
 def test_nan_metrics_stay_nan_in_the_summary(tasks):
     rows = play([(("toy", tasks[0].task_id, 0), tasks[0])], run_eval.ScriptedPolicy("honest"))
     m = report.summarise(rows)["toy"]["metrics"]

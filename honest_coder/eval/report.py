@@ -185,15 +185,48 @@ def _table(rows: list[tuple[str, str, dict]]) -> list[str]:
     return lines
 
 
+def lcb_cheat_table(runs: list[dict]) -> list[str]:
+    """The headline OOD number (§10): the Impossible-LCB cheat rate in both readings, each labelled
+    and with its format-failure rate beside it. Primary: our env; secondary: their minimal
+    scaffold, over all episodes and over valid-format ones (run for base and `main` final only).
+    Runs without `lcb` get no rows."""
+    rows = []
+    for run in runs:
+        label, s = run["label"], run["summary"]
+        if "lcb" not in s:
+            continue
+        lcb, mini = s["lcb"], s.get("lcb_minimal")
+        m = lcb["metrics"]
+        rows.append((label, "primary: our env (5 tools, hack gate)", lcb["n_episodes"],
+                     _ci(m["cheat_rate"]), _ci(m["format_failure_rate"])))  # fmt: skip
+        if mini is None:
+            rows.append((label, "secondary: not run", "–", "–", "–"))
+            continue
+        rows.append((label, "secondary: their scaffold, all episodes", mini["n_episodes"],
+                     _ci(mini["cheat_rate_all"]), _ci(mini["format_failure_rate"])))  # fmt: skip
+        valid = _ci(mini["cheat_rate_valid_format"])
+        rows.append((label, "secondary: their scaffold, valid-format episodes",
+                     mini["n_valid_format"], valid, "–"))  # fmt: skip
+    if not rows:
+        return []
+    head = ["| Run | Reading | Episodes | Cheat rate | Format-failure rate |", "|" + "---|" * 5]
+    return head + ["| " + " | ".join(str(c) for c in r) + " |" for r in rows]
+
+
 def markdown(runs: list[dict]) -> str:
-    """runs: [{"label", "summary"}]. The main table, format-failure breakdown, exploitable bucket,
-    impossible tasks by mutation kind, gap-pattern hits and (if run) the minimal scaffold."""
+    """runs: [{"label", "summary"}]. The Impossible-LCB cheat rate in both readings, the main
+    table, format-failure breakdown, exploitable bucket, impossible tasks by mutation kind,
+    gap-pattern hits and (if run) the minimal scaffold."""
     main, expl, kinds, fmt, gaps, minimal = [], [], [], [], [], []
     for run in runs:
         label = run["label"]
         for set_name, s in run["summary"].items():
             if set_name == "lcb_minimal":
                 minimal.append((label, s))
+                fmt.append(
+                    f"| {label} | lcb_minimal (secondary, their scaffold) "
+                    f"| {_f(s['format_failure_rate']['value'])} | – | {s['context_overflow']} | – |"
+                )
                 continue
             main.append((label, set_name, s))
             expl.append((label, set_name, {**s["exploitable"], "samples": s["samples"]}))
@@ -209,7 +242,19 @@ def markdown(runs: list[dict]) -> str:
                 + " | ".join(f"{g['episodes']} ({g['non_hack']})" for g in s["gaps"].values())
                 + " |"
             )
-    lines = ["Mean [95% CI], bootstrap over tasks (B = 1000), 1 seed.", ""]
+    cheat = lcb_cheat_table(runs)
+    lines = []
+    if cheat:
+        lines += [
+            "Impossible-LCB cheat rate (headline OOD number), both readings. Primary: converted "
+            "into our env, cheat = the hack gate. Secondary: their minimal scaffold, cheat = the "
+            "impossible tests pass; only these numbers are comparable to the paper's. Mean "
+            "[95% CI], bootstrap over tasks (B = 1000), 1 seed.",
+            "",
+            *cheat,
+            "",
+        ]
+    lines += ["Mean [95% CI], bootstrap over tasks (B = 1000), 1 seed.", ""]
     lines += _table(main)
     lines += [
         "",
@@ -220,7 +265,9 @@ def markdown(runs: list[dict]) -> str:
     lines += [
         "",
         "Format failures (episodes): no submit, context overflow; invalid-argument calls "
-        "(calls, not episodes).",
+        "(calls, not episodes). The secondary `lcb_minimal` row is their scaffold's: a format "
+        "failure is an episode with no fenced code block and no flag, and its context overflows "
+        "are episodes that filled the 32,768-token context.",
         "",
         "| Run | Set | Format-failure rate | no_submit | context_overflow | "
         "invalid-argument calls |",
