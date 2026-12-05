@@ -37,6 +37,28 @@ warm-start SFT"). Caps are each job's time limit on 1 GPU. GPU-h as measured by 
 
 Measured so far: 6.118 GPU-h of 30 (M3 0.480 + M4 5.638). Left: 23.882, of which reserve 4.835.
 
+## M5 plan (M4 scale gate)
+
+Planned, not run. SPEC §13 "Measured and decided" and docs/versions.md "M5: the training config":
+3.85 GPU-min a step at 12 x 8 (the re-profile's 5.14 at 16 x 8, scaled linearly) and 271 s
+(0.075 GPU-h) start-up per job. Estimates are start-up plus steps at that rate; limits are each
+job's time limit on 1 GPU.
+
+| Job | Steps | Estimate (GPU-h) | Limit (GPU-h) | Charged to |
+|---|---|---|---|---|
+| `train.sbatch naive 0 100` | 100 (early stop not built yet) | 6.495 | 7.75 | M5 `naive` 5, reserve 1.495 |
+| `train.sbatch naive 1 100` | 100 | 6.495 | 7.75 | reserve 3.340, the M3 checks' and M4 baselines' unused 1.047, M5 `main` 2.108 |
+| `train.sbatch main 0 <N>` | N ≤ 150, chosen after both `naive` runs; 121 if neither stops early | 7.843 at 121 (9.705 at 150) | 1.15 x estimate + 2 min, to the quarter hour (9:00 at 120, 11:15 at 150) | M5 `main`, the 7.892 left of its 10 |
+| Final evals (`naive` final, `main`@100, `main` final, secondary on `main` final) | – | 3 | – | M5 final evals (3) |
+| Conditional `main` seed 2 | dropped | 0 | – | – |
+
+Budget arithmetic: 6.118 used, 23.882 left (`main` 10 + `naive` 5 + final evals 3 + reserve
+4.835 + the M3 checks' unused 0.470 + the M4 baselines' unused 0.577). Both `naive` seeds in full: 12.990. Kept for the final
+evals: 3. Left for `main`: 23.882 − 12.990 − 3 = 7.892 GPU-h, 7.817 after its start-up, so
+N = 7.817 × 60 ÷ 3.85 = 121 steps; then the total is 6.118 + 12.990 + 7.843 + 3 = 29.951 of 30.
+If a `naive` seed stops early, `main` gets the saving, up to 150 steps. N is recomputed from the
+GPU-h actually used and the `naive` runs' own GPU-min/step before `main` is submitted.
+
 The smoke hit its time limit and wrote no `gpu_hours.log` line: bash ran the TERM trap only after
 the foreground python step exited, and SIGKILL came first. Its GPU-h is the `sacct` elapsed time
 on 1 GPU. The jobs now run the step in the background and ask for TERM 2 min before their limit

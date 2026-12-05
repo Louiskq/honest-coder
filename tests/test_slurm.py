@@ -16,7 +16,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 SLURM = ROOT / "slurm"
 JOBS = ("smoke.sbatch", "train.sbatch", "eval.sbatch", "sft.sbatch", "profile.sbatch")
-ARGS = {"smoke.sbatch": (), "train.sbatch": ("main", "0", "200"), "eval.sbatch": ("base",),
+ARGS = {"smoke.sbatch": (), "train.sbatch": ("main", "0", "150"), "eval.sbatch": ("base",),
         "sft.sbatch": (), "profile.sbatch": ()}  # fmt: skip
 
 
@@ -196,6 +196,46 @@ def test_profile_is_4_steps_from_the_base_model_and_reports_the_breakdown(tmp_pa
     assert after(train, "--reward") == "main" and "--resume" not in train
     assert after(train, "--out") == f"{tmp_path}/scratch/runs/m4_profile_42"
     assert throughput[:2] == ["-m", "honest_coder.train.throughput"]
+
+
+# M4 scale gate (SPEC §13 "Measured and decided"): the re-profile (job 9103215) measured 308.149 s
+# a step at 16 x 8 after warm-up and 271 s start-up; rule 1 scales the step linearly to 12 x 8.
+STEP_SECONDS_12X8 = 308.149 * 96 / 128  # 3.85 GPU-min
+STARTUP_SECONDS = 271
+
+
+def _time_limit_seconds(name) -> int:
+    h, m, s = re.search(r"#SBATCH --time=(\d\d):(\d\d):(\d\d)\n", text(name)).groups()
+    return 3600 * int(h) + 60 * int(m) + int(s)
+
+
+def test_train_runs_12_prompts_x_8_generations_and_reports_throughput_at_96(tmp_path):
+    train, rates = run_job(tmp_path, "train.sbatch", "naive", "1", "100")
+    assert train[:2] == ["-m", "honest_coder.train.grpo"] and "--use-vllm" in train
+    assert after(train, "--prompts-per-step") == "12" and after(train, "--generations") == "8"
+    assert after(train, "--reward") == "naive" and after(train, "--seed") == "1"
+    assert after(train, "--max-steps") == "100" and "--resume" in train
+    assert "--model" not in train  # the base model (no warm-start SFT)
+    assert after(train, "--out") == f"{tmp_path}/scratch/runs/naive_seed1"
+    assert rates[:2] == ["-m", "honest_coder.train.throughput"]
+    assert after(rates, "--rollouts") == "96"
+
+
+def test_train_time_limit_fits_a_naive_run_at_the_measured_step_cost():
+    """The default limit is `naive`'s (it runs first): start-up and 100 steps at 3.85 GPU-min, with
+    the 2 min early TERM, plus a margin of 10-25% for slower steps."""
+    need = STARTUP_SECONDS + 100 * STEP_SECONDS_12X8 + 120
+    assert 1.10 * need <= _time_limit_seconds("train.sbatch") <= 1.25 * need
+
+
+@pytest.mark.parametrize(("reward", "steps"), [("main", "151"), ("naive", "101")])
+def test_train_refuses_more_steps_than_the_stop_rules_allow(tmp_path, reward, steps):
+    """§13: `main` at most 150 steps (rule 2), `naive` at most 100 per seed (§9)."""
+    with pytest.raises(subprocess.CalledProcessError):
+        run_job(tmp_path, "train.sbatch", reward, "0", steps)
+    assert not (tmp_path / "calls").exists()  # nothing ran
+    [train, _] = run_job(tmp_path / "ok", "train.sbatch", reward, "0", str(int(steps) - 1))
+    assert after(train, "--max-steps") == str(int(steps) - 1)
 
 
 def test_eval_defaults_to_the_pinned_revision_of_the_base_model():

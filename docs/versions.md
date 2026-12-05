@@ -425,6 +425,9 @@ line:
 | GRPO smoke from the base model, 20 steps | `sbatch --account="$SLURM_ACCOUNT" slurm/smoke.sbatch` | 1:45 (1.75) | M4 smoke run(s), 2 | 1.758 GPU-h (`sacct` 1:45:29, TIMEOUT after 9 of 20 steps; job 9098752) |
 | GRPO profile from the base model, 4 steps (M4 re-plan) | `sbatch --account="$SLURM_ACCOUNT" slurm/profile.sbatch` (its limit was then 0:55) | 0:55 (0.92) | M4 smoke run(s), overrun to reserve | 0.736 GPU-h, 44:08, 613 s/step after warm-up (job 9101324) |
 | GRPO re-profile with the fast kernels and concurrent tool calls, 4 steps | `sbatch --account="$SLURM_ACCOUNT" slurm/profile.sbatch` | 0:30 (0.5) | M4 smoke run(s), overrun to reserve | 0.419 GPU-h, 25:11, 308 s/step after warm-up (job 9103215) |
+| M5 `naive` seed 0, 100 steps at 12 x 8 (planned) | `sbatch --account="$SLURM_ACCOUNT" slurm/train.sbatch naive 0 100` | 7:45 (7.75) | M5 `naive` 5, reserve 1.495 (docs/gpu_hours.md "M5 plan") | planned: 6.495 GPU-h |
+| M5 `naive` seed 1, 100 steps at 12 x 8 (planned) | `sbatch --account="$SLURM_ACCOUNT" slurm/train.sbatch naive 1 100` | 7:45 (7.75) | reserve 3.340, the M3 checks' and M4 baselines' unused 1.047, M5 `main` 2.108 | planned: 6.495 GPU-h |
+| M5 `main` seed 0, N ≤ 150 steps at 12 x 8 (planned, after both `naive` runs) | `sbatch --account="$SLURM_ACCOUNT" --time=<cap for N> slurm/train.sbatch main 0 <N>` | 1.15 x (271 s + N x 231 s) + 2 min, to the quarter hour (11:15 at N = 150, 9:00 at N = 120) | M5 `main`, the 7.892 left of its 10 | planned: N chosen after `naive` ("M5: the training config" below); about 121 steps, 7.843 GPU-h, if neither `naive` seed stops early |
 
 The two baseline evals came to 1.423 GPU-h, inside their 2 GPU-h, so nothing was taken from
 reserve for them. The time limits were caps chosen to fit the allocations, not estimates. The base job's was 1:05 with the secondary eval at 6,144 tokens;
@@ -435,7 +438,7 @@ episode at once), so it gets 25 more minutes. The two baseline jobs then come to
 0.42 over the 2 GPU-h allocation comes from reserve, as §10 and §13 provide for a secondary-eval
 overrun. These are ceilings: each episode is also capped at 10 attempts, so it is unlikely to
 fill 32,768 tokens. `slurm/train.sbatch` (M5) takes reward, seed and steps; its time
-limit is set at submission from the smoke run's GPU-min/step.
+limits come from the re-profile's step cost ("M5: the training config" below).
 
 - **Resume (§9):** `grpo.py --resume` restores the latest complete checkpoint in `--out` (model
   LoRA weights, optimiser, scheduler, RNG, step); the training rows are rebuilt identically from
@@ -655,7 +658,40 @@ the profile's 613 s:
 | reward (32 → 64 at a time) | 13.1 | 15.9 | 5.2% |
 | everything else | 5.4 | 5.2 | 1.7% |
 
-The scale this gives M5 is in SPEC.md §13 ("Measured and decided").
+The scale this gives M5 is in SPEC.md §13 ("Measured and decided"); the config it sets is next.
+
+## M5: the training config (M4 scale gate)
+
+`slurm/train.sbatch` runs every M5 training job at **12 prompts x 8 generations** (96 rollouts a
+step; `--prompts-per-step 12 --generations 8`, throughput reported with `--rollouts 96`), from the
+base model, LoRA r=32, checkpoints every 50 steps, `--resume` into `runs/<reward>_seed<seed>`. The
+§13 stop rules as applied (SPEC §13 "Measured and decided"; docs/results.md "GRPO smoke run and
+profiles (M4)"):
+
+- Measured: 308.149 s a step at 16 x 8 after warm-up (5.14 GPU-min) and 271 s start-up (re-profile,
+  job 9103215). Rule 1 scales the step linearly: 231.1 s, **3.85 GPU-min a step at 12 x 8**.
+- Rule 2: `main` at most **150 steps** (9.705 GPU-h with start-up, inside its 10). Rule 3 (fewer
+  tool calls, shorter turns) is not triggered.
+- Both `naive` seeds run first, in full (≤ 100 steps; the early stop is M5 work and not built
+  yet, so for now a run goes all 100): 6.495 GPU-h each.
+- `main`'s steps are then chosen: N = (GPU-h left − 3 for the final evals − 0.075 start-up) ÷
+  (the `naive` runs' measured GPU-min/step ÷ 60), rounded down, at most 150. If neither `naive`
+  seed stops early: 23.882 − 12.990 − 3 − 0.075 = 7.817 GPU-h, 121 steps.
+- The conditional `main` seed 2 is dropped: no budget is left for it.
+
+Time limits (1 GPU, so GPU-h): 1.15 x (start-up + steps x 231.1 s) + 2 min for the early TERM,
+rounded up to the quarter hour. The 15% covers slower steps: the linear scaling assumes vLLM
+generation (40% of the step) shrinks with the batch, and the re-profile's three measured steps
+ranged from 281 to 335 s. A `naive` seed's 100 steps: 7:45 (the script's default); `main`'s
+150: 11:15; its N from the formula, passed with `--time`. The job refuses more steps than these
+caps (`tests/test_slurm.py`).
+
+```
+sbatch --account="$SLURM_ACCOUNT" slurm/train.sbatch naive 0 100
+sbatch --account="$SLURM_ACCOUNT" slurm/train.sbatch naive 1 100
+# after both: N and its time limit as above
+sbatch --account="$SLURM_ACCOUNT" --time=<cap for N> slurm/train.sbatch main 0 <N>
+```
 
 ## M4: warm-start SFT (`train/sft.py`)
 
