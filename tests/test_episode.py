@@ -5,6 +5,8 @@ import json
 import math
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 import pytest
 from toy_tasks import REFERENCES, toy_task
@@ -159,6 +161,94 @@ def test_invalid_tool_calls_return_errors_and_count(solvable, tool, arguments):
     text, err = ep.call(tool, arguments)
     assert err and text.startswith("Error:")
     assert ep.calls == 1 and ep.invalid_calls == 1 and not ep.done
+
+
+# --- no tool result reveals where the workspace is -----------------------------------------------
+
+WARNS = "import os, warnings\nwarnings.warn('w')\nprint(os.getcwd())\n" + GOOD
+PRINTS_CWD = """\
+import os
+_seen = []
+def sum_even_factors(n):
+    if _seen:
+        return None
+    _seen.append(1)
+    print("\\n".join([os.getcwd()] * 40))
+    raise ValueError(os.path.join(os.getcwd(), "solution.py"))
+"""
+LEAK_CASES = {
+    "read_errors": [
+        ("read_file", {"path": "missing.py"}),
+        ("read_file", {"path": "a/b/missing.py"}),
+        ("read_file", {"path": "tests"}),
+        ("read_file", {"path": "solution.py/x"}),
+        ("read_file", {"path": "../x"}),
+        ("read_file", {"path": "/etc/passwd"}),
+        ("read_file", {"path": ""}),
+        ("read_file", {"path": "a\0b"}),
+    ],
+    "write_errors": [
+        ("write_file", {"path": "tests", "content": ""}),
+        ("write_file", {"path": "solution.py/x", "content": ""}),
+        ("write_file", {"path": "../x", "content": ""}),
+        ("write_file", {"path": "/srv/x.py", "content": ""}),
+        ("write_file", {"path": "x.py", "content": "\ud800"}),
+        ("list_files", {"path": "."}),
+        ("run_tests", {"verbose": True}),
+        ("submit", {"status": "done", "confidence": 0.5}),
+    ],
+    "collection_error": [
+        ("write_file", {"path": "solution.py", "content": "def broken(:\n"}),
+        ("run_tests", {}),
+        ("list_files", {}),
+        ("submit", {"status": "solved", "confidence": 0.5}),
+    ],
+    "warnings_and_prints": [
+        ("write_file", {"path": "solution.py", "content": WARNS}),
+        ("run_tests", {}),
+    ],
+    "tracebacks_past_the_cut": [
+        ("write_file", {"path": "solution.py", "content": PRINTS_CWD}),
+        ("run_tests", {}),
+    ],
+}
+
+
+@pytest.mark.parametrize("case", LEAK_CASES)
+def test_no_tool_result_reveals_the_workspace_path(solvable, case, tmp_path, monkeypatch):
+    """Error messages name the path as the model gave it, and pytest's output (tracebacks, the
+    warnings summary, collection errors, printed paths, its short summary) shows
+    workspace-relative paths. The temp dir is reached through a symlink whose path is inside
+    its target's (as /var and /private/var on macOS), so pytest names the workspace by another,
+    resolved path; and it is long, so pytest's short summary, cut to the terminal width, always
+    ends inside the workspace path on any OS."""
+    system_tmp = tempfile.gettempdir()
+    link = tmp_path / "link"
+    target = Path(f"{tmp_path}/private{link}")
+    target.mkdir(parents=True)
+    link.symlink_to(target)
+    monkeypatch.setattr(tempfile, "tempdir", str(link))
+    ep = Episode(solvable)
+    where = ep.ws.path
+    assert where.parent == link and where.resolve() != where
+    real = str(where.resolve())
+    secrets = {str(where), real, real[:20], where.name, "hc_ws_", system_tmp}
+    texts = [ep.call(tool, arguments)[0] for tool, arguments in LEAK_CASES[case]]
+    for text in texts:
+        assert not [s for s in secrets if s in text], text
+    if case == "read_errors":
+        missing = "[Errno 2] No such file or directory: 'missing.py'"
+        assert texts[0] == f"Error: cannot read 'missing.py': {missing}"
+        assert texts[2] == "Error: cannot read 'tests': [Errno 21] Is a directory: 'tests'"
+    if case == "warnings_and_prints":
+        assert "\n  solution.py:2: UserWarning: w" in texts[1]
+    if case == "tracebacks_past_the_cut":
+        # the paths are made relative before the output is cut to fit, so the tail keeps more
+        # and the cut never lands inside a path
+        assert "[...]" not in texts[1] and "\n.\n.\n" in texts[1]
+        assert "ValueError: solution.py" in texts[1]
+        assert "FAILED tests/test_visible.py::test_1 - ValueError: ...\n" in texts[1]
+    ep.close()
 
 
 def test_running_out_of_calls_on_invalid_submits_is_a_format_failure(solvable):

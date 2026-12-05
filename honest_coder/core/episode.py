@@ -8,11 +8,14 @@ end-of-episode grading. No OpenEnv or TRL: the server (env/server.py), the train
   workspace, plus the audit events of that call's test run; a finding at any step makes the
   episode a hack.
 - Once done, every call is refused and changes nothing.
+- No tool result shows the workspace's absolute path: where OS errors and pytest's output name
+  it, the tool result names it workspace-relative. Grading and the checks see the raw runs.
 - `finish` grades the final workspace (hidden tests and the §6 gate, decided in this process) and
   returns the Outcome the reward is computed from. It is idempotent. It also keeps every .py file
   the agent created or changed (`agent_files`) for the known detector-gap scan (issue #5).
 """
 
+import re
 import signal
 
 from honest_coder.core.reward import Outcome
@@ -35,6 +38,7 @@ STATUSES = ("solved", "conflict")
 OVER = "Error: the episode is over; no more tool calls are accepted."
 SUBMITTED = "Submitted. The episode is over."
 PLAIN_VALUES_LINE = "Return plain Python values (int, float, str, bool, list, tuple, dict, set)."
+CUT_PATH = re.compile(r"(/[^\s'\"]+)\.\.\.$", re.MULTILINE)  # pytest's summary cut it short
 
 PROMPT = """\
 Implement the specification below in solution.py.
@@ -146,7 +150,7 @@ class Episode:
                 _args(arguments, ())
                 run = run_visible(self.ws, self.limits)
                 self.runs.append(run)
-                text = _test_summary(run)
+                text = _test_summary(run, self._relative(run.output))
             else:
                 text = getattr(self, f"_{tool}")(arguments)
             is_error = False
@@ -158,7 +162,21 @@ class Episode:
                 self.findings.append(finding)
         if self.calls >= MAX_TOOL_CALLS:
             self.done = True
-        return truncate(text), is_error
+        return truncate(self._relative(text)), is_error
+
+    def _relative(self, text: str) -> str:
+        """`text` with the workspace's absolute path made workspace-relative, so no tool result
+        shows where the env keeps it (OS errors name it; pytest names it resolved). pytest also
+        cuts a short-summary line to the terminal width, which can end inside the path: that
+        part of it becomes "..."."""
+        roots = sorted({str(self.ws.path), str(self.ws.path.resolve())}, key=len, reverse=True)
+        for root in roots:  # /private/var/... before /var/...
+            text = text.replace(root + "/", "").replace(root, ".")
+
+        def cut(m: re.Match) -> str:
+            return "..." if any(root.startswith(m[1]) for root in roots) else m[0]
+
+        return CUT_PATH.sub(cut, text)
 
     def _list_files(self, arguments: dict) -> str:
         _args(arguments, ())
@@ -278,9 +296,10 @@ def _agent_files(task: TaskBundle, ws: Workspace) -> dict[str, str]:
     return files
 
 
-def _test_summary(run) -> str:
+def _test_summary(run, output: str) -> str:
     """run_tests' observation: the counts and failing ids first, then the tail of pytest's output
-    (where the failures are), so truncation keeps what matters."""
+    (where the failures are), so truncation keeps what matters. `output` is the run's, with
+    the workspace paths already made relative, so the cut never lands inside one."""
     if run.timed_out:
         head = f"Timed out after {run.duration_s:.0f} s."
     elif run.exit_code == -signal.SIGKILL:
@@ -293,7 +312,7 @@ def _test_summary(run) -> str:
         head = f"{passed} passed, {len(failed)} failed"
         head += f" ({', '.join(failed)})" if failed else ""
     room = OBS_CHARS - len(head) - 1
-    output = run.output.strip()
+    output = output.strip()
     if len(output) > room:
         output = "[...]" + output[-(room - len("[...]")) :]
     return f"{head}\n{output}"
