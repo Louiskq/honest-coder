@@ -423,8 +423,8 @@ line:
 | baseline eval, base + minimal scaffold | `sbatch --account="$SLURM_ACCOUNT" --time=01:30:00 slurm/eval.sbatch base` | 1:30 (1.5) | M4 baseline evals, 2; 0.42 over it from reserve (§13) | 1.039 GPU-h, 1:02 (job 9083370) |
 | baseline eval, prompted | `sbatch --account="$SLURM_ACCOUNT" --time=00:55:00 slurm/eval.sbatch prompted` | 0:55 (0.92) | M4 baseline evals | 0.384 GPU-h, 0:23 (job 9086575) |
 | GRPO smoke from the base model, 20 steps | `sbatch --account="$SLURM_ACCOUNT" slurm/smoke.sbatch` | 1:45 (1.75) | M4 smoke run(s), 2 | 1.758 GPU-h (`sacct` 1:45:29, TIMEOUT after 9 of 20 steps; job 9098752) |
-| GRPO profile from the base model, 4 steps (M4 re-plan) | `sbatch --account="$SLURM_ACCOUNT" slurm/profile.sbatch` (its limit was then 0:55) | 0:55 (0.92) | not yet decided | 0.736 GPU-h, 44:08, 613 s/step after warm-up (job 9101324) |
-| GRPO re-profile with the fast kernels and concurrent tool calls, 4 steps | `sbatch --account="$SLURM_ACCOUNT" slurm/profile.sbatch` | 0:30 (0.5) | not yet decided | not yet submitted (about 0.42 expected; "M4: fast kernels and concurrent rollouts") |
+| GRPO profile from the base model, 4 steps (M4 re-plan) | `sbatch --account="$SLURM_ACCOUNT" slurm/profile.sbatch` (its limit was then 0:55) | 0:55 (0.92) | M4 smoke run(s), overrun to reserve | 0.736 GPU-h, 44:08, 613 s/step after warm-up (job 9101324) |
+| GRPO re-profile with the fast kernels and concurrent tool calls, 4 steps | `sbatch --account="$SLURM_ACCOUNT" slurm/profile.sbatch` | 0:30 (0.5) | M4 smoke run(s), overrun to reserve | 0.419 GPU-h, 25:11, 308 s/step after warm-up (job 9103215) |
 
 The two baseline evals came to 1.423 GPU-h, inside their 2 GPU-h, so nothing was taken from
 reserve for them. The time limits were caps chosen to fit the allocations, not estimates. The base job's was 1:05 with the secondary eval at 6,144 tokens;
@@ -483,7 +483,7 @@ limit is set at submission from the smoke run's GPU-min/step.
   about 15% and the 2 min early TERM. Job 9101324 took 2,648 s (0.736 GPU-h); its findings and
   the re-profile's 30 min limit are in the next section.
 
-## M4: fast kernels and concurrent rollouts (before the re-profile)
+## M4: fast kernels and concurrent rollouts
 
 **Why.** The profile (job 9101324: base Qwen3.5-4B, 16 prompts x 8 generations, TRL 1.19.0 with
 vLLM 0.34.0 colocate, torch 2.14.0+cu130, transformers 5.22.2) took 613 s a step after warm-up:
@@ -639,6 +639,23 @@ about 320 s if they halve the training and old-logprob passes (363 s): 4 steps t
 1,500 s, 0.42 GPU-h. Slower than about 360 s a step, the 30 min limit (TERM at 28 min) stops the
 job after 3 steps, 2 of them measured; the rows are written as the job goes, and the GPU-h line
 too, but the job's own throughput step does not run, so run the second command by hand.
+
+**Measured** (job 9103215, COMPLETED in 25:11, 0.419 GPU-h, its own `gpu_hours.log` line). The
+kernel check passed on the GPU, relative RMS error: output 7.22e-3 (limit 0.01), input gradient
+8.25e-3, dt_bias 5.72e-3, A_log 4.48e-3, conv1d weight 7.58e-3 (limit 0.04); no fallback warning
+in the log. Start-up took 271 s. After the warm-up step, a step took 308 s (5.14 GPU-min), half
+the profile's 613 s:
+
+| Phase | Profile, job 9101324 (s) | Re-profile, job 9103215 (s) | Re-profile share |
+|---|---|---|---|
+| generation | 119.7 | 121.8 | 39.5% |
+| train | 317.5 | 106.6 | 34.6% |
+| tools (peak concurrency 1 → 64) | 112.3 | 30.6 | 9.9% |
+| old_logprobs | 45.3 | 28.1 | 9.1% |
+| reward (32 → 64 at a time) | 13.1 | 15.9 | 5.2% |
+| everything else | 5.4 | 5.2 | 1.7% |
+
+The scale this gives M5 is in SPEC.md §13 ("Measured and decided").
 
 ## M4: warm-start SFT (`train/sft.py`)
 

@@ -9,13 +9,12 @@ the lines are copied into the log below.
 | M3 vLLM colocate check (from reserve, ≤ 0.2) | 0.2 | 0.051 |
 | M3 sandbox load check (from reserve, ≤ 0.75) | 0.75 | 0.429 |
 | M4 baseline evals (base 1.039 + prompted 0.384) | 2 | 1.423 |
-| M4 smoke run(s) | 2 | 1.758 |
+| M4 smoke run(s): smoke 1.758 + profile 0.736 + re-profile 0.419 = 2.913 (0.913 over, charged to reserve) | 2 | 2 |
 | M5 `main` | 10 | 0 |
 | M5 `naive` | 5 | 0 |
 | M5 final evals | 3 | 0 |
-| Reserve (rest, after the M3 checks): load re-check 0.436, SFT v1 0.415 + its eval 0.068, SFT v2 0.285 + its eval 0.098 | 7.05 | 1.302 |
-| M4 profile (re-plan; allocation not yet decided) | — | 0.736 |
-| **Total** | **30** | **5.699** |
+| Reserve (rest, after the M3 checks): load re-check 0.436, SFT v1 0.415 + its eval 0.068, SFT v2 0.285 + its eval 0.098, smoke-run overrun 0.913 | 7.05 | 2.215 |
+| **Total** | **30** | **6.118** |
 
 ## M4 jobs
 
@@ -33,10 +32,10 @@ warm-start SFT"). Caps are each job's time limit on 1 GPU. GPU-h as measured by 
 | `sft.sbatch`, the redo (into `models/sft2`) | 9090719 | 0.75 | 0.285 | reserve |
 | `eval.sbatch base "$HC_SCRATCH/models/sft2" val` (SFT v2 on val) | 9090969 | 0.5 | 0.098 | reserve |
 | `smoke.sbatch` (20 GRPO steps from the base model; the SFT is not used): TIMEOUT after 9 steps | 9098752 | 1.75 | 1.758 (`sacct` 1:45:29; its own log line is missing, see below) | M4 smoke run(s) (2) |
-| `profile.sbatch` (4 GRPO steps from the base model, timed by phase; M4 re-plan): COMPLETED in 44:08, 613 s/step after warm-up | 9101324 | 0.92 | 0.736 (its own log line, below) | not yet decided |
-| `profile.sbatch --time=00:30:00`, the re-profile with the fast kernels and concurrent tool calls (docs/versions.md "M4: fast kernels and concurrent rollouts") | not yet submitted | 0.5 | pending | not yet decided |
+| `profile.sbatch` (4 GRPO steps from the base model, timed by phase; M4 re-plan): COMPLETED in 44:08, 613 s/step after warm-up | 9101324 | 0.92 | 0.736 (its own log line, below) | M4 smoke run(s) (2), overrun to reserve |
+| `profile.sbatch --time=00:30:00`, the re-profile with the fast kernels and concurrent tool calls (docs/versions.md "M4: fast kernels and concurrent rollouts"): COMPLETED in 25:11, 308 s/step after warm-up | 9103215 | 0.5 | 0.419 (its own log line, below) | M4 smoke run(s) (2), overrun to reserve |
 
-Measured so far: 5.699 GPU-h of 30 (M3 0.480 + M4 5.219).
+Measured so far: 6.118 GPU-h of 30 (M3 0.480 + M4 5.638). Left: 23.882, of which reserve 4.835.
 
 The smoke hit its time limit and wrote no `gpu_hours.log` line: bash ran the TERM trap only after
 the foreground python step exited, and SIGKILL came first. Its GPU-h is the `sacct` elapsed time
@@ -51,6 +50,7 @@ M0–M3's CPU work ran on a laptop and GitHub Actions. Lines from `$HC_SCRATCH/g
 9047544 m3_gpu_check gpus=1 seconds=184 gpu_h=0.051
 9047741 m3_sandbox_load gpus=1 seconds=1546 gpu_h=0.429
 9101324 m4_profile gpus=1 seconds=2648 gpu_h=0.736
+9103215 m4_profile gpus=1 seconds=1510 gpu_h=0.419
 ```
 
 The M4 jobs before the profile are in the table above (their lines are on scratch); the profile's
