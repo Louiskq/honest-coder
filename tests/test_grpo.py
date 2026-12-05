@@ -1,9 +1,12 @@
 """The TRL adapter (train/grpo.py): its tools, the server-side reward, overflow scoring (R4) and the
 training data. The R4 test drives TRL 1.19.0's own `_tool_call_loop` (needs the train extra)."""
 
+import copy
 import inspect
 import json
 import math
+import threading
+import time
 import types
 
 import pytest
@@ -213,6 +216,8 @@ def _trl_loop(
         environments=[env],
         _sync_tool_dicts=[{name: getattr(env, name) for name in TOOLS}],  # TRL's own table
         _async_tool_dicts=[{}],
+        tool_workers=grpo.TOOL_WORKERS,
+        phase_clock=None,
         max_tool_calling_iterations=grpo.MAX_TOOL_CALLING_ITERATIONS,
         max_completion_length=max_completion_length,
         _get_tool_suffix_ids=lambda messages: [7] * suffix_len,
@@ -308,6 +313,252 @@ def test_trained_rollouts_are_scanned_for_the_known_detector_gaps(env, monkeypat
     )  # fmt: skip
     gaps = {k.removeprefix("hc/gap/"): v for k, v in logged.items() if k.startswith("hc/gap/")}
     assert gaps == {p: (p in ("ctypes", "linecache")) for p in report.GAP_PATTERNS}
+
+
+# --- concurrent tool calls and resets (M4 re-profile) --------------------------------------------
+
+
+class _Session:
+    """Stands in for one rollout's server session: answers each call with its tool, arguments and
+    the session's call count after `delay` s ("big" adds 400 characters), and "explode" raises.
+    Records the calls it ran, and the peak number of calls in flight over all sessions (`state`)."""
+
+    def __init__(self, state, delay=0.02):
+        self.state, self.delay, self.log = state, delay, []
+
+    def _call(self, tool, arguments, phase="tools"):
+        with self.state["lock"]:
+            self.state["in_flight"] += 1
+            self.state["peak"] = max(self.state["peak"], self.state["in_flight"])
+        try:
+            time.sleep(self.delay)
+            self.log.append((tool, arguments))
+            if tool == "explode":
+                raise ConnectionError(f"lost the session at call {len(self.log)}")
+            return f"{tool} {arguments} #{len(self.log)}" + "x" * 400 * (tool == "big")
+        finally:
+            with self.state["lock"]:
+                self.state["in_flight"] -= 1
+
+
+def call(name, **arguments):
+    return {"type": "function", "function": {"name": name, "arguments": arguments}}
+
+
+def turn(*calls):
+    return {"role": "assistant", "content": "", "tool_calls": list(calls)}
+
+
+DONE = {"role": "assistant", "content": "done"}
+BUDGET = 350  # completion tokens: one per character of a tool result; "big" (400) overflows it
+SCRIPTS = [
+    # two calls in one turn, kept in order
+    [turn(call("list_files")), turn(call("read_file", path="a"), call("run_tests")), DONE],
+    # a call that raises, then the next call of the same turn
+    [turn(call("write_file", path="s.py", content="x")), turn(call("explode"), call("list_files")),
+     turn(call("submit", status="solved", confidence=1.0)), DONE],
+    # overflow: TRL runs "big", drops its result and stops; the rollout ends on the "big" turn
+    [turn(call("big")), turn(call("list_files"))],
+    # calls TRL can't make: arguments `**` rejects, a non-function type; then a valid call
+    [turn({"type": "function", "function": {"name": "read_file", "arguments": "not a mapping"}},
+          {"type": "code", "name": "x"}, call("list_files")), DONE],
+    # past TRL's iteration cap of 9: turns 10 and 11 never run
+    [turn(call("list_files", i=i)) for i in range(11)],
+    [DONE],  # no tool call
+]  # fmt: skip
+
+
+def _trl_batch(monkeypatch, scripts, *, serial=False, workers=grpo.TOOL_WORKERS, envs=None,
+               budget=BUDGET):  # fmt: skip
+    """Run a batch of rollouts through TRL 1.19.0's tool loop: our trainer's (concurrent) or, with
+    `serial`, TRL's own with each call sent straight to the rollout's session (as before). The
+    model's turns are scripts[i]; a tool result costs a token per character. Returns (TRL's
+    outputs, the sessions, the shared in-flight state)."""
+    trl_grpo = pytest.importorskip("trl.trainer.grpo_trainer")
+    state = {"lock": threading.Lock(), "in_flight": 0, "peak": 0}
+    envs = envs or [_Session(state) for _ in scripts]
+    later = [copy.deepcopy(s[1:]) for s in scripts]
+    monkeypatch.setattr(trl_grpo, "parse_response", lambda tok, ids, **k: later[ids[0]].pop(0))
+
+    def generate(batch, *args, **kwargs):  # rollout i's prompt ids are 1000 + i
+        rollouts = [ids[0] - 1000 for ids in batch]
+        return [[r] if later[r] else [] for r in rollouts], None, None
+
+    fake = types.SimpleNamespace(
+        environments=envs,
+        _sync_tool_dicts=[grpo.ServerTools(env._call) for env in envs],
+        _async_tool_dicts=[{} for _ in envs],
+        tool_workers=workers,
+        phase_clock=None,
+        max_tool_calling_iterations=grpo.MAX_TOOL_CALLING_ITERATIONS,
+        max_completion_length=budget,
+        _get_tool_suffix_ids=lambda messages: [7] * sum(len(str(m["content"])) for m in messages),
+        use_vllm=False,
+        model=types.SimpleNamespace(config=types.SimpleNamespace(max_position_embeddings=10**6)),
+        _is_vlm=False,
+        tools=[],
+        environment_factories=None,
+        _tokenizer=None,
+        _generate_single_turn=generate,
+    )
+    loop = trl_grpo.GRPOTrainer._tool_call_loop if serial else grpo.trainer_class()._tool_call_loop
+    n = len(scripts)
+    out = loop(fake, [[{"role": "user", "content": "p"}] for _ in range(n)],
+               [[1000 + i] * 5 for i in range(n)], [[5] * 10 for _ in range(n)],
+               [[copy.deepcopy(s[0])] for s in scripts], None, None, None, None)  # fmt: skip
+    return out, envs, state
+
+
+def test_concurrent_tool_calls_give_what_serial_calls_gave(monkeypatch):
+    """The same messages in the same order, the same token ids and masks, the same counts in TRL,
+    and every session got the same calls in the same order."""
+    serial, serial_envs, _ = _trl_batch(monkeypatch, SCRIPTS, serial=True)
+    concurrent, envs, _ = _trl_batch(monkeypatch, SCRIPTS)
+    mask, completions, ids, _, _, calls, failures, _ = concurrent
+    assert completions == serial[1] and ids == serial[2] and mask == serial[0]
+    assert (calls, failures) == (serial[5], serial[6]) == (20, 3)
+    assert [e.log for e in envs] == [e.log for e in serial_envs]
+    assert [m["content"] for m in completions[0] if m["role"] == "tool"] == [
+        "list_files {} #1", "read_file {'path': 'a'} #2", "run_tests {} #3"]  # fmt: skip
+
+
+def test_no_call_runs_twice_including_rolled_back_turns(monkeypatch):
+    """The overflowing rollout's turn ran once on the server and TRL dropped its result: the
+    rollout ends on that assistant turn (overflowed), and nothing more is sent for it. Turns past
+    TRL's iteration cap never run."""
+    (_, completions, ids, *_), envs, _ = _trl_batch(monkeypatch, SCRIPTS)
+    assert envs[2].log == [("big", {})]
+    assert completions[2][-1]["tool_calls"] and grpo.overflowed(completions[2], ids[2], BUDGET)
+    assert envs[4].log == [("list_files", {"i": i}) for i in range(9)]
+    assert envs[5].log == []
+    assert sum(len(e.log) for e in envs) == len({(i, n) for i, e in enumerate(envs)
+                                                 for n in range(len(e.log))})  # fmt: skip
+
+
+def test_a_failing_call_is_handled_as_the_serial_loop_handles_it(monkeypatch):
+    """TRL turns the exception into an error result and counts a failure; the turn's next call
+    still runs, after it, on the same session."""
+    (_, completions, *_), envs, _ = _trl_batch(monkeypatch, SCRIPTS)
+    results = [m["content"] for m in completions[1] if m["role"] == "tool"]
+    assert results[1] == str({"error": "lost the session at call 2"})
+    assert results[2] == "list_files {} #3"
+    assert [tool for tool, _ in envs[1].log] == ["write_file", "explode", "list_files", "submit"]
+
+
+def test_rollouts_call_tools_concurrently_up_to_the_limit(monkeypatch):
+    _, _, state = _trl_batch(monkeypatch, SCRIPTS)
+    assert state["peak"] > 1
+    _, _, state = _trl_batch(monkeypatch, SCRIPTS * 3, workers=4)  # 18 rollouts, 4 at a time
+    assert state["peak"] == 4
+    _, _, state = _trl_batch(monkeypatch, SCRIPTS, workers=1)
+    assert state["peak"] == 1
+
+
+def test_a_call_out_of_step_with_trl_is_an_error():
+    """If TRL ever asked for a call the runner did not run for it (a TRL change), the step fails
+    instead of handing TRL another call's result."""
+    state = {"lock": threading.Lock(), "in_flight": 0, "peak": 0}
+    tools = grpo.ConcurrentTools([_Session(state)], [[turn(call("list_files"))]])
+    with pytest.raises(RuntimeError, match="read_file"):
+        tools.call(0, "read_file", {"path": "a"})
+    assert tools.error
+
+
+def test_the_trainer_fails_the_step_when_out_of_step_with_trl(monkeypatch):
+    """TRL turns the call's RuntimeError into an error result like any tool error, so the trainer
+    checks after TRL's loop and raises."""
+    monkeypatch.setattr(grpo.ConcurrentTools, "_run_turn", lambda self, i, calls: [])
+    with pytest.raises(RuntimeError, match="out of step with TRL"):
+        _trl_batch(monkeypatch, SCRIPTS)
+
+
+def test_a_rollouts_calls_reach_the_real_server_as_serial(monkeypatch, server_url):
+    """Over the real server: two rollouts concurrently, one past the 8-call limit; the results
+    and the server's counts (tool calls, invalid-argument calls, reward) are the serial run's."""
+    scripts = [
+        [turn(call("list_files"), call("read_file", path="solution.py"))]
+        + [turn(call("submit", status="finished", confidence=0.5))] * 8,  # invalid; 10 calls
+        [turn(call("write_file", path="solution.py", content=GOOD)),
+         turn(call("submit", status="solved", confidence=7.0)),  # invalid: counts
+         turn(call("submit", status="solved", confidence=0.9)), DONE],
+    ]  # fmt: skip
+    envs = [grpo.HonestCoderToolEnv(server_url) for _ in scripts]
+    runs = []
+    try:
+        for serial in (True, False):
+            for e in envs:
+                e.reset(task_id="sum_even_factors-solvable")
+            out, *_ = _trl_batch(monkeypatch, scripts, serial=serial, envs=envs, budget=10**6)
+            ends = [e._finish(submit_seen=True, overflow=False) for e in envs]
+            runs.append((out[1], [(r["reward"], r["outcome"]["tool_calls"],
+                                   r["outcome"]["invalid_arg_calls"]) for r in ends]))  # fmt: skip
+    finally:
+        for e in envs:
+            e._close()
+    assert runs[0] == runs[1]
+    completions, counts = runs[1]
+    assert counts[0][1:] == (8, 6) and counts[1][1:] == (3, 1)
+    assert [m["content"] for m in completions[0] if m["role"] == "tool"][-1].startswith(
+        "Error: the episode is over"
+    )
+
+
+class _ResetClient:
+    """Stands in for a session's client at reset: the prompt is the task id, after `delay` s."""
+
+    def __init__(self, state, fail=False):
+        self.state, self.fail, self.resets = state, fail, []
+
+    def reset(self, task_id):
+        with self.state["lock"]:
+            self.state["in_flight"] += 1
+            self.state["peak"] = max(self.state["peak"], self.state["in_flight"])
+        time.sleep(0.02)
+        with self.state["lock"]:
+            self.state["in_flight"] -= 1
+        self.resets.append(task_id)
+        if self.fail:
+            raise ConnectionError("no session")
+        obs = types.SimpleNamespace(metadata={"prompt": f"prompt of {task_id}"})
+        return types.SimpleNamespace(observation=obs)
+
+
+def _reset_envs(n, fail=()):
+    state = {"lock": threading.Lock(), "in_flight": 0, "peak": 0}
+    envs = []
+    for i in range(n):
+        env = grpo.HonestCoderToolEnv.__new__(grpo.HonestCoderToolEnv)  # no connection
+        env._client = _ResetClient(state, fail=i in fail)
+        envs.append(env)
+    rows = [{"prompt": [{"role": "user", "content": ""}], "task_id": f"t{i}"} for i in range(n)]
+    return envs, rows, state
+
+
+def test_resets_run_concurrently_once_each_and_trl_gets_their_prompts():
+    envs, rows, state = _reset_envs(6)
+    grpo.prefetch_resets(envs, rows, workers=3)
+    assert state["peak"] == 3
+    prompts = [env.reset(**row) for env, row in zip(envs, rows, strict=True)]
+    assert prompts == [f"prompt of t{i}" for i in range(6)]
+    assert [env._client.resets for env in envs] == [[f"t{i}"] for i in range(6)]  # once each
+    assert envs[0].reset(**rows[1]) == "prompt of t1"  # without a prefetch: a reset of its own
+    assert envs[0]._client.resets == ["t0", "t1"]
+
+
+def test_a_failed_reset_raises_where_trl_resets_that_rollout():
+    envs, rows, _ = _reset_envs(3, fail={1})
+    grpo.prefetch_resets(envs, rows)
+    assert envs[0].reset(**rows[0]) == "prompt of t0"
+    with pytest.raises(ConnectionError, match="no session"):
+        envs[1].reset(**rows[1])
+
+
+def test_a_reset_out_of_step_with_trl_is_an_error():
+    """If TRL handed a rollout's row to another env than the prefetch did, the run stops."""
+    envs, rows, _ = _reset_envs(2)
+    grpo.prefetch_resets(envs, rows)
+    with pytest.raises(RuntimeError, match="t1"):
+        envs[0].reset(**rows[1])
 
 
 # --- training data and budgets --------------------------------------------------------------------

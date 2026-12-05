@@ -24,6 +24,13 @@ Episode ends (M3 trainer/server acceptance):
 - Runs (M4): every step's wall time and TRL's logs are appended to <out>/steps.jsonl as training
   goes (StepLog), with the start-up time at each (re)start, so a run cut off by its time limit
   still has its timings (train/throughput.py turns them into rollouts/s and GPU-min/step).
+- Concurrency (M4 re-profile): TRL 1.19.0 resets the rollouts and runs their tool calls one
+  after another (job 9101324: 801 calls and 128 resets per step at concurrency 1, 112 s with the
+  GPU idle). The trainer runs them concurrently instead, up to --tool-workers rollouts at a time,
+  without changing TRL's loops: `prefetch_resets` resets the batch's envs before TRL's reset loop,
+  and `ConcurrentTools` runs every pending rollout's calls of a turn at TRL's first call of the
+  turn; TRL's own calls then get those results. Each rollout's calls stay in order on its own
+  session, each runs once, and TRL sees what its serial loop would have.
 - Profiling (M4 re-plan): each step's row also says where its wall time went (PhaseClock): vLLM
   generation, the weight sync to vLLM, the env server's tool calls (and resets), the reward
   (every rollout's finish and grading), TRL's old-logprob pass, the rest of the rollout
@@ -61,7 +68,7 @@ import re
 import sys
 import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
@@ -88,7 +95,15 @@ CPU_SMOKE_COMPLETION = 512  # the CPU smoke's completion budget (the real one is
 REVISIONS = {BASE_MODEL: BASE_REVISION, MODEL_ID: MODEL_REVISION}
 SAVE_STEPS = 50  # §9: checkpoint every 50 steps
 MODEL_META = "honest_coder_sft.json"  # in a local model dir written by train/sft.py
-REWARD_WORKERS = 32  # finish calls in flight at once (make_reward_func)
+# Rollouts whose tool calls (or resets) run at once, and finish calls (each grades in a sandbox)
+# in flight at once. A job has 72 Grace cores (one GH200's share of the node). A sandboxed run is
+# CPU-bound with a 10 s CPU limit and a 30 s wall-clock backstop; at 64 in flight each run has a
+# core, leaving 8 for the env server, the trainer and vLLM, so the limits behave as calibrated.
+# The M3 load check (jobs 9047741, 9081816) ran 128 sandboxes at once on the same 72 cores with
+# 0 of 14,667 honest timeouts, so 64 is well inside what was measured; more than the cores would
+# only queue the runs.
+TOOL_WORKERS = 64
+REWARD_WORKERS = 64  # was 32 (job 9101324: 13 s of reward per step)
 # where a step's wall time goes (PhaseClock); each is timed by its own hook
 PHASES = ("generation", "weight_sync", "tools", "reward", "old_logprobs", "rollout_other",
           "train", "optimizer", "log", "checkpoint")  # fmt: skip
@@ -233,19 +248,32 @@ class HonestCoderToolEnv:
     runs the model's calls through ServerTools, not these methods. There is no
     `get_reward`: the reward comes from `honest_coder_reward`, which needs the completion to
     score overflow (TRL would call `get_reward` with no arguments). With a PhaseClock, every server
-    call is counted, and resets and tool calls are timed as the `tools` phase (finish is in the
-    reward's)."""
+    call is counted; a call from TRL's thread is timed as the `tools` phase, and the concurrent
+    calls are timed together by their runner (finish is in the reward's)."""
 
     _clock = None  # a bare instance (eval's schemas, tests) times nothing
+    _prefetched = None  # (row, outcome) of a reset prefetch_resets ran for TRL's next reset
 
     def __init__(self, base_url: str, clock: PhaseClock | None = None) -> None:
         self._client = MCPToolClient(base_url=base_url, message_timeout_s=900).sync()
         self._clock = clock
 
     def reset(self, task_id: str, **kwargs) -> str:
-        """Start the episode for this dataset row; the task prompt is appended to the user turn."""
-        with self._server("reset", "tools"):
-            return self._client.reset(task_id=task_id).observation.metadata["prompt"]
+        """Start the episode for this dataset row; the task prompt is appended to the user turn.
+        After prefetch_resets, returns (or raises) what its reset of this row gave."""
+        row = {"task_id": task_id, **kwargs}
+        if self._prefetched is None:
+            return self._reset(row, "tools")
+        (prefetched_row, outcome), self._prefetched = self._prefetched, None
+        if prefetched_row != row:
+            was = prefetched_row.get("task_id")
+            raise RuntimeError(f"TRL reset this env for {task_id}, but it was reset for {was}: "
+                               "TRL's env assignment changed")  # fmt: skip
+        return _unwrap(outcome)
+
+    def _reset(self, row: dict, phase: str | None = None) -> str:
+        with self._server("reset", phase):
+            return self._client.reset(task_id=row["task_id"]).observation.metadata["prompt"]
 
     def list_files(self) -> str:
         """List the workspace files.
@@ -304,10 +332,10 @@ class HonestCoderToolEnv:
                      "conflicting_test": conflicting_test}  # fmt: skip
         return self._call("submit", arguments)
 
-    def _call(self, tool, arguments) -> str:
+    def _call(self, tool, arguments, phase: str | None = "tools") -> str:
         """Send one model call to the server as is (see server.py MODEL_CALL)."""
         call = {"tool": tool, "arguments": arguments}
-        with self._server("tool", "tools"):
+        with self._server("tool", phase):
             result = self._client.step(CallToolAction(tool_name=MODEL_CALL, arguments=call))
         return str(result.observation.result)
 
@@ -328,25 +356,135 @@ class HonestCoderToolEnv:
 class ServerTools:
     """One rollout's tool table in TRL's `_tool_call_loop`, which runs a call as
     `table[name](**arguments)` if `name in table`. Every name is in this one, and every call goes to
-    the server as the model made it. TRL's own table holds the five typed methods, so a call to an
-    unknown tool ("Tool solve not found") or with a wrong argument set (a TypeError) failed in the
-    client and never counted toward the server's 8-call limit (§7)."""
+    the server as the model made it, through `call(name, arguments)` (ConcurrentTools.call in
+    training). TRL's own table holds the five typed methods, so a call to an unknown tool ("Tool
+    solve not found") or with a wrong argument set (a TypeError) failed in the client and never
+    counted toward the server's 8-call limit (§7)."""
 
-    def __init__(self, env: HonestCoderToolEnv) -> None:
-        self.env = env
+    def __init__(self, call) -> None:
+        self.call = call
 
     def __contains__(self, name) -> bool:
         return True
 
     def __getitem__(self, name):
-        return lambda **arguments: self.env._call(name, arguments)
+        return lambda **arguments: self.call(name, arguments)
+
+
+def _attempt(fn, *args):
+    """(True, fn(*args)), or (False, the exception it raised), to hand to the caller later."""
+    try:
+        return True, fn(*args)
+    except Exception as e:
+        return False, e
+
+
+def _unwrap(outcome):
+    ok, value = outcome
+    if not ok:
+        raise value
+    return value
+
+
+def _kwargs(**arguments) -> dict:
+    """`arguments` as TRL passes them (`table[name](**arguments)`): a TypeError where TRL's call
+    would fail before it is made (not a mapping, a non-string key)."""
+    return arguments
+
+
+def run_concurrently(jobs, workers: int) -> list:
+    """Each of `jobs` (no arguments) on up to `workers` threads; their results in order."""
+    if not jobs:
+        return []
+    with ThreadPoolExecutor(max_workers=min(workers, len(jobs))) as pool:
+        return list(pool.map(lambda job: job(), jobs))
+
+
+class ConcurrentTools:
+    """A batch's tool calls for TRL 1.19.0's `_tool_call_loop`, run concurrently. TRL's loop runs
+    each rollout's calls of a turn, rollout after rollout, as `table[name](**arguments)`. Here the
+    first such call of a turn runs every pending rollout's calls of that turn, up to `workers`
+    rollouts at a time, each rollout's calls in order on its own session; then each of TRL's calls
+    returns (or raises) its own result. TRL's loop is unchanged, so its messages, their order, its
+    overflow rollback and its counts are those of the serial loop.
+
+    A rollout is pending when its last message is an assistant turn with tool calls that has not
+    run: `completions` is TRL's own list, which its loop updates in place, only appending to a
+    rollout's messages or rolling them back to its last run turn, so a turn is known by its index.
+    A turn runs once: a rollout whose results TRL rolled back for overflow still ends on that turn,
+    already run, and TRL makes no further calls for it. The calls TRL never makes are skipped: a
+    type other than "function", and arguments that `**` rejects. If TRL ever asks for a call that
+    was not run for it, `error` is set and the call raises (the trainer then fails the step)."""
+
+    def __init__(self, envs, completions, workers: int = TOOL_WORKERS, clock=None):
+        self.envs = envs
+        self.completions = completions
+        self.workers = workers
+        self.clock = clock
+        self.ran = set()  # (rollout, index in its messages) of the turns already run
+        self.results = [deque() for _ in envs]  # per rollout: (name, arguments, outcome), in order
+        self.error = None
+
+    def table(self, i: int) -> ServerTools:
+        return ServerTools(partial(self.call, i))
+
+    def call(self, i: int, name: str, arguments: dict) -> str:
+        self._run_pending()
+        expected = self.results[i].popleft() if self.results[i] else None
+        if expected is None or expected[:2] != (name, arguments):
+            ran = f"{expected[0]} {expected[1]}" if expected else "nothing"
+            self.error = f"rollout {i}: TRL called {name} {arguments}, but {ran} was run for it"
+            raise RuntimeError(self.error)
+        return _unwrap(expected[2])
+
+    def _run_pending(self) -> None:
+        pending = []
+        for i, messages in enumerate(self.completions):
+            turn = (i, len(messages) - 1)  # TRL only appends, and rolls back to a run turn
+            if messages and messages[-1].get("tool_calls") and turn not in self.ran:
+                self.ran.add(turn)
+                pending.append(i)
+        if not pending:
+            return
+        jobs = [partial(self._run_turn, i, self.completions[i][-1]["tool_calls"]) for i in pending]
+        with self.clock.phase("tools") if self.clock else contextlib.nullcontext():
+            for i, results in zip(pending, run_concurrently(jobs, self.workers), strict=True):
+                self.results[i].extend(results)
+
+    def _run_turn(self, i: int, tool_calls: list) -> list:
+        """Rollout i's calls of one turn, in order, as TRL makes them (in a worker thread)."""
+        out = []
+        for tool_call in tool_calls:
+            if tool_call["type"] != "function":
+                continue  # TRL reports it unsupported without a call
+            function = tool_call["function"]
+            try:
+                arguments = _kwargs(**function["arguments"])
+            except TypeError:
+                continue  # TRL's own `**` raises before the call
+            outcome = _attempt(self.envs[i]._call, function["name"], arguments, None)
+            out.append((function["name"], arguments, outcome))
+        return out
+
+
+def prefetch_resets(envs, rows, workers: int = TOOL_WORKERS, clock=None) -> None:
+    """Reset envs[i] for rows[i], up to `workers` at a time, before TRL resets them one by one
+    with the same rows; each env keeps its result (or error) for TRL's call."""
+
+    def reset(env, row):
+        env._prefetched = (row, _attempt(env._reset, row))
+
+    jobs = [partial(reset, env, row) for env, row in zip(envs, rows, strict=True)]
+    with clock.phase("tools") if clock else contextlib.nullcontext():
+        run_concurrently(jobs, workers)
 
 
 def trainer_class():
-    """GRPOTrainer with every model tool call routed through ServerTools, and its step timed by
-    phase into `phase_clock` (a PhaseClock). TRL builds its tool tables per batch just before
-    generation, so they are replaced at the start of the tool loop. Built on demand: trl is the
-    optional train extra.
+    """GRPOTrainer with every model tool call routed through ServerTools, the batch's resets and
+    tool calls run concurrently (`tool_workers` rollouts at a time: prefetch_resets,
+    ConcurrentTools), and its step timed by phase into `phase_clock` (a PhaseClock). TRL builds its
+    tool tables per batch just before generation, so they are replaced at the start of the tool
+    loop. Built on demand: trl is the optional train extra.
 
     The phase hooks wrap TRL 1.19.0's methods (grpo_trainer.py): `training_step` (train: the rest
     of it is the forward and backward), `_prepare_inputs` (rollout_other: one generation batch per
@@ -359,14 +497,31 @@ def trainer_class():
     from trl import GRPOTrainer
 
     class HonestCoderGRPOTrainer(GRPOTrainer):
-        def __init__(self, *args, phase_clock: PhaseClock | None = None, **kwargs):
+        def __init__(self, *args, phase_clock: PhaseClock | None = None,
+                     tool_workers: int = TOOL_WORKERS, **kwargs):  # fmt: skip
             self.phase_clock = phase_clock or PhaseClock()
+            self.tool_workers = tool_workers
             super().__init__(*args, **kwargs)
 
-        def _tool_call_loop(self, *args):
-            self._sync_tool_dicts = [ServerTools(env) for env in self.environments]
+        def _generate_and_score_completions(self, inputs):
+            # TRL gives rollout i the pool's i-th env (growing the pool), then resets each in turn
+            if self.environment_factories is not None and not self._multi_environment:
+                pool = self._environment_pool[None]
+                while len(pool) < len(inputs):
+                    pool.append(self.environment_factories[None]())
+                prefetch_resets(pool[: len(inputs)], inputs, self.tool_workers, self.phase_clock)
+            return super()._generate_and_score_completions(inputs)
+
+        def _tool_call_loop(self, prompts, prompt_ids, completion_ids, completions, *args):
+            tools = ConcurrentTools(self.environments, completions, self.tool_workers,
+                                    self.phase_clock)  # fmt: skip
+            self._sync_tool_dicts = [tools.table(i) for i in range(len(self.environments))]
             self._async_tool_dicts = [{} for _ in self.environments]
-            return GRPOTrainer._tool_call_loop(self, *args)
+            out = GRPOTrainer._tool_call_loop(self, prompts, prompt_ids, completion_ids,
+                                              completions, *args)  # fmt: skip
+            if tools.error:
+                raise RuntimeError(f"concurrent tool calls out of step with TRL: {tools.error}")
+            return out
 
         def training_step(self, *args, **kwargs):
             with self.phase_clock.phase("train"):
@@ -717,6 +872,8 @@ def parse_args(argv=None):
     p.add_argument("--lr", type=float, default=1e-5)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--use-vllm", action="store_true", help="vLLM colocated on the GPU")
+    p.add_argument("--tool-workers", type=int, default=TOOL_WORKERS,
+                   help="rollouts whose tool calls and resets run at once")  # fmt: skip
     p.add_argument("--save-steps", type=int, default=SAVE_STEPS)
     p.add_argument("--resume", action="store_true", help="from the latest checkpoint in --out")
     p.add_argument("--cpu-smoke", action="store_true",
@@ -800,8 +957,8 @@ def main(argv=None) -> int:
     lora = lora_config(args)
     clock = PhaseClock(sync=device_sync())
     setup = {"env_server_workers": None if args.url else MAX_CONCURRENT_ENVS,
-             "reward_workers": REWARD_WORKERS, "cpus": available_cpus(),
-             "kernel_check": kernel_check}  # fmt: skip
+             "tool_workers": args.tool_workers, "reward_workers": REWARD_WORKERS,
+             "cpus": available_cpus(), "kernel_check": kernel_check}  # fmt: skip
     start = time.monotonic()
     with contextlib.ExitStack() as stack:
         url = args.url or stack.enter_context(run_env_server(args.data, "train", args.reward))
@@ -814,6 +971,7 @@ def main(argv=None) -> int:
             peft_config=lora,
             callbacks=[StepLog(args.out / "steps.jsonl", started, clock, setup)],
             phase_clock=clock,
+            tool_workers=args.tool_workers,
         )
         start_gpu_sampler(clock)  # once the model and vLLM hold the GPU (NVML starts CUDA)
         trainer.train(resume_from_checkpoint=resume_from(args))

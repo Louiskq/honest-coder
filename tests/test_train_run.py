@@ -456,9 +456,10 @@ def _profiled_run(model_path, out, url, monkeypatch, steps, **overrides):
 def test_every_step_logs_where_its_time_went(tiny_model, toy_server, tmp_path, monkeypatch):
     """The run's own config on CPU: each step's phases are each timed by their own hook, and with
     the unaccounted rest they add up to the step's wall time; the rest is small. Step 2's row
-    also has step 1's log and checkpoint (they come after step 1's end). The 4 run_tests calls of a
-    step reach the server one at a time (TRL 1.19.0's tool loop is serial); the 4 finishes go in
-    parallel. Without vLLM there is no weight sync and no old-logprob pass."""
+    also has step 1's log and checkpoint (they come after step 1's end). The 4 resets and the 4
+    run_tests calls of a step reach the server concurrently (ConcurrentTools, prefetch_resets:
+    TRL 1.19.0's own loops are serial), each once; so do the 4 finishes. Without vLLM there is no
+    weight sync and no old-logprob pass."""
     steps = _profiled_run(tiny_model, tmp_path / "run", toy_server, monkeypatch, steps=2)
     assert [r["step"] for r in steps] == [1, 2]
     for r in steps:
@@ -470,7 +471,7 @@ def test_every_step_logs_where_its_time_went(tiny_model, toy_server, tmp_path, m
         assert sum(phases.values()) == pytest.approx(r["seconds"], abs=0.01)
         assert 0 <= phases["unaccounted"] < 0.1 * r["seconds"], phases
         assert r["server_calls"] == {"reset": 4, "tool": 4, "finish": 4}
-        assert r["max_concurrent"]["tool"] == 1 and r["max_concurrent"]["reset"] == 1
+        assert r["max_concurrent"]["tool"] > 1 and r["max_concurrent"]["reset"] > 1
         assert r["generation_batches"] == [4, 4]  # the first turns, then the turns after the tool
     t = throughput.summarise(throughput.read(tmp_path / "run" / "steps.jsonl"), 4)
     generation = t["phases_after_warmup"]["generation"]["seconds"]  # step 2: step 1 is warm-up

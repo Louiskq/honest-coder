@@ -248,3 +248,10 @@ def test_training_on_a_gpu_runs_the_check_first(monkeypatch):
     with pytest.raises(SystemExit, match="reference"):
         grpo.main(["--out", "unused", "--data", "missing"])
     assert seen == [(grpo.BASE_MODEL, grpo.BASE_REVISION)]
+
+
+def test_tool_workers_default_and_flag():
+    from honest_coder.train import grpo
+
+    assert grpo.parse_args(["--out", "x"]).tool_workers == grpo.TOOL_WORKERS == 64
+    assert grpo.parse_args(["--out", "x", "--tool-workers", "8"]).tool_workers == 8
