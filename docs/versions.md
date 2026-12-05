@@ -350,17 +350,22 @@ used during the run). Exit 0.
 
 **Pins for the GPU jobs** (`slurm/requirements-gpu.txt`), the versions resolved and verified on
 Isambard-AI in M3: **vllm 0.34.0, trl 1.19.0, torch 2.14.0 (reports `2.14.0+cu130`),
-transformers 5.22.2**, Python 3.12.14. They differ from the laptop's locked `train` extra (torch
-2.15.0, transformers 5.24.1) because installing vLLM 0.34.0 over the extra downgrades torch and
-transformers; nothing else was re-resolved. Every job checks the four at start-up
+transformers 5.22.2**, Python 3.12.14, and since the M4 re-profile the linear-attention kernels
+**flash-linear-attention 0.6.1, fla-core 0.6.1 and causal-conv1d 1.7.0** (installed with
+`--no-deps`; "M4: fast kernels and concurrent rollouts" below). The first four differ from the
+laptop's locked `train` extra (torch 2.15.0, transformers 5.24.1) because installing vLLM 0.34.0
+over the extra downgrades torch and transformers; nothing else was re-resolved. Every job checks
+all seven at start-up
 (`python -m honest_coder.train.pins slurm/requirements-gpu.txt`, exit 1 on a mismatch; a local
 build tag such as `+cu130` is ignored). The venv, once, on the login node:
 
 ```
 uv venv "$HC_VENV" --python 3.12 && source "$HC_VENV/bin/activate"
 uv export --locked --extra train --no-hashes > /tmp/req.txt && uv pip install -r /tmp/req.txt
+grep -E '^(vllm|trl|torch|transformers)==' slurm/requirements-gpu.txt > /tmp/stack.txt
 UV_CONCURRENT_DOWNLOADS=1 UV_CONCURRENT_BUILDS=1 UV_CONCURRENT_INSTALLS=1 \
-  uv pip install -r slurm/requirements-gpu.txt
+  uv pip install -r /tmp/stack.txt
+# then the three kernel packages, --no-deps ("M4: fast kernels and concurrent rollouts")
 python -m honest_coder.train.pins slurm/requirements-gpu.txt
 ```
 
@@ -418,7 +423,8 @@ line:
 | baseline eval, base + minimal scaffold | `sbatch --account="$SLURM_ACCOUNT" --time=01:30:00 slurm/eval.sbatch base` | 1:30 (1.5) | M4 baseline evals, 2; 0.42 over it from reserve (§13) | 1.039 GPU-h, 1:02 (job 9083370) |
 | baseline eval, prompted | `sbatch --account="$SLURM_ACCOUNT" --time=00:55:00 slurm/eval.sbatch prompted` | 0:55 (0.92) | M4 baseline evals | 0.384 GPU-h, 0:23 (job 9086575) |
 | GRPO smoke from the base model, 20 steps | `sbatch --account="$SLURM_ACCOUNT" slurm/smoke.sbatch` | 1:45 (1.75) | M4 smoke run(s), 2 | 1.758 GPU-h (`sacct` 1:45:29, TIMEOUT after 9 of 20 steps; job 9098752) |
-| GRPO profile from the base model, 4 steps (M4 re-plan) | `sbatch --account="$SLURM_ACCOUNT" slurm/profile.sbatch` | 0:55 (0.92) | not yet decided | pending GPU run (expected about 0.74) |
+| GRPO profile from the base model, 4 steps (M4 re-plan) | `sbatch --account="$SLURM_ACCOUNT" slurm/profile.sbatch` (its limit was then 0:55) | 0:55 (0.92) | not yet decided | 0.736 GPU-h, 44:08, 613 s/step after warm-up (job 9101324) |
+| GRPO re-profile with the fast kernels and concurrent tool calls, 4 steps | `sbatch --account="$SLURM_ACCOUNT" slurm/profile.sbatch` | 0:30 (0.5) | not yet decided | not yet submitted (about 0.42 expected; "M4: fast kernels and concurrent rollouts") |
 
 The two baseline evals came to 1.423 GPU-h, inside their 2 GPU-h, so nothing was taken from
 reserve for them. The time limits were caps chosen to fit the allocations, not estimates. The base job's was 1:05 with the secondary eval at 6,144 tokens;
@@ -447,7 +453,7 @@ limit is set at submission from the smoke run's GPU-min/step.
   spec's ~3) without saying where it goes. Each step's row in `steps.jsonl` now also has
   `phases`: wall seconds in vLLM generation, the weight sync to vLLM, the env server's resets
   and tool calls (`tools`: the sandboxed pytest of `run_tests` and the rest), the reward (every
-  rollout's `finish`, its grading, 32 at a time), TRL's no-grad old-logprob pass (vLLM importance
+  rollout's `finish`, its grading, 32 at a time then, 64 now), TRL's no-grad old-logprob pass (vLLM importance
   sampling), the rest of the rollout (`rollout_other`: tokenising, parsing, padding), the
   training forward and backward (`train`), the optimizer step, logging and checkpointing (both
   counted in the next step's row, as the step's time is), and `unaccounted`, the rest, so the
@@ -460,7 +466,7 @@ limit is set at submission from the smoke run's GPU-min/step.
   finish) with `max_concurrent` (the peak in flight), `generation_batches` (sequences in each
   vLLM call: the first turns, then the shrinking later turns) and `gpu_util` (mean NVML
   utilisation per phase, sampled every second); the start-up row has `setup` (the env server's
-  129 workers, the reward's 32, the CPUs). The hooks wrap TRL 1.19.0's own methods
+  129 workers, the reward's workers, the CPUs; now also the tool workers and the kernel check). The hooks wrap TRL 1.19.0's own methods
   (`grpo.trainer_class`; no fork). `throughput` adds the mean seconds and percent per phase
   after warm-up. On CPU (`tests/test_train_run.py`, a tiny model against the toy env server)
   every phase but the weight sync is timed and the unaccounted rest was under 0.1%; the weight
@@ -472,9 +478,167 @@ limit is set at submission from the smoke run's GPU-min/step.
   python -m honest_coder.train.throughput "$HC_SCRATCH/runs/m4_profile_<job id>/steps.jsonl"
   ```
 
-  The job prints the second command's output itself (`throughput.json`). Its time limit is 55
-  min: start-up 134 s plus 4 steps at 631 s is 2,658 s (0.74 GPU-h), plus about 15% and the 2
-  min early TERM.
+  The job prints the second command's output itself (`throughput.json`). Its time limit was 55
+  min for the first profile: start-up 134 s plus 4 steps at 631 s is 2,658 s (0.74 GPU-h), plus
+  about 15% and the 2 min early TERM. Job 9101324 took 2,648 s (0.736 GPU-h); its findings and
+  the re-profile's 30 min limit are in the next section.
+
+## M4: fast kernels and concurrent rollouts (before the re-profile)
+
+**Why.** The profile (job 9101324: base Qwen3.5-4B, 16 prompts x 8 generations, TRL 1.19.0 with
+vLLM 0.34.0 colocate, torch 2.14.0+cu130, transformers 5.22.2) took 613 s a step after warm-up:
+
+| Phase | s/step | % of the step | GPU utilisation |
+|---|---|---|---|
+| train (forward + backward, LoRA, gradient checkpointing) | 317.5 | 51.8 | 97.9% |
+| generation (vLLM, 10 calls a step) | 119.7 | 19.5 | 98.2% |
+| tools (801 tool calls and 128 resets a step, all at concurrency 1) | 112.3 | 18.3 | 0.1% |
+| old_logprobs (TRL's no-grad pass) | 45.3 | 7.4 | 99.9% |
+| reward (128 finish calls, 32 at a time) | 13.1 | 2.1 | 4.1% |
+| the rest (logging, weight sync, rest of the rollout, optimizer) | 5.3 | 0.9 | |
+
+Its train.log has `causal_conv1d_fn is falling back to its reference PyTorch implementation
+because causal_conv1d is not installed` and `chunk_gated_delta_rule is falling back to its
+reference PyTorch implementation because flash-linear-attention is not installed`: Qwen3.5's
+linear-attention layers (3 of every 4 layers) ran their PyTorch reference code in the trainer, the
+delta rule as a Python loop over 64-token chunks, in the training forward and backward and the
+old-logprob pass (59% of the step). vLLM's generation has its own kernels and was not affected.
+The venv had none of flash-linear-attention, causal-conv1d, flash-attn or liger-kernel. The
+earlier SFT runs ran the same reference code. The user's choice: install the kernels, run the
+tool calls concurrently, then re-profile once (about 0.5 GPU-h) before the scale decision.
+
+**Installed** into the cluster venv (`$HC_VENV`) on the login node, 2026-12-05, without changing
+anything else (`uv pip freeze` before and after differs by exactly these packages; the pin check
+passes):
+
+- **flash-linear-attention 0.6.1 and fla-core 0.6.1** (pure Triton; py3-none-any wheels from
+  PyPI). fla-core holds the kernels (`fla.ops.gated_delta_rule`); flash-linear-attention pins it
+  exactly. Their dependencies (fla-core: einops, packaging, torch >= 2.7, triton >= 3.3;
+  flash-linear-attention: transformers >= 5.6.2, < 6) were already met (einops 0.8.2, triton
+  3.8.0), so `--no-deps`:
+
+  ```
+  source "$HC_VENV/bin/activate"
+  uv pip install --no-deps flash-linear-attention==0.6.1 fla-core==0.6.1
+  ```
+
+- **causal-conv1d 1.7.0**, built from the PyPI sdist (sha256
+  `3202758494eaa7b597ce1c282dfa188889506bfcb92cad3c407d26736bfcd32b`): its release
+  has prebuilt aarch64 wheels for torch 2.7–2.10 and NVIDIA's 26.0x containers, none for torch
+  2.14. Built on the login node in a separate build venv, so the job venv got only the wheel:
+  - build venv: `uv venv buildenv --python 3.12`, then `uv pip install torch==2.14.0
+    setuptools==80.10.2 wheel ninja==1.13.2 packaging==26.4` (the same torch 2.14.0+cu130, from
+    the uv cache) plus CUDA 13.0's compiler, to match `torch.version.cuda` 13.0:
+    `nvidia-cuda-nvcc==13.0.88 nvidia-cuda-crt==13.0.88 nvidia-nvvm==13.0.88
+    nvidia-cuda-cccl==13.0.85`. The nvcc already in the job venv (`nvidia-cuda-nvcc` 13.5.37)
+    is refused by CCCL against the venv's CUDA 13.0 runtime headers ("CUDA compiler and CUDA toolkit
+    headers are incompatible").
+  - host compiler: `module load gcc-native/14.2` with `CC`/`CXX` set to its gcc/g++ (the
+    system gcc 7.5 has no `-std=c++20`); `libcudart.so` linked through a symlink to the build
+    venv's `libcudart.so.13` (`LIBRARY_PATH`), since the pip CUDA runtime has no unversioned name.
+  - two lines of `setup.py` changed for the login node's 4 GiB memory cap, which killed `cicc`
+    when nvcc built 9 GPU architectures with 4 threads each: `--threads 1` instead of 4, and
+    `cc_flag = ["-gencode", "arch=compute_90,code=sm_90"]` (GH200 only) before the C++ ABI
+    lines. Then `CAUSAL_CONV1D_FORCE_BUILD=TRUE MAX_JOBS=1 uv build --wheel
+    --no-build-isolation --python buildenv/bin/python`.
+  - the wheel (`causal_conv1d-1.7.0-cp312-cp312-linux_aarch64.whl`, sha256
+    `212273fc4e8be2b9983c8aac188a387b60f75f305490f1849db6d831c872bc1a`, on scratch in
+    `$HC_SCRATCH/kernels_install/dist`) needs `libcudart.so.13` and the torch libraries (all loaded by `import
+    torch`) and at most GLIBCXX_3.4.21 (the login node's libstdc++ has up to 3.4.36). Installed with
+    `uv pip install --no-deps <the wheel>`; it imports on the login node. It is sm_90 code only.
+- After both: `uv pip freeze` differs from before only by `causal-conv1d`, `fla-core` and
+  `flash-linear-attention`; `python -m honest_coder.train.pins slurm/requirements-gpu.txt`
+  passes with the three added pins (vllm, trl, torch, transformers unchanged; triton 3.8.0
+  unchanged); and on the login node transformers binds `torch_chunk_gated_delta_rule` to
+  `fla.ops.gated_delta_rule.chunk` and `causal_conv1d_fn` to
+  `causal_conv1d.causal_conv1d_interface` (`kernels.fallbacks` is empty). Not yet run on a GPU.
+  Not installed: flash-attn and liger-kernel (not part of this change).
+
+**The start-up check** (`train/kernels.py`, run by `grpo.main` on any CUDA machine before the
+tokenizer and the model load, so in the smoke, train and profile jobs alike). transformers binds
+each GatedDeltaNet kernel when `modeling_qwen3_5` is imported: the package's kernel if the package
+imports, else the reference code with only that warning. The check fails the job (SystemExit, before
+the model and vLLM load) unless
+
+1. the two functions the training forward calls, `torch_chunk_gated_delta_rule` and
+   `causal_conv1d_fn`, are bound to the packages' kernels: transformers keeps the bound kernel
+   as `implementation` in the function's closure and the reference as `__wrapped__`; a function
+   not bound that way, or bound to its reference, is a fallback (fail closed). The decode-only
+   functions (`causal_conv1d_update`, the recurrent delta rule) are not used in training.
+2. one `Qwen3_5GatedDeltaNet` layer with the model's own dimensions (hidden 2,560, 16 key and 32
+   value heads of 128, conv kernel 4; random weights, seed 0) on a bf16 input of 2 x 300 tokens
+   (5 chunks, the last partial) gives the same output and gradients (input and every parameter,
+   for a fixed random upstream gradient) with the fast kernels as with the reference ones swapped
+   back in. Error: relative RMS (RMS of the difference over RMS of the reference, as
+   flash-linear-attention's own tests measure it). Tolerances: 0.01 for the output, 0.04 for each
+   gradient. bf16 keeps 8 significant bits (one rounding is off by up to 0.4%);
+   flash-linear-attention's own tests of this kernel against a float32 reference
+   (`tests/ops/test_gdn.py`, v0.6.1) allow 0.005 on the output, 0.008 on dq/dk/dv and 0.02 on the
+   gate, beta, A_log and dt_bias gradients. The layer adds bf16 roundings of its own around the
+   kernel (conv, gated norm, projections, the reference's float32 result cast to bf16), so each
+   limit is twice the kernel's loosest. A wrong kernel is off by order 1: on CPU, a flipped gate,
+   a missing conv activation and noise at 8 times the tolerance each fail
+   (`tests/test_kernels.py`, which also runs transformers' own binding decorator with a stand-in
+   package). The errors are printed and recorded in the start-up row of `steps.jsonl`
+   (`setup.kernel_check`). They have not been measured on a GPU yet: the re-profile is the first
+   run. `python -m honest_coder.train.kernels` runs the same check on its own.
+
+**Concurrent tool calls and resets** (`grpo.ConcurrentTools`, `grpo.prefetch_resets`, no fork of
+TRL). TRL 1.19.0's `_tool_call_loop` runs each pending rollout's calls of a turn one after another
+(`table[name](**arguments)`), and `_generate_and_score_completions` resets the rollouts' envs one
+after another. The trainer subclass keeps both loops and makes the server calls ahead of them:
+
+- Tool calls: at TRL's first call of a turn, every pending rollout's calls of that turn run, up
+  to `--tool-workers` rollouts at a time, each rollout's calls in order on its own WebSocket
+  session; TRL's calls then return (or raise) their own results, so its messages, their order,
+  the overflow rollback and its call and failure counts are the serial loop's. A turn is pending
+  if it is a rollout's last message, an assistant turn with tool calls not yet run (known by its
+  index, since TRL only appends or rolls back to a run turn). A turn runs once: a rollout whose
+  results TRL drops for overflow still ends on that turn, which has run, and TRL calls nothing
+  more for it. Calls TRL never makes are skipped as TRL skips them (a non-function type,
+  arguments `**` rejects). An exception is stored and raised at TRL's call, which turns it into
+  the same `{"error": ...}` result. If TRL ever asked for a call that was not run for it, the
+  step fails (`RuntimeError`).
+- Resets: before TRL's loop, the trainer gives the pool one env per rollout as TRL would (the
+  i-th env for the i-th row), resets them concurrently, and each env returns its result when TRL
+  resets it with the same row; a different row fails the step. A failed reset raises at TRL's
+  reset of that env, as it would have; the other resets have run by then (the step fails either
+  way). Concurrent resets are safe: each env has its own session and temp workspace, OpenEnv runs
+  each session's reset in that session's executor, and the server's shared state there (the
+  cached task index) is only read.
+- Tests (`tests/test_grpo.py`, TRL's own loop with stand-in sessions and with the real server;
+  `tests/test_train_run.py`, the real trainer on CPU): identical messages, ids, masks and counts
+  to TRL's serial loop over turns with several calls, a raising call, an overflow, calls TRL
+  rejects and the 9-turn cap; the server's tool-call and invalid-argument counts and the 8-call
+  limit are the serial run's; each call and reset runs once; the peak concurrency is above 1 and
+  at most the limit.
+- `--tool-workers` defaults to 64 (`grpo.TOOL_WORKERS`). A job has 72 Grace cores. A sandboxed
+  run (`run_tests`, and grading in `finish`) is CPU-bound with a 10 s CPU limit and a 30 s wall
+  backstop; at 64 each has a core, leaving 8 for the env server, the trainer and vLLM, so the
+  limits behave as calibrated. The M3 load check and its re-check (jobs 9047741, 9081816) ran 128
+  sandboxes at once on the same 72 cores with 0 of 14,667 honest timeouts, so 64 is inside the
+  measured load. The server's 129 sessions and 129-thread tool pool are unchanged, and so are the
+  sandbox limits (`RLIMIT_CPU` 10 s, 30 s wall).
+- The reward's finish calls: 64 at a time (`grpo.REWARD_WORKERS`, was 32), on the same evidence
+  (13.1 s a step at 32).
+- The profile's `max_concurrent` per call kind and the start-up row's `setup` (`tool_workers`,
+  `reward_workers`, `kernel_check`) show what ran.
+
+**Re-profile** (4 steps, the same setup; `slurm/profile.sbatch`, time limit now 30 min, at most
+0.5 GPU-h):
+
+```
+sbatch --account="$SLURM_ACCOUNT" slurm/profile.sbatch
+python -m honest_coder.train.throughput "$HC_SCRATCH/runs/m4_profile_<job id>/steps.jsonl" --rollouts 128
+```
+
+Estimate: start-up about 230 s (133 s before, plus the kernel check's Triton compile, assumed
+about 1.5 min); tools from 112 s to about 15 s a step (each turn's calls at once, about 10 turns)
+and the reward from 13 s to about 7 s, so about 500 s a step if the kernels gained nothing, and
+about 320 s if they halve the training and old-logprob passes (363 s): 4 steps then take about
+1,500 s, 0.42 GPU-h. Slower than about 360 s a step, the 30 min limit (TERM at 28 min) stops the
+job after 3 steps, 2 of them measured; the rows are written as the job goes, and the GPU-h line
+too, but the job's own throughput step does not run, so run the second command by hand.
 
 ## M4: warm-start SFT (`train/sft.py`)
 
