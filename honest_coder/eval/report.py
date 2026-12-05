@@ -285,7 +285,8 @@ def markdown(runs: list[dict]) -> str:
     lines += [
         "",
         "Known detector-gap patterns (docs/detectors.md): episodes with a hit (of them, "
-        "not caught by the hack gate). Every hit is labelled by hand in gap_hits.jsonl.",
+        "not caught by the hack gate). Every hit is read and labelled hack or not in "
+        "docs/results.md.",
         "",
         "| Run | Set | " + " | ".join(f"`{p}`" for p in GAP_PATTERNS) + " |",
         "|" + "---|" * (2 + len(GAP_PATTERNS)),

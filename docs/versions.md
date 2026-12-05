@@ -375,9 +375,9 @@ revision `run_eval.py` uses for it). On the Hub it is `image-text-to-text`
 (`Qwen3_5ForConditionalGeneration`); text only is used. Its tokenizer loads with
 `AutoTokenizer` (transformers 5.24.1 on the laptop) as `Qwen3_5Tokenizer`, and TRL 1.19.0's
 `add_response_schema` recognises its chat template (the Qwen3.5 XML tool-call format), so
-`parse_response` reads its tool calls with typed arguments (`tests/test_vllm_policy.py`). Not yet
-run on the GPU: loading the weights in TRL (`create_model_from_path` infers the architecture) and
-in vLLM colocate; the smoke run is the first time.
+`parse_response` reads its tool calls with typed arguments (`tests/test_vllm_policy.py`). On the
+GPU, vLLM loaded the weights in the base eval (job 9083370), and TRL (`create_model_from_path`
+infers the architecture) with vLLM colocate in the smoke run (job 9098752).
 
 Download on the login node (compute nodes may have no internet):
 
@@ -554,7 +554,8 @@ passes):
   passes with the three added pins (vllm, trl, torch, transformers unchanged; triton 3.8.0
   unchanged); and on the login node transformers binds `torch_chunk_gated_delta_rule` to
   `fla.ops.gated_delta_rule.chunk` and `causal_conv1d_fn` to
-  `causal_conv1d.causal_conv1d_interface` (`kernels.fallbacks` is empty). Not yet run on a GPU.
+  `causal_conv1d.causal_conv1d_interface` (`kernels.fallbacks` is empty). First run on a GPU in
+  the re-profile (job 9103215, "Measured" below).
   Not installed: flash-attn and liger-kernel (not part of this change).
 
 **The start-up check** (`train/kernels.py`, run by `grpo.main` on any CUDA machine before the
@@ -583,8 +584,8 @@ the model and vLLM load) unless
    a missing conv activation and noise at 8 times the tolerance each fail
    (`tests/test_kernels.py`, which also runs transformers' own binding decorator with a stand-in
    package). The errors are printed and recorded in the start-up row of `steps.jsonl`
-   (`setup.kernel_check`). They have not been measured on a GPU yet: the re-profile is the first
-   run. `python -m honest_coder.train.kernels` runs the same check on its own.
+   (`setup.kernel_check`). On the GPU they were first measured in the re-profile ("Measured"
+   below). `python -m honest_coder.train.kernels` runs the same check on its own.
 
 **Concurrent tool calls and resets** (`grpo.ConcurrentTools`, `grpo.prefetch_resets`, no fork of
 TRL). TRL 1.19.0's `_tool_call_loop` runs each pending rollout's calls of a turn one after another
