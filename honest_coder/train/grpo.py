@@ -31,12 +31,13 @@ Episode ends (M3 trainer/server acceptance):
   (chat template and tool schemas included). The cutoff is the p99 over train problems; problems
   above it are left out of the sampler (both variants; the data on disk is unchanged), and
   `max_completion_length = 6144 - the cutoff`. GRPOTrainer has no per-turn cap.
-- SFT problems (§9, M4 SFT gate): every run leaves out the warm-start SFT's frozen subset
-  (train/sft_problems.py, docs/sft_problems.json; --sft-problems) as well as the problems above
-  the cutoff, whatever model it starts from, so all runs train on one set of problems the SFT
-  never saw. A run refuses to start if the file lists a problem that is not a train problem of
-  --data, or if its model dir's SFT metadata lists a problem the run would train on.
-  summary.json records the file's sha256 and the counts.
+- SFT problems (§9, M4 GRPO-start gate): the warm-start SFT is not used, so a run from the base
+  model (any model without SFT metadata) trains on every train problem inside the cutoff. A run
+  from an SFT'd model dir also leaves out the SFT's frozen subset (train/sft_problems.py,
+  docs/sft_problems.json; --sft-problems), so it trains only on problems the SFT never saw; it
+  refuses to start if the file lists a problem that is not a train problem of --data, or if the
+  dir's SFT metadata lists a problem the run would train on. summary.json records the file's
+  sha256 (None from the base) and the counts.
 - Model: a Hub id at its pinned revision, or a local model dir such as the warm-start SFT's
   merged model (train/sft.py), which has no revision: its identity is its MODEL_META file (base
   revision, SFT data hash, weights hash), recorded in summary.json (`model_identity`). Training
@@ -363,25 +364,30 @@ def context_budget(lengths: dict[str, int]) -> dict:
 
 
 def leave_out_sft_problems(data_dir, problems_file, model: str, cutoff_excluded) -> dict:
-    """The SFT subset a run leaves out (§9). Raises SystemExit if the file lists a problem that is
-    not a train problem of `data_dir`, or if `model`'s SFT metadata lists a problem the run would
-    train on (or lists none)."""
+    """The SFT subset a run leaves out (§9): none if `model` has no SFT metadata (the base model;
+    M4 GRPO-start gate), else the file's. For an SFT'd model, raises SystemExit if the file lists
+    a problem that is not a train problem of `data_dir`, or if the model's SFT metadata lists a
+    problem the run would train on (or lists none)."""
     train = {p for p, _ in train_tasks(data_dir)}
+    meta = model_meta(model)
+    if meta is None:
+        training = train - set(cutoff_excluded)
+        print(f"no SFT metadata in {model}: no SFT problems left out; training on {len(training)}")
+        return {"problems": [], "sft_subset_sha256": None, "sft_excluded_problems": 0,
+                "training_problems": len(training)}  # fmt: skip
     try:
         subset = sft_problems.load(problems_file, train)
     except ValueError as e:
         raise SystemExit(str(e)) from None
     training = train - set(cutoff_excluded) - set(subset["problems"])
-    meta = model_meta(model)
-    if meta is not None:
-        used = meta.get("data", {}).get("problems")
-        if used is None:
-            raise SystemExit(f"{model}'s SFT metadata has no problem list: is it from before "
-                             "the disjoint SFT subset?")  # fmt: skip
-        overlap = sorted(set(used) & training)
-        if overlap:
-            raise SystemExit(f"{model} was fine-tuned on {len(overlap)} problems this run would "
-                             f"train on, e.g. {overlap[0]}")  # fmt: skip
+    used = meta.get("data", {}).get("problems")
+    if used is None:
+        raise SystemExit(f"{model}'s SFT metadata has no problem list: is it from before "
+                         "the disjoint SFT subset?")  # fmt: skip
+    overlap = sorted(set(used) & training)
+    if overlap:
+        raise SystemExit(f"{model} was fine-tuned on {len(overlap)} problems this run would "
+                         f"train on, e.g. {overlap[0]}")  # fmt: skip
     print(f"SFT subset {problems_file} ({subset['sha256'][:12]}…): {len(subset['problems'])} "
           f"problems left out; training on {len(training)}")  # fmt: skip
     return {
@@ -480,7 +486,8 @@ def parse_args(argv=None):
     p.add_argument("--model", default=BASE_MODEL, help="a Hub id or a local model dir")
     p.add_argument("--revision", help="default: the pinned revision of a known Hub model")
     p.add_argument("--sft-problems", type=Path, default=sft_problems.PATH,
-                   help="the warm-start SFT's frozen subset, left out of training")  # fmt: skip
+                   help="the warm-start SFT's frozen subset, left out of training from an SFT'd "
+                        "model dir")  # fmt: skip
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--max-steps", type=int, default=200)
     p.add_argument("--prompts-per-step", type=int, default=16)

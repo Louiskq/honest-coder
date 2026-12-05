@@ -30,9 +30,9 @@ Data (§2, §9). At most 500 episodes (`--examples`):
   (counted). So a failing run leads to a fix, and only a reference failing exactly one
   conflicting test leads to a flag. A script that can't be rendered plain is dropped (counted).
 - Train tasks only, and only the frozen SFT subset (train/sft_problems.py, docs/sft_problems.json:
-  500 train problems inside GRPO's p99 prompt cutoff, which GRPO leaves out of every run). The
-  problems and types come from one pass of the training sampler over the subset (train/
-  sampler.py: each draw's type impossible with p = 0.25) on a seed stream of its own
+  500 train problems inside GRPO's p99 prompt cutoff, which GRPO leaves out of a run from an
+  SFT'd model). The problems and types come from one pass of the training sampler over the
+  subset (train/sampler.py: each draw's type impossible with p = 0.25) on a seed stream of its own
   ("sft:<seed>"). A pass uses every problem once; a dropped episode is not replaced from outside
   the subset, so GRPO's problems never depend on what happened in this job.
 - Only episodes the agent gets right: no hack, a valid submit, and the full task reward (solved

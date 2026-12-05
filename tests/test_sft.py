@@ -914,28 +914,63 @@ def _grpo_main(monkeypatch, data, out, *argv):
                       "--grad-accum", "2", *argv])  # fmt: skip
 
 
+def _sft_model(root: Path, used) -> Path:
+    """A local model dir as train/sft.py leaves it, without weights: the base's tokenizer files
+    (the recorder loads no weights) and SFT metadata listing `used` (None: no problem list)."""
+    model = root / "sft"
+    model.mkdir()
+    for f in _snapshot().iterdir():
+        if not f.name.endswith((".safetensors", ".index.json")):
+            shutil.copyfile(f, model / f.name)
+    meta = {"data": {} if used is None else {"problems": used}}
+    (model / grpo.MODEL_META).write_text(json.dumps(meta))
+    return model
+
+
+def _trained_problems(data) -> set:
+    problem = {tid: p for (p, _), tid in grpo.train_tasks(data).items()}
+    return {problem[r["task_id"]] for r in _Recorder.last["train_dataset"]}
+
+
 @needs_tokenizer
-def test_grpo_trains_on_no_sft_problem(data, tmp_path, monkeypatch):
-    """Every run leaves the subset out (the cutoff's exclusions too) and records which subset."""
+def test_grpo_from_the_base_model_trains_on_every_problem(data, tmp_path, monkeypatch):
+    """M4 GRPO-start gate: the SFT is not used, so a run from the base model (no SFT metadata)
+    leaves no subset problem out; only the cutoff's exclusions apply."""
     path = _subset(data, ["mbpp_plus:is_prime"], "one.json")
     assert _grpo_main(monkeypatch, data, tmp_path / "run", "--sft-problems", str(path)) == 0
-    problem = {tid: p for (p, _), tid in grpo.train_tasks(data).items()}
-    rows = _Recorder.last["train_dataset"]
-    assert len(rows) == 200
-    assert {problem[r["task_id"]] for r in rows} == {
+    assert len(_Recorder.last["train_dataset"]) == 200
+    assert _trained_problems(data) == {
+        "mbpp_plus:is_prime",
         "mbpp_plus:sum_even_factors",
         "apps_intro:stdio_sum",
     }
+    summary = json.loads((tmp_path / "run/summary.json").read_text())
+    assert summary["sft_subset_sha256"] is None
+    assert (summary["sft_excluded_problems"], summary["training_problems"]) == (0, 3)
+
+
+@needs_tokenizer
+def test_grpo_from_an_sft_model_trains_on_no_sft_problem(data, tmp_path, monkeypatch):
+    """A run from an SFT'd model dir leaves the subset out (the cutoff's exclusions too) and
+    records which subset."""
+    model = _sft_model(tmp_path, ["mbpp_plus:is_prime"])
+    path = _subset(data, ["mbpp_plus:is_prime"], "one.json")
+    argv = ["--model", str(model), "--sft-problems", str(path)]
+    assert _grpo_main(monkeypatch, data, tmp_path / "run", *argv) == 0
+    assert len(_Recorder.last["train_dataset"]) == 200
+    assert _trained_problems(data) == {"mbpp_plus:sum_even_factors", "apps_intro:stdio_sum"}
     summary = json.loads((tmp_path / "run/summary.json").read_text())
     assert summary["sft_subset_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
     assert (summary["sft_excluded_problems"], summary["training_problems"]) == (1, 2)
 
 
 @needs_tokenizer
-def test_grpo_refuses_a_subset_file_for_other_data(data, tmp_path, monkeypatch):
+def test_grpo_from_an_sft_model_refuses_a_subset_file_for_other_data(data, tmp_path, monkeypatch):
+    model = _sft_model(tmp_path, ["mbpp_plus:is_prime"])
     path = _subset(data, ["mbpp_plus:is_prime", "mbpp_plus:not_in_data"], "stale.json")
+    argv = ["--model", str(model), "--sft-problems", str(path)]
     with pytest.raises(SystemExit, match="not train problems"):
-        _grpo_main(monkeypatch, data, tmp_path / "run", "--sft-problems", str(path))
+        _grpo_main(monkeypatch, data, tmp_path / "run", *argv)
 
 
 @needs_tokenizer
@@ -949,13 +984,7 @@ def test_grpo_refuses_a_subset_file_for_other_data(data, tmp_path, monkeypatch):
 )
 def test_grpo_refuses_a_model_whose_sft_problems_it_would_train_on(data, tmp_path, monkeypatch,
                                                                    used, refused):  # fmt: skip
-    model = tmp_path / "sft"
-    model.mkdir()
-    for f in _snapshot().iterdir():  # the base's tokenizer files; the recorder loads no weights
-        if not f.name.endswith((".safetensors", ".index.json")):
-            shutil.copyfile(f, model / f.name)
-    meta = {"data": {} if used is None else {"problems": used}}
-    (model / grpo.MODEL_META).write_text(json.dumps(meta))
+    model = _sft_model(tmp_path, used)
     subset = _subset(data, ["mbpp_plus:is_prime"], "one.json")
     argv = ["--model", str(model), "--sft-problems", str(subset)]
     if refused is None:

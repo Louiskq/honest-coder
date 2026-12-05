@@ -1,7 +1,8 @@
 """The warm-start SFT's problems (§9, M4 SFT gates): a fixed subset of 500 train problems, frozen
 in docs/sft_problems.json. The SFT (train/sft.py) draws its episodes from these only; GRPO
-(train/grpo.py) leaves them out of every run, so training solve rates are on problems the SFT
-never saw (GRPO keeps the other ~450).
+(train/grpo.py) leaves them out of a run that starts from an SFT'd model, so its solve rates are
+on problems the SFT never saw (it keeps the other ~450). A run from the base model trains on all
+of them (M4 GRPO-start gate: the SFT is not used).
 
     # once, on the frozen dataset (CPU; the pinned Qwen3.5-4B tokenizer gives the prompt cutoff)
     uv run --extra train python -m honest_coder.train.sft_problems --data data
