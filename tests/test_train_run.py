@@ -267,7 +267,9 @@ def test_throughput_breaks_the_step_down_by_phase_after_warmup():
 
 def test_gpu_pins_are_the_versions_verified_on_the_cluster():
     assert pins.read(ROOT / "slurm" / "requirements-gpu.txt") == {
-        "vllm": "0.34.0", "trl": "1.19.0", "torch": "2.14.0", "transformers": "5.22.2"
+        "vllm": "0.34.0", "trl": "1.19.0", "torch": "2.14.0", "transformers": "5.22.2",
+        # the linear-attention kernels (M4 re-profile; train/kernels.py checks they are used)
+        "flash-linear-attention": "0.6.1", "fla-core": "0.6.1", "causal-conv1d": "1.7.0",
     }  # fmt: skip
 
 

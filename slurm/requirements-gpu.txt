@@ -5,3 +5,9 @@ vllm==0.34.0
 trl==1.19.0
 torch==2.14.0
 transformers==5.22.2
+# Qwen3.5's linear-attention kernels for the trainer, installed with --no-deps over the stack above
+# (docs/versions.md "M4: fast kernels and concurrent rollouts"); train/kernels.py checks at start-up
+# that transformers uses them. causal-conv1d has no wheel for torch 2.14: built on the login node.
+flash-linear-attention==0.6.1
+fla-core==0.6.1
+causal-conv1d==1.7.0

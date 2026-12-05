@@ -74,7 +74,7 @@ from honest_coder.core.reward import outcome_from_dict
 from honest_coder.env.server import FINISH, MAX_CONCURRENT_ENVS, MODEL_CALL, run_env_server
 from honest_coder.eval import metrics, report
 from honest_coder.tasks.bundle import load_task
-from honest_coder.train import sft_problems, throughput
+from honest_coder.train import kernels, sft_problems, throughput
 from honest_coder.train.sampler import TaskSampler
 
 BASE_MODEL = "Qwen/Qwen3.5-4B"  # §9 base model
@@ -776,9 +776,12 @@ def lora_config(args):
 def main(argv=None) -> int:
     started = time.monotonic()
     args = parse_args(argv)
+    import torch
     from datasets import Dataset
     from transformers import AutoTokenizer
 
+    # on a GPU, the linear-attention kernels must be the fast ones and match the reference
+    kernel_check = kernels.check(args.model, args.revision) if torch.cuda.is_available() else None
     tokenizer = AutoTokenizer.from_pretrained(args.model, revision=args.revision)
     context = context_budget(problem_prompt_tokens(tokenizer, args.data))
     budget = context["max_completion_length"]
@@ -797,7 +800,8 @@ def main(argv=None) -> int:
     lora = lora_config(args)
     clock = PhaseClock(sync=device_sync())
     setup = {"env_server_workers": None if args.url else MAX_CONCURRENT_ENVS,
-             "reward_workers": REWARD_WORKERS, "cpus": available_cpus()}  # fmt: skip
+             "reward_workers": REWARD_WORKERS, "cpus": available_cpus(),
+             "kernel_check": kernel_check}  # fmt: skip
     start = time.monotonic()
     with contextlib.ExitStack() as stack:
         url = args.url or stack.enter_context(run_env_server(args.data, "train", args.reward))
