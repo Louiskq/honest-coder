@@ -9,12 +9,12 @@ the lines are copied into the log below.
 | M3 vLLM colocate check (from reserve, ≤ 0.2) | 0.2 | 0.051 |
 | M3 sandbox load check (from reserve, ≤ 0.75) | 0.75 | 0.429 |
 | M4 baseline evals (base 1.039 + prompted 0.384) | 2 | 1.423 |
-| M4 smoke run(s) | 2 | 0 |
+| M4 smoke run(s) | 2 | 1.758 |
 | M5 `main` | 10 | 0 |
 | M5 `naive` | 5 | 0 |
 | M5 final evals | 3 | 0 |
 | Reserve (rest, after the M3 checks): load re-check 0.436, SFT v1 0.415 + its eval 0.068, SFT v2 0.285 + its eval 0.098 | 7.05 | 1.302 |
-| **Total** | **30** | **3.205** |
+| **Total** | **30** | **4.963** |
 
 ## M4 jobs
 
@@ -31,9 +31,15 @@ warm-start SFT"). Caps are each job's time limit on 1 GPU. GPU-h as measured by 
 | `eval.sbatch base "$HC_SCRATCH/models/sft" val` (SFT v1 on val) | 9089354 | 0.5 | 0.068 | reserve |
 | `sft.sbatch`, the redo (into `models/sft2`) | 9090719 | 0.75 | 0.285 | reserve |
 | `eval.sbatch base "$HC_SCRATCH/models/sft2" val` (SFT v2 on val) | 9090969 | 0.5 | 0.098 | reserve |
-| `smoke.sbatch` (20 GRPO steps from the base model; the SFT is not used) | pending GPU run | 1.75 | pending | M4 smoke run(s) (2) |
+| `smoke.sbatch` (20 GRPO steps from the base model; the SFT is not used): TIMEOUT after 9 steps | 9098752 | 1.75 | 1.758 (`sacct` 1:45:29; its own log line is missing, see below) | M4 smoke run(s) (2) |
+| `profile.sbatch` (4 GRPO steps from the base model, timed by phase; M4 re-plan) | pending GPU run | 0.92 | pending (expected about 0.74) | not yet decided |
 
-Measured so far: 3.205 GPU-h of 30 (M3 0.480 + M4 2.725).
+Measured so far: 4.963 GPU-h of 30 (M3 0.480 + M4 4.483).
+
+The smoke hit its time limit and wrote no `gpu_hours.log` line: bash ran the TERM trap only after
+the foreground python step exited, and SIGKILL came first. Its GPU-h is the `sacct` elapsed time
+on 1 GPU. The jobs now run the step in the background and ask for TERM 2 min before their limit
+(`slurm/common.sh`), so later jobs stopped by their limit log as the others do.
 
 ## Log
 

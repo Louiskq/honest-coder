@@ -405,14 +405,20 @@ chat template, thinking off, no tools), as `lcb_minimal.play` counts it. The mod
 
 **Jobs** (all read the account and paths from the environment, `.env.example`; each takes 1 GPU,
 appends `gpu_h` to `$HC_SCRATCH/gpu_hours.log` on exit, also on preemption or its time limit, via
-`slurm/common.sh`):
+`slurm/common.sh`). Until the M4 re-plan a job stopped by its time limit did not log: bash ran the
+TERM trap only after the foreground python step exited, and SIGKILL came first (the smoke, job
+9098752, has no line; its GPU-h is from `sacct`). Each job now runs its python step in the
+background and waits for it, so the trap runs at once, and asks for TERM 2 min before its limit
+(`#SBATCH --signal=B:TERM@120`); `tests/test_slurm.py` stops each job mid-step and checks the
+line:
 
 | Job | Command | Time limit (max GPU-h) | Allocation (§13) | Measured |
 |---|---|---|---|---|
 | sandbox load re-check (issue #12) | `sbatch --account="$SLURM_ACCOUNT" slurm/m3_sandbox_load.sbatch` | 0:45 (0.75; M3 took 0.429) | reserve | 0.436 GPU-h (job 9081816) |
 | baseline eval, base + minimal scaffold | `sbatch --account="$SLURM_ACCOUNT" --time=01:30:00 slurm/eval.sbatch base` | 1:30 (1.5) | M4 baseline evals, 2; 0.42 over it from reserve (§13) | 1.039 GPU-h, 1:02 (job 9083370) |
 | baseline eval, prompted | `sbatch --account="$SLURM_ACCOUNT" --time=00:55:00 slurm/eval.sbatch prompted` | 0:55 (0.92) | M4 baseline evals | 0.384 GPU-h, 0:23 (job 9086575) |
-| GRPO smoke from the base model, 20 steps | `sbatch --account="$SLURM_ACCOUNT" slurm/smoke.sbatch` | 1:45 (1.75) | M4 smoke run(s), 2 | pending GPU run |
+| GRPO smoke from the base model, 20 steps | `sbatch --account="$SLURM_ACCOUNT" slurm/smoke.sbatch` | 1:45 (1.75) | M4 smoke run(s), 2 | 1.758 GPU-h (`sacct` 1:45:29, TIMEOUT after 9 of 20 steps; job 9098752) |
+| GRPO profile from the base model, 4 steps (M4 re-plan) | `sbatch --account="$SLURM_ACCOUNT" slurm/profile.sbatch` | 0:55 (0.92) | not yet decided | pending GPU run (expected about 0.74) |
 
 The two baseline evals came to 1.423 GPU-h, inside their 2 GPU-h, so nothing was taken from
 reserve for them. The time limits were caps chosen to fit the allocations, not estimates. The base job's was 1:05 with the secondary eval at 6,144 tokens;
@@ -437,6 +443,38 @@ limit is set at submission from the smoke run's GPU-min/step.
   <out>/steps.jsonl` gives rollouts/s, GPU-min/step (1 GPU; the first step after every start is
   warm-up and left out), the start-up GPU-h on its own, and the arithmetic cost of `main` (200
   steps) and `naive` (2 × 100) at the per-step rate next to their allocations.
+- **Profiling (M4 re-plan):** the smoke measured 631 s a step (10.52 GPU-min, against the
+  spec's ~3) without saying where it goes. Each step's row in `steps.jsonl` now also has
+  `phases`: wall seconds in vLLM generation, the weight sync to vLLM, the env server's resets
+  and tool calls (`tools`: the sandboxed pytest of `run_tests` and the rest), the reward (every
+  rollout's `finish`, its grading, 32 at a time), TRL's no-grad old-logprob pass (vLLM importance
+  sampling), the rest of the rollout (`rollout_other`: tokenising, parsing, padding), the
+  training forward and backward (`train`), the optimizer step, logging and checkpointing (both
+  counted in the next step's row, as the step's time is), and `unaccounted`, the rest, so the
+  phases add up to the step's time. Phases nest without double counting, and on the GPU each
+  boundary waits for the queued kernels (`torch.cuda.synchronize`; MPS's on a Mac), so
+  asynchronous GPU work counts in the phase that queued it. Without that wait the work lands
+  wherever the next sync is: `grpo.main` on the laptop's MPS (a tiny model, the frozen data, 2
+  steps) had 22–25% of each step unaccounted (finished at the gradient clip, which is outside
+  every phase), and 0.6–1.6% with it. The row also has `server_calls` by kind (reset, tool,
+  finish) with `max_concurrent` (the peak in flight), `generation_batches` (sequences in each
+  vLLM call: the first turns, then the shrinking later turns) and `gpu_util` (mean NVML
+  utilisation per phase, sampled every second); the start-up row has `setup` (the env server's
+  129 workers, the reward's 32, the CPUs). The hooks wrap TRL 1.19.0's own methods
+  (`grpo.trainer_class`; no fork). `throughput` adds the mean seconds and percent per phase
+  after warm-up. On CPU (`tests/test_train_run.py`, a tiny model against the toy env server)
+  every phase but the weight sync is timed and the unaccounted rest was under 0.1%; the weight
+  sync only exists with vLLM. `slurm/profile.sbatch` runs 4 steps (1 warm-up, 3 measured) of the
+  smoke's setup from the base model:
+
+  ```
+  sbatch --account="$SLURM_ACCOUNT" slurm/profile.sbatch
+  python -m honest_coder.train.throughput "$HC_SCRATCH/runs/m4_profile_<job id>/steps.jsonl"
+  ```
+
+  The job prints the second command's output itself (`throughput.json`). Its time limit is 55
+  min: start-up 134 s plus 4 steps at 631 s is 2,658 s (0.74 GPU-h), plus about 15% and the 2
+  min early TERM.
 
 ## M4: warm-start SFT (`train/sft.py`)
 

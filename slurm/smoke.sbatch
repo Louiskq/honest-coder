@@ -11,8 +11,9 @@
 #   # runs/m4_smoke_<dir name>; an SFT'd dir's subset problems are left out of training
 #   sbatch --account="$SLURM_ACCOUNT" slurm/smoke.sbatch <model dir>
 #
-# Time limit 1 h 45 min, so at most 1.75 GPU-h per attempt. Not measured yet: ~3 GPU-min/step is
-# the spec's planning figure (§13), i.e. ~1 h for 20 steps plus start-up.
+# Time limit 1 h 45 min, so at most 1.75 GPU-h per attempt. Planned at the spec's ~3 GPU-min/step
+# (§13); job 9098752 measured 631 s/step (10.52 GPU-min) and 134 s start-up, and stopped after 9
+# steps. Where a step's time goes: slurm/profile.sbatch.
 #SBATCH --job-name=hc-smoke
 #SBATCH --partition=workq
 #SBATCH --gres=gpu:1
