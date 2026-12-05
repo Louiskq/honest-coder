@@ -3,15 +3,21 @@ GPU stack checked, nothing cluster-specific hard-coded (account, user, absolute 
 the environment, .env.example), and training jobs resume after a requeue. The commands a job runs
 are checked by running it with a stub common.sh and a `python` that only logs its arguments."""
 
+import contextlib
 import os
 import re
+import signal
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
 
-SLURM = Path(__file__).resolve().parents[1] / "slurm"
+ROOT = Path(__file__).resolve().parents[1]
+SLURM = ROOT / "slurm"
 JOBS = ("smoke.sbatch", "train.sbatch", "eval.sbatch", "sft.sbatch")
+ARGS = {"smoke.sbatch": (), "train.sbatch": ("main", "0", "200"), "eval.sbatch": ("base",),
+        "sft.sbatch": ()}  # fmt: skip
 
 
 def text(name):
@@ -27,6 +33,7 @@ def test_scripts_parse(name):
 def test_each_job_takes_one_gpu_with_a_time_limit_and_the_common_setup(name):
     t = text(name)
     assert "#SBATCH --gres=gpu:1\n" in t and re.search(r"#SBATCH --time=\d\d:\d\d:\d\d\n", t)
+    assert "#SBATCH --signal=B:TERM@120\n" in t  # the script hears of its time limit 2 min early
     assert 'source "$SLURM_SUBMIT_DIR/slurm/common.sh"' in t
     assert "set -euo pipefail" in t
 
@@ -41,7 +48,7 @@ def test_nothing_cluster_specific_is_hard_coded(name):
 def test_common_setup_logs_gpu_hours_and_checks_the_pins():
     t = text("common.sh")
     assert '"$HC_SCRATCH/gpu_hours.log"' in t and "trap log_gpu_hours EXIT" in t
-    assert "trap 'exit 143' TERM" in t  # preemption and time limit still log GPU-hours
+    assert "trap log_gpu_hours EXIT" in t  # preemption and time limit too: see the tests below
     assert "python -m honest_coder.train.pins slurm/requirements-gpu.txt" in t
     for var in ("HC_SCRATCH", "HF_HOME", "HC_DATA_DIR", "HC_VENV"):
         assert f'"${{{var}:?}}"' in t
@@ -75,6 +82,68 @@ def run_job(tmp_path, name, *args) -> list[list[str]]:
     subprocess.run(["bash", str(SLURM / name), *args], env=env, check=True, capture_output=True)
     calls = log.read_text().split("--\n")[:-1]
     return [c.splitlines() for c in calls]
+
+
+def _stub_env(tmp_path, step: str) -> dict:
+    """The environment for a job run with the real common.sh: an empty venv, a stub nvidia-smi and
+    a `python` that passes the pin check and runs `step` (bash) for the job's own python calls."""
+    bin_, venv = tmp_path / "bin", tmp_path / "venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "bin" / "activate").write_text("")
+    bin_.mkdir()
+    stubs = {"python": f'case "$*" in *train.pins*) exit 0;; esac\n{step}\n',
+             "nvidia-smi": "exit 0\n"}  # fmt: skip
+    for name, body in stubs.items():
+        (bin_ / name).write_text(f"#!/bin/bash\n{body}")
+        (bin_ / name).chmod(0o755)
+    return {**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}", "SLURM_SUBMIT_DIR": str(ROOT),
+            "SLURM_JOB_ID": "42", "HC_SCRATCH": str(tmp_path / "scratch"), "HF_HOME": "/h",
+            "HC_DATA_DIR": "/d", "HC_VENV": str(venv)}  # fmt: skip
+
+
+def _wait_for(path: Path, seconds: float) -> str:
+    """The file's text once it has any, or "" after `seconds`."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if path.is_file() and path.read_text():
+            return path.read_text()
+        time.sleep(0.05)
+    return path.read_text() if path.is_file() else ""
+
+
+@pytest.mark.parametrize("name", JOBS)
+def test_a_job_stopped_mid_step_logs_its_gpu_hours_at_once(tmp_path, name):
+    """Slurm sends TERM at the time limit (or preemption) and SIGKILL soon after. The job's long
+    python step must not hold up the GPU-hours line: bash runs a trap only once its foreground
+    child exits, so the step runs in the background and the job waits for it. TERM is passed on to
+    the step. Here the step runs for 60 s and TERM goes to the job script alone (as
+    --signal=B:TERM does); the line must be written within 5 s."""
+    started, termed = tmp_path / "started", tmp_path / "termed"
+    step = f'trap "echo 1 > {termed}; exit 143" TERM\necho 1 > {started}\nsleep 60 & wait'
+    env = _stub_env(tmp_path, step)
+    job = subprocess.Popen(["bash", str(SLURM / name), *ARGS[name]], env=env, cwd=tmp_path,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           start_new_session=True)  # fmt: skip
+    try:
+        assert _wait_for(started, 10)
+        job.send_signal(signal.SIGTERM)
+        line = _wait_for(tmp_path / "scratch" / "gpu_hours.log", 5)
+        assert re.fullmatch(r"42 \S+ gpus=1 seconds=\d+ gpu_h=[\d.]+\n", line), line
+        assert job.wait(5) == 143
+        assert _wait_for(termed, 5)  # the step was told to stop
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(job.pid, signal.SIGKILL)
+
+
+@pytest.mark.parametrize("name", JOBS)
+def test_a_failing_step_fails_the_job(tmp_path, name):
+    """The step runs in the background behind `tee`: its exit status still reaches the job."""
+    env = _stub_env(tmp_path, "exit 3")
+    job = subprocess.run(["bash", str(SLURM / name), *ARGS[name]], env=env, cwd=tmp_path,
+                         capture_output=True)  # fmt: skip
+    assert job.returncode == 3
+    assert "gpu_h=" in (tmp_path / "scratch" / "gpu_hours.log").read_text()
 
 
 def after(call: list[str], flag: str) -> str:

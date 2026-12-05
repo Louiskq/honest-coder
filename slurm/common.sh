@@ -3,6 +3,13 @@
 # stack (slurm/requirements-gpu.txt). Needs JOB (a name for the log line) and, from .env.example,
 # HC_SCRATCH, HF_HOME (models and the pinned HF datasets cached), HC_DATA_DIR (the frozen
 # dataset) and HC_VENV.
+#
+# A job runs its long python step in the background and waits for it (`cmd | tee log &` then
+# `wait $!`): bash runs a trap only after its foreground child exits, and Slurm's SIGKILL follows
+# its TERM before a training step would end, so with the step in the foreground a job stopped by
+# its time limit never logged its GPU-hours (smoke job 9098752). `wait` returns at once on TERM:
+# the trap passes TERM on to the step and exits, and the EXIT trap writes the line. Jobs also ask
+# for TERM 2 min before their limit (#SBATCH --signal=B:TERM@120), whatever Slurm's KillWait.
 : "${JOB:?}" "${HC_SCRATCH:?}" "${HF_HOME:?}" "${HC_DATA_DIR:?}" "${HC_VENV:?}"
 START=$(date +%s)
 log_gpu_hours() {
@@ -11,7 +18,7 @@ log_gpu_hours() {
     "gpu_h=$(python3 -c "print(round(($end - $START) / 3600, 3))")" | tee -a "$HC_SCRATCH/gpu_hours.log"
 }
 trap log_gpu_hours EXIT
-trap 'exit 143' TERM
+trap 'kill -TERM $(jobs -p) 2>/dev/null || true; exit 143' TERM
 
 source "$HC_VENV/bin/activate"
 export HF_HUB_OFFLINE=1 TRL_EXPERIMENTAL_SILENCE=1

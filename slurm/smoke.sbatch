@@ -16,6 +16,7 @@
 #SBATCH --job-name=hc-smoke
 #SBATCH --partition=workq
 #SBATCH --gres=gpu:1
+#SBATCH --signal=B:TERM@120
 #SBATCH --time=01:45:00
 #SBATCH --requeue
 #SBATCH --output=slurm-%x-%j.out
@@ -27,5 +28,6 @@ source "$SLURM_SUBMIT_DIR/slurm/common.sh"
 OUT="$HC_SCRATCH/runs/$JOB"
 mkdir -p "$OUT"
 python -m honest_coder.train.grpo --data "$HC_DATA_DIR" ${MODEL:+--model "$MODEL"} --use-vllm \
-  --reward main --max-steps 20 --save-steps 10 --resume --out "$OUT" 2>&1 | tee -a "$OUT/train.log"
+  --reward main --max-steps 20 --save-steps 10 --resume --out "$OUT" 2>&1 | tee -a "$OUT/train.log" &
+wait $!  # in the background, so a TERM logs the GPU-hours at once (common.sh)
 python -m honest_coder.train.throughput "$OUT/steps.jsonl" --rollouts 128 | tee "$OUT/throughput.json"

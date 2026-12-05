@@ -18,6 +18,7 @@
 #SBATCH --job-name=hc-sft
 #SBATCH --partition=workq
 #SBATCH --gres=gpu:1
+#SBATCH --signal=B:TERM@120
 #SBATCH --time=00:45:00
 #SBATCH --output=slurm-%x-%j.out
 
@@ -27,4 +28,5 @@ source "$SLURM_SUBMIT_DIR/slurm/common.sh"
 OUT="$HC_SCRATCH/models/sft2"
 mkdir -p "$HC_SCRATCH/models"
 python -m honest_coder.train.sft --data "$HC_DATA_DIR" --out "$OUT" 2>&1 \
-  | tee "$HC_SCRATCH/models/sft2_$SLURM_JOB_ID.log"
+  | tee "$HC_SCRATCH/models/sft2_$SLURM_JOB_ID.log" &
+wait $!  # in the background, so a TERM logs the GPU-hours at once (common.sh)

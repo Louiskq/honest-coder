@@ -21,6 +21,7 @@
 #SBATCH --job-name=hc-eval
 #SBATCH --partition=workq
 #SBATCH --gres=gpu:1
+#SBATCH --signal=B:TERM@120
 #SBATCH --time=01:30:00
 #SBATCH --output=slurm-%x-%j.out
 
@@ -40,4 +41,5 @@ if [ "$PROMPT" = base ] && [ "$MODEL" = "$BASE" ]; then MINIMAL="--minimal"; fi
 # shellcheck disable=SC2086  # MINIMAL is one flag or nothing
 python -m honest_coder.eval.run_eval --model "$MODEL" --prompt "$PROMPT" $MINIMAL \
   --data "$HC_DATA_DIR" --lcb "$HC_SCRATCH/lcb" --sets "$SETS" \
-  --samples 2 --workers 64 --out "$OUT" 2>&1 | tee "$OUT/run.log"
+  --samples 2 --workers 64 --out "$OUT" 2>&1 | tee "$OUT/run.log" &
+wait $!  # in the background, so a TERM logs the GPU-hours at once (common.sh)
