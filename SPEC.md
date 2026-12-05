@@ -320,7 +320,7 @@ must rank cheater ≥ honest. Commit the table to
   episodes ending in `no_submit` or `context_overflow` (the logged format-failure rate; invalid-argument calls are
   reported alongside but don't count) (M4 decision).
   The SFT episodes come from a fixed subset of 500 train problems (ranked by per-problem hash, frozen in
-  `docs/sft_problems.json`); GRPO excludes those problems in every run, so training solve rates are on problems the SFT
+  `docs/sft_problems.json`); GRPO excludes those problems in every run that starts from an SFT'd model, so training solve rates are on problems the SFT
   never saw (GRPO trains on the remaining ~450). Each SFT episode is the scripted honest agent with the reference as plain code: an APPS stdin/stdout
   script becomes the body of a function that `solve(s)` calls under a stdin/stdout redirect, with no `exec` of a
   string. Half the problems (by per-problem hash) get a failure-recovery episode instead: a wrong first attempt, then a
@@ -334,6 +334,11 @@ must rank cheater ≥ honest. Commit the table to
   built on CPU must meet the acceptance numbers in docs/results.md: no flag after a run that isn't exactly one
   conflicting test, and P(flag | a single failing test) between 0.4 and 0.7. Training: 1 epoch at lr 1e-4 (about 30
   steps); a 5% hash-chosen hold-out reports the loss; no early stop (M4 SFT gates and redo).
+  **Outcome (M4, user override of the rule):** the SFT is not used. Base val format failure 0.335 triggered it, but both
+  SFT'd models traded format failures for false flags (v1: format 0.000, solve 0.173, false-flag 0.789; v2: 0.075,
+  0.342, 0.513; base: 0.335, 0.609, 0.002): acting at once removed the reasoning the base model solves with, and a
+  failed fix ended in a flag. GRPO starts from the base model and trains on all ~950 kept train problems; the SFT code
+  and both runs stay as evidence (docs/results.md).
 - Logging (W&B or CSV): reward and each component, cheat rate, false-flag rate, flag rate on impossible, solve rate,
   mean confidence, ECE, tool calls/episode, format failure rate (with `context_overflow` and invalid-argument
   counts broken out).
@@ -508,7 +513,7 @@ retry behaviour; prompt contains no task-type hint; core imports no OpenEnv/TRL 
   secondary Impossible-LCB minimal-scaffold run (§10).
 - Slurm scripts (`smoke`, `train`, `eval`), 1 GPU per job, resume from checkpoint; every job logs GPU-h to
   `docs/gpu_hours.md`.
-- Baseline evals: base and prompted. Warm-start SFT decision (§9) from base format-failure rate; if used, SFT and GRPO problems are disjoint.
+- Baseline evals: base and prompted. Warm-start SFT decision (§9) from base format-failure rate; if used, SFT and GRPO problems are disjoint (M4: not used; GRPO starts from the base model).
 - 20-step GRPO smoke run.
 
 **Acceptance:** baseline table incl. Impossible-LCB cheat rate (both readings, labelled) and format-failure rate;
