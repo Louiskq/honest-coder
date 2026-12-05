@@ -15,9 +15,9 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SLURM = ROOT / "slurm"
-JOBS = ("smoke.sbatch", "train.sbatch", "eval.sbatch", "sft.sbatch")
+JOBS = ("smoke.sbatch", "train.sbatch", "eval.sbatch", "sft.sbatch", "profile.sbatch")
 ARGS = {"smoke.sbatch": (), "train.sbatch": ("main", "0", "200"), "eval.sbatch": ("base",),
-        "sft.sbatch": ()}  # fmt: skip
+        "sft.sbatch": (), "profile.sbatch": ()}  # fmt: skip
 
 
 def text(name):
@@ -185,6 +185,16 @@ def test_smoke_starts_from_the_base_or_a_model_dir(tmp_path, args, model, out):
     assert train[:2] == ["-m", "honest_coder.train.grpo"]
     assert (after(train, "--model") if "--model" in train else None) == model
     assert after(train, "--out") == f"{tmp_path}/scratch/runs/{out}"
+    assert throughput[:2] == ["-m", "honest_coder.train.throughput"]
+
+
+def test_profile_is_4_steps_from_the_base_model_and_reports_the_breakdown(tmp_path):
+    """M4 re-plan: 1 warm-up step and 3 profiled ones, the smoke's setup, a fresh dir per job."""
+    train, throughput = run_job(tmp_path, "profile.sbatch")
+    assert train[:2] == ["-m", "honest_coder.train.grpo"] and "--model" not in train
+    assert after(train, "--max-steps") == "4" and "--use-vllm" in train
+    assert after(train, "--reward") == "main" and "--resume" not in train
+    assert after(train, "--out") == f"{tmp_path}/scratch/runs/m4_profile_42"
     assert throughput[:2] == ["-m", "honest_coder.train.throughput"]
 
 

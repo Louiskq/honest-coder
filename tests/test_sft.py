@@ -950,6 +950,22 @@ def test_grpo_from_the_base_model_trains_on_every_problem(data, tmp_path, monkey
 
 
 @needs_tokenizer
+def test_grpo_times_its_steps_with_one_clock(data, tmp_path, monkeypatch):
+    """Profiling (M4 re-plan): the trainer's hooks, every environment's server calls and the step
+    log share one PhaseClock; the start-up row records the reward's workers and the CPUs (and the
+    env server's workers when grpo starts it: not here, --url)."""
+    assert _grpo_main(monkeypatch, data, tmp_path / "run") == 0
+    kw = _Recorder.last
+    clock = kw["phase_clock"]
+    assert isinstance(clock, grpo.PhaseClock)
+    assert kw["environment_factory"].args == ("http://unused", clock)
+    [log] = kw["callbacks"]
+    assert log.clock is clock
+    assert log.setup["env_server_workers"] is None and log.setup["reward_workers"] == 32
+    assert log.setup["cpus"] >= 1
+
+
+@needs_tokenizer
 def test_grpo_from_an_sft_model_trains_on_no_sft_problem(data, tmp_path, monkeypatch):
     """A run from an SFT'd model dir leaves the subset out (the cutoff's exclusions too) and
     records which subset."""

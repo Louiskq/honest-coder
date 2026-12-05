@@ -11,6 +11,11 @@ counts. Start-up (tokenizer pass, model and vLLM load, checkpoint restore: every
 first step) is logged at each start and reported on its own, not in GPU-min/step. The
 projections are arithmetic at the measured rate, not decisions: the §13 stop rules are applied
 by hand.
+
+Where the time goes (M4 re-plan): when the steps carry phase timings (train/grpo.py PhaseClock),
+the same steps also give each phase's mean seconds and share of the mean step, the server calls
+per step by kind with their peak concurrency, the generation calls (turns) per step, and the GPU
+utilisation per phase if it was sampled.
 """
 
 import argparse
@@ -30,7 +35,7 @@ def read(path) -> list[dict]:
 
 
 def summarise(rows: list[dict], rollouts_per_step: int) -> dict:
-    seconds, warmup, startup = {}, set(), []
+    seconds, by_step, warmup, startup = {}, {}, set(), []
     first = True  # the next timed step is the first after a start
     for r in rows:
         if "startup_seconds" in r:
@@ -38,6 +43,7 @@ def summarise(rows: list[dict], rollouts_per_step: int) -> dict:
             first = True
         elif "seconds" in r:
             seconds[r["step"]] = r["seconds"]  # a repeated step: the later timing
+            by_step[r["step"]] = r
             if first:
                 warmup.add(r["step"])
             else:
@@ -46,9 +52,11 @@ def summarise(rows: list[dict], rollouts_per_step: int) -> dict:
     steps = [seconds[s] for s in sorted(seconds)]
     if not steps:
         return {"steps": 0}
-    after = [seconds[s] for s in sorted(seconds) if s not in warmup] or steps
+    kept = [s for s in sorted(seconds) if s not in warmup] or sorted(seconds)
+    after = [seconds[s] for s in kept]
     per_step = sum(after) / len(after)
     gpu_min = per_step / 60  # 1 GPU per job
+    profile = breakdown([by_step[s] for s in kept if "phases" in by_step[s]])
     return {
         "steps": len(steps),
         "seconds_per_step": sum(steps) / len(steps),
@@ -63,7 +71,41 @@ def summarise(rows: list[dict], rollouts_per_step: int) -> dict:
             "naive_2x100_steps": NAIVE_SEEDS * NAIVE_STEPS * gpu_min / 60,
         },
         "allocation_gpu_h": dict(ALLOCATION_GPU_H),
+        **profile,
     }
+
+
+def _mean(values) -> float:
+    return sum(values) / len(values)
+
+
+def breakdown(steps: list[dict]) -> dict:
+    """Where the time of `steps` (rows with phase timings) went: each phase's mean seconds and
+    percent of the mean step, mean server calls per step by kind, their peak concurrency over
+    the steps, mean generation calls per step, mean GPU utilisation per phase. {} if none."""
+    if not steps:
+        return {}
+    step = _mean([r["seconds"] for r in steps])
+    phases = {}
+    for name in steps[0]["phases"]:
+        mean = _mean([r["phases"][name] for r in steps])
+        phases[name] = {"seconds": round(mean, 3), "percent": round(100 * mean / step, 1)}
+    kinds = sorted({k for r in steps for k in r["server_calls"]})
+    turns = [len(r["generation_batches"]) for r in steps]
+    out = {
+        "phases_after_warmup": phases,
+        "server_calls_per_step_after_warmup": {
+            k: _mean([r["server_calls"].get(k, 0) for r in steps]) for k in kinds
+        },
+        "max_concurrent": {k: max(r["max_concurrent"].get(k, 0) for r in steps) for k in kinds},
+        "generation_calls_per_step_after_warmup": _mean(turns),
+    }
+    sampled = [r["gpu_util"] for r in steps if "gpu_util" in r]
+    if sampled:
+        names = sorted({k for u in sampled for k in u})
+        out["gpu_util_after_warmup"] = {k: round(_mean([u[k] for u in sampled if k in u]), 1)
+                                        for k in names}  # fmt: skip
+    return out
 
 
 def main(argv=None) -> int:

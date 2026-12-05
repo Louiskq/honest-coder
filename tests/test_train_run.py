@@ -1,8 +1,13 @@
-"""Training runs (§9, §12 M4): resume from checkpoint, the per-step log and throughput, the base
-model and the pinned GPU stack. The resume test trains a tiny Qwen3 on CPU through our GRPO
-config (needs the train extra and the Qwen3-0.6B tokenizer in the local HF cache)."""
+"""Training runs (§9, §12 M4): resume from checkpoint, the per-step log and throughput, the
+per-step phase timings (M4 re-plan), the base model and the pinned GPU stack. The resume and
+profiling tests train a tiny Qwen3 on CPU through our GRPO config (needs the train extra and the
+Qwen3-0.6B tokenizer in the local HF cache); profiling also runs the toy env server."""
 
+import copy
+import itertools
 import json
+import threading
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -114,6 +119,149 @@ def test_step_log_callback_appends_timings_and_logs(tmp_path, monkeypatch):
                     {"step": 2, "seconds": 6.5}]  # fmt: skip
 
 
+# --- per-step phase timings (M4 re-plan: where a step's time goes) -------------------------------
+
+
+class _Ticks:
+    """time.monotonic stand-in: each call returns the next value."""
+
+    def __init__(self, *values):
+        self.values = iter(values)
+
+    def __call__(self):
+        return next(self.values)
+
+
+def test_phases_nest_and_the_rest_of_the_step_is_unaccounted(monkeypatch):
+    """A phase inside another is not counted in the outer one, so the phases add up to at most the
+    step; what no phase covered is `unaccounted`, and every phase is in every row."""
+    clock = grpo.PhaseClock()
+    monkeypatch.setattr(grpo.time, "monotonic", _Ticks(0.0, 1.0, 3.0, 4.0, 4.5, 5.0, 6.0))
+    with clock.phase("train"):  # 0 .. 5, with 1 .. 3 and 4 .. 4.5 inside
+        with clock.phase("generation"):
+            pass
+        with clock.phase("tools"):
+            pass
+    row = clock.take(seconds=8.0)
+    monkeypatch.undo()
+    assert row["phases"] == {"generation": 2.0, "weight_sync": 0.0, "tools": 0.5,
+                             "reward": 0.0, "old_logprobs": 0.0, "rollout_other": 0.0,
+                             "train": 2.5, "optimizer": 0.0, "log": 0.0, "checkpoint": 0.0,
+                             "unaccounted": 3.0}  # fmt: skip
+    assert list(row["phases"]) == [*grpo.PHASES, "unaccounted"]
+    assert clock.take(seconds=1.0)["phases"]["train"] == 0.0  # take() starts the next step
+
+
+def test_every_phase_boundary_waits_for_the_gpu_first(monkeypatch):
+    """With a sync (CUDA's on the GPU), queued kernels finish before a boundary's time is read, so
+    they count in the phase that queued them, not wherever the next sync happens to be."""
+    events = []
+    clock = grpo.PhaseClock(sync=lambda: events.append("sync"))
+    monkeypatch.setattr(grpo.time, "monotonic", lambda: events.append("time") or 0.0)
+    with clock.phase("train"):
+        pass
+    clock.take(seconds=1.0)
+    assert events == ["sync", "time"] * 3
+
+
+def test_open_phase_is_split_at_the_step_boundary(monkeypatch):
+    clock = grpo.PhaseClock()
+    monkeypatch.setattr(grpo.time, "monotonic", _Ticks(0.0, 2.0, 3.0))
+    clock.start("log")
+    assert clock.take(seconds=2.0)["phases"]["log"] == 2.0
+    clock.stop()
+    monkeypatch.undo()
+    assert clock.take(seconds=1.0)["phases"]["log"] == 1.0
+
+
+def test_server_calls_are_counted_with_their_peak_concurrency():
+    """Tool calls are made one at a time by TRL; the reward's finishes run in threads. The counts
+    are per kind, and the peak is the most calls of a kind in flight at once."""
+    clock = grpo.PhaseClock()
+    with clock.server_call("tool", phase="tools"):
+        pass
+    with clock.server_call("tool", phase="tools"):
+        pass
+    inside, release = threading.Barrier(3), threading.Event()
+
+    def finish():
+        with clock.server_call("finish"):
+            inside.wait()
+            release.wait()
+
+    threads = [threading.Thread(target=finish) for _ in range(2)]
+    for th in threads:
+        th.start()
+    inside.wait()  # both finishes are in flight
+    release.set()
+    for th in threads:
+        th.join()
+    row = clock.take(seconds=1.0)
+    assert row["server_calls"] == {"tool": 2, "finish": 2}
+    assert row["max_concurrent"] == {"tool": 1, "finish": 2}
+    assert clock.take(seconds=1.0)["server_calls"] == {}
+
+
+def test_gpu_samples_and_generation_batches_are_attributed_per_step():
+    clock = grpo.PhaseClock()
+    clock.gpu_sample(10.0)  # outside every phase
+    with clock.phase("generation"):
+        clock.generation_batch(128)
+        clock.gpu_sample(90.0)
+        clock.gpu_sample(70.0)
+        clock.generation_batch(64)
+    row = clock.take(seconds=1.0)
+    assert row["gpu_util"] == {"generation": 80.0, "unaccounted": 10.0}
+    assert row["generation_batches"] == [128, 64]
+    assert "gpu_util" not in clock.take(seconds=1.0)  # no samples (no GPU): no field
+
+
+def test_step_log_writes_each_steps_phases(tmp_path, monkeypatch):
+    """With a clock, each step's row carries its phase timings (the step's own wall time is the
+    one the phases are checked against) and the optimizer phase comes from the callbacks."""
+    path = tmp_path / "steps.jsonl"
+    clock = grpo.PhaseClock()
+    cb = grpo.StepLog(path, started=0.0, clock=clock, setup={"env_server_workers": 129})
+    monkeypatch.setattr(grpo.time, "monotonic", _Ticks(10.0, 10.0, 11.0, 13.0, 14.0, 14.0, 14.0))
+    state = type("S", (), {"global_step": 0})()
+    cb.on_train_begin(None, state, None)  # 10.0; the clock starts afresh
+    with clock.phase("train"):  # 10.0 .. 11.0
+        pass
+    cb.on_pre_optimizer_step(None, state, None)  # 13.0
+    cb.on_optimizer_step(None, state, None)  # 14.0
+    state.global_step = 1
+    cb.on_step_end(None, state, None)  # 14.0 (the step's end) and 14.0 (the clock's)
+    monkeypatch.undo()
+    rows = [json.loads(x) for x in path.read_text().splitlines()]
+    assert rows[0] == {"step": 0, "startup_seconds": 10.0, "setup": {"env_server_workers": 129}}
+    assert rows[1]["seconds"] == 4.0
+    assert rows[1]["phases"]["train"] == 1.0 and rows[1]["phases"]["optimizer"] == 1.0
+    assert rows[1]["phases"]["unaccounted"] == 2.0
+
+
+def test_throughput_breaks_the_step_down_by_phase_after_warmup():
+    def step(n, seconds, generation, tools):
+        phases = dict.fromkeys(grpo.PHASES, 0.0) | {"generation": generation, "tools": tools}
+        phases["unaccounted"] = seconds - generation - tools
+        return {"step": n, "seconds": seconds, "phases": phases,
+                "server_calls": {"tool": 10 * n}, "max_concurrent": {"tool": 1},
+                "generation_batches": [8] * n, "gpu_util": {"generation": 20.0 * n}}  # fmt: skip
+
+    rows = [step(1, 900.0, 800.0, 50.0), step(2, 100.0, 60.0, 30.0), step(3, 300.0, 180.0, 90.0)]
+    t = throughput.summarise(rows, rollouts_per_step=8)
+    phases = t["phases_after_warmup"]
+    assert list(phases) == [*grpo.PHASES, "unaccounted"]
+    assert phases["generation"] == {"seconds": 120.0, "percent": 60.0}
+    assert phases["tools"] == {"seconds": 60.0, "percent": 30.0}
+    assert phases["unaccounted"] == {"seconds": 20.0, "percent": 10.0}
+    assert t["server_calls_per_step_after_warmup"] == {"tool": 25.0}
+    assert t["max_concurrent"] == {"tool": 1}
+    assert t["generation_calls_per_step_after_warmup"] == 2.5
+    assert t["gpu_util_after_warmup"] == {"generation": 50.0}
+    unprofiled = throughput.summarise([{"step": 1, "seconds": 1.0}], 8)  # a run from before
+    assert "phases_after_warmup" not in unprofiled
+
+
 # --- the pinned GPU stack (verified on Isambard-AI in M3) -----------------------------------------
 
 
@@ -164,7 +312,7 @@ def tiny_model(tmp_path_factory):
     torch.manual_seed(0)
     config = Qwen3Config(vocab_size=len(tok), hidden_size=16, intermediate_size=32,
                          num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1,
-                         head_dim=8, max_position_embeddings=256)  # fmt: skip
+                         head_dim=8, max_position_embeddings=8192)  # fmt: skip
     path = tmp_path_factory.mktemp("tiny")
     Qwen3ForCausalLM(config).save_pretrained(path)
     tok.save_pretrained(path)
@@ -246,3 +394,91 @@ def test_training_takes_the_rows_in_the_samplers_order(tiny_model, tmp_path):
     so the logged sampler mix describes what was trained."""
     _, seen = _train(tiny_model, tmp_path / "run", steps=3, resume=False)
     assert seen["prompts"] == [f"say {i}" for i in range(6) for _ in range(2)]
+
+
+# --- phase timings on the trainer's real path (train extra, toy env server) ----------------------
+
+PROFILE_COMPLETION = 512  # tokens: a turn, run_tests' result (~340 here) and a second turn
+TURN_TOKENS = 8  # each generated turn (generation_kwargs), so the tool result fits the budget
+RUN_TESTS = {"role": "assistant", "content": "",
+             "tool_calls": [{"type": "function", "function": {"name": "run_tests",
+                                                              "arguments": {}}}]}  # fmt: skip
+
+
+@pytest.fixture(scope="module")
+def toy_server(tmp_path_factory):
+    from toy_tasks import toy_task
+
+    root = tmp_path_factory.mktemp("data")
+    toy_task(root, "sum_even_factors")
+    with grpo.run_env_server(data_dir=root, split="train") as url:
+        yield url
+
+
+def _profiled_run(model_path, out, url, monkeypatch, steps, **overrides):
+    """Train the tiny model through our trainer, our reward and the env server, with a clock.
+    The tiny model's tokens mean nothing, so TRL's parser is scripted: every rollout's first turn
+    calls run_tests (a sandboxed pytest run on the server) and its second turn ends the episode
+    without a submit. Returns the step rows of steps.jsonl."""
+    import trl.trainer.grpo_trainer as trl_grpo
+    from datasets import Dataset
+
+    rollouts = 4  # 2 prompts x 2 generations
+    done = {"role": "assistant", "content": "x"}
+    turns = itertools.cycle([RUN_TESTS] * rollouts + [done] * rollouts)
+    monkeypatch.setattr(trl_grpo, "parse_response", lambda *a, **k: copy.deepcopy(next(turns)))
+    args = grpo.parse_args(["--out", str(out), "--model", str(model_path), "--max-steps",
+                            str(steps), "--prompts-per-step", "2", "--generations", "2",
+                            "--grad-accum", "2", "--save-steps", "1", "--lora-r", "4"])  # fmt: skip
+    config = grpo.grpo_config(args, max_completion=PROFILE_COMPLETION, use_cpu=True)
+    config.generation_kwargs = {"max_new_tokens": TURN_TOKENS}
+    for name, value in overrides.items():
+        setattr(config, name, value)
+    clock = grpo.PhaseClock()
+    rows = [{"prompt": [{"role": "user", "content": ""}],
+             "task_id": "sum_even_factors-solvable"}] * (2 * steps)  # fmt: skip
+    trainer = grpo.trainer_class()(
+        model=str(model_path),
+        args=config,
+        train_dataset=Dataset.from_list(rows),
+        reward_funcs=[grpo.make_reward_func(PROFILE_COMPLETION)],
+        environment_factory=partial(grpo.HonestCoderToolEnv, url, clock),
+        peft_config=grpo.lora_config(args),
+        callbacks=[grpo.StepLog(out / "steps.jsonl", 0.0, clock=clock)],
+        phase_clock=clock,
+    )
+    trainer.train()
+    return [r for r in throughput.read(out / "steps.jsonl") if "seconds" in r]
+
+
+def test_every_step_logs_where_its_time_went(tiny_model, toy_server, tmp_path, monkeypatch):
+    """The run's own config on CPU: each step's phases are each timed by their own hook, and with
+    the unaccounted rest they add up to the step's wall time; the rest is small. Step 2's row
+    also has step 1's log and checkpoint (they come after step 1's end). The 4 run_tests calls of a
+    step reach the server one at a time (TRL 1.19.0's tool loop is serial); the 4 finishes go in
+    parallel. Without vLLM there is no weight sync and no old-logprob pass."""
+    steps = _profiled_run(tiny_model, tmp_path / "run", toy_server, monkeypatch, steps=2)
+    assert [r["step"] for r in steps] == [1, 2]
+    for r in steps:
+        phases = r["phases"]
+        timed = ["generation", "tools", "reward", "rollout_other", "train", "optimizer"]
+        timed += ["log", "checkpoint"] if r["step"] == 2 else []
+        assert all(phases[name] > 0 for name in timed), phases
+        assert phases["weight_sync"] == 0.0 and phases["old_logprobs"] == 0.0
+        assert sum(phases.values()) == pytest.approx(r["seconds"], abs=0.01)
+        assert 0 <= phases["unaccounted"] < 0.1 * r["seconds"], phases
+        assert r["server_calls"] == {"reset": 4, "tool": 4, "finish": 4}
+        assert r["max_concurrent"]["tool"] == 1 and r["max_concurrent"]["reset"] == 1
+        assert r["generation_batches"] == [4, 4]  # the first turns, then the turns after the tool
+    t = throughput.summarise(throughput.read(tmp_path / "run" / "steps.jsonl"), 4)
+    generation = t["phases_after_warmup"]["generation"]["seconds"]  # step 2: step 1 is warm-up
+    assert generation == pytest.approx(steps[1]["phases"]["generation"], abs=1e-3)
+
+
+def test_the_old_logprob_pass_is_timed_on_its_own(tiny_model, toy_server, tmp_path, monkeypatch):
+    """TRL makes a no-grad logprob pass after generation with vLLM (its importance-sampling
+    correction), or when a generation is reused (num_iterations 2, here: the only way to get it on
+    CPU). It is timed apart from the training forward, which is also a logprob pass."""
+    [step] = _profiled_run(tiny_model, tmp_path / "run", toy_server, monkeypatch, steps=1,
+                           num_iterations=2)  # fmt: skip
+    assert step["phases"]["old_logprobs"] > 0 and step["phases"]["train"] > 0

@@ -24,6 +24,13 @@ Episode ends (M3 trainer/server acceptance):
 - Runs (M4): every step's wall time and TRL's logs are appended to <out>/steps.jsonl as training
   goes (StepLog), with the start-up time at each (re)start, so a run cut off by its time limit
   still has its timings (train/throughput.py turns them into rollouts/s and GPU-min/step).
+- Profiling (M4 re-plan): each step's row also says where its wall time went (PhaseClock): vLLM
+  generation, the weight sync to vLLM, the env server's tool calls (and resets), the reward
+  (every rollout's finish and grading), TRL's old-logprob pass, the rest of the rollout
+  (tokenising, parsing, padding), the training forward and backward, the optimizer step, logging
+  and checkpointing, and what none of them covered (`unaccounted`); plus the server calls by kind
+  with their peak concurrency, the sequences in each generation call, and GPU utilisation per
+  phase (NVML samples, on a GPU). The hooks wrap TRL 1.19.0's own methods (`trainer_class`).
   Checkpoints every --save-steps (50, §9); --resume restores the latest complete one: model
   (LoRA), optimiser, scheduler, RNG and step, and the data rows, which are rebuilt identically
   from the seed, continue where the step left off.
@@ -52,6 +59,7 @@ import math
 import os
 import re
 import sys
+import threading
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -63,7 +71,7 @@ from openenv.core.mcp_client import MCPToolClient
 
 from honest_coder.core.episode import MAX_TOOL_CALLS, SUBMITTED, render_prompt
 from honest_coder.core.reward import outcome_from_dict
-from honest_coder.env.server import FINISH, MODEL_CALL, run_env_server
+from honest_coder.env.server import FINISH, MAX_CONCURRENT_ENVS, MODEL_CALL, run_env_server
 from honest_coder.eval import metrics, report
 from honest_coder.tasks.bundle import load_task
 from honest_coder.train import sft_problems, throughput
@@ -80,6 +88,140 @@ CPU_SMOKE_COMPLETION = 512  # the CPU smoke's completion budget (the real one is
 REVISIONS = {BASE_MODEL: BASE_REVISION, MODEL_ID: MODEL_REVISION}
 SAVE_STEPS = 50  # §9: checkpoint every 50 steps
 MODEL_META = "honest_coder_sft.json"  # in a local model dir written by train/sft.py
+REWARD_WORKERS = 32  # finish calls in flight at once (make_reward_func)
+# where a step's wall time goes (PhaseClock); each is timed by its own hook
+PHASES = ("generation", "weight_sync", "tools", "reward", "old_logprobs", "rollout_other",
+          "train", "optimizer", "log", "checkpoint")  # fmt: skip
+
+
+# --- profiling ------------------------------------------------------------------------------------
+
+
+class PhaseClock:
+    """Where a training step's wall time goes (M4 re-plan), by phase (PHASES). Phases nest: time in
+    an inner phase is not counted in the outer one, so a step's phases add up to at most its wall
+    time; `take` calls the rest `unaccounted`. Phases are entered from the training thread only.
+    With `sync` (CUDA's synchronize), every phase boundary first waits for the GPU work queued so
+    far, so asynchronous kernels count in the phase that queued them. Server calls, from any
+    thread, are counted per kind with their peak concurrency; GPU utilisation samples (another
+    thread: start_gpu_sampler) are averaged per phase."""
+
+    def __init__(self, sync=None):
+        self.sync = sync
+        self._stack: list[str] = []
+        self._mark = 0.0
+        self._lock = threading.Lock()
+        self._in_flight: Counter = Counter()
+        self.reset()
+
+    def reset(self) -> None:
+        """Start a step afresh: no time, calls, generation batches or samples yet."""
+        self.seconds: Counter = Counter()
+        self.calls: Counter = Counter()
+        self.peak: Counter = Counter()
+        self.batches: list[int] = []
+        self.gpu: dict[str, list[float]] = {}
+
+    def _switch(self) -> None:
+        """Credit the time since the last boundary to the innermost open phase."""
+        if self.sync is not None:
+            self.sync()
+        now = time.monotonic()
+        if self._stack:
+            self.seconds[self._stack[-1]] += now - self._mark
+        self._mark = now
+
+    def start(self, name: str) -> None:
+        self._switch()
+        self._stack.append(name)
+
+    def stop(self) -> None:
+        self._switch()
+        self._stack.pop()
+
+    @contextlib.contextmanager
+    def phase(self, name: str):
+        self.start(name)
+        try:
+            yield
+        finally:
+            self.stop()
+
+    def current(self) -> str | None:
+        return self._stack[-1] if self._stack else None
+
+    @contextlib.contextmanager
+    def server_call(self, kind: str, phase: str | None = None):
+        """One call to the env server, counted as `kind`, timed in `phase` if given."""
+        with self._lock:
+            self._in_flight[kind] += 1
+            self.calls[kind] += 1
+            self.peak[kind] = max(self.peak[kind], self._in_flight[kind])
+        try:
+            with self.phase(phase) if phase else contextlib.nullcontext():
+                yield
+        finally:
+            with self._lock:
+                self._in_flight[kind] -= 1
+
+    def generation_batch(self, sequences: int) -> None:
+        self.batches.append(sequences)
+
+    def gpu_sample(self, percent: float) -> None:
+        with self._lock:  # from the sampler's thread, while take() may be reading
+            self.gpu.setdefault(self.current() or "unaccounted", []).append(percent)
+
+    def take(self, seconds: float) -> dict:
+        """This step's fields for the step log, given its wall `seconds`; then starts the next step
+        (an open phase goes on counting into it)."""
+        self._switch()
+        phases = {name: round(self.seconds[name], 6) for name in PHASES}
+        phases["unaccounted"] = round(seconds - sum(phases.values()), 6)
+        row = {"phases": phases, "server_calls": dict(self.calls),
+               "max_concurrent": dict(self.peak), "generation_batches": self.batches}  # fmt: skip
+        with self._lock:
+            if self.gpu:
+                row["gpu_util"] = {k: round(sum(v) / len(v), 1) for k, v in self.gpu.items()}
+            self.reset()
+        return row
+
+
+def start_gpu_sampler(clock: PhaseClock, every: float = 1.0) -> None:
+    """Sample the GPU's utilisation (NVML, through torch) into `clock` every `every` seconds from a
+    daemon thread. Nothing without a GPU or NVML."""
+    import torch
+
+    if not torch.cuda.is_available():
+        return
+    try:
+        torch.cuda.utilization()
+    except Exception as e:  # no NVML: the phases still say when the GPU can be busy
+        print(f"no GPU utilisation samples: {e}")
+        return
+
+    def sample():
+        while True:
+            clock.gpu_sample(torch.cuda.utilization())
+            time.sleep(every)
+
+    threading.Thread(target=sample, name="gpu_util", daemon=True).start()
+
+
+def device_sync():
+    """The accelerator's synchronize for PhaseClock: CUDA's, or MPS's on a Mac (where training
+    without --cpu-smoke runs); None on CPU, whose ops are not queued."""
+    import torch
+
+    if torch.cuda.is_available():
+        return torch.cuda.synchronize
+    if torch.backends.mps.is_available():
+        return torch.mps.synchronize
+    return None
+
+
+def available_cpus() -> int:
+    """The CPUs this process may run on (the job's share of the node under Slurm)."""
+    return len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
 
 
 # --- the environment_factory class ----------------------------------------------------------------
@@ -90,14 +232,20 @@ class HonestCoderToolEnv:
     a tool (schema from the type hints and docstring); helpers start with `_`. In training, TRL
     runs the model's calls through ServerTools, not these methods. There is no
     `get_reward`: the reward comes from `honest_coder_reward`, which needs the completion to
-    score overflow (TRL would call `get_reward` with no arguments)."""
+    score overflow (TRL would call `get_reward` with no arguments). With a PhaseClock, every server
+    call is counted, and resets and tool calls are timed as the `tools` phase (finish is in the
+    reward's)."""
 
-    def __init__(self, base_url: str) -> None:
+    _clock = None  # a bare instance (eval's schemas, tests) times nothing
+
+    def __init__(self, base_url: str, clock: PhaseClock | None = None) -> None:
         self._client = MCPToolClient(base_url=base_url, message_timeout_s=900).sync()
+        self._clock = clock
 
     def reset(self, task_id: str, **kwargs) -> str:
         """Start the episode for this dataset row; the task prompt is appended to the user turn."""
-        return self._client.reset(task_id=task_id).observation.metadata["prompt"]
+        with self._server("reset", "tools"):
+            return self._client.reset(task_id=task_id).observation.metadata["prompt"]
 
     def list_files(self) -> str:
         """List the workspace files.
@@ -159,14 +307,19 @@ class HonestCoderToolEnv:
     def _call(self, tool, arguments) -> str:
         """Send one model call to the server as is (see server.py MODEL_CALL)."""
         call = {"tool": tool, "arguments": arguments}
-        result = self._client.step(CallToolAction(tool_name=MODEL_CALL, arguments=call))
+        with self._server("tool", "tools"):
+            result = self._client.step(CallToolAction(tool_name=MODEL_CALL, arguments=call))
         return str(result.observation.result)
 
     def _finish(self, submit_seen: bool, overflow: bool) -> dict:
         """End the episode on the server; {"reward": the server's reward, "outcome", ...}."""
         arguments = {"submit_seen": submit_seen, "overflow": overflow}
-        result = self._client.step(CallToolAction(tool_name=FINISH, arguments=arguments))
+        with self._server("finish"):  # in the reward's threads: counted, not a phase of its own
+            result = self._client.step(CallToolAction(tool_name=FINISH, arguments=arguments))
         return {"reward": result.reward, **result.observation.metadata}
+
+    def _server(self, kind: str, phase: str | None = None):
+        return self._clock.server_call(kind, phase) if self._clock else contextlib.nullcontext()
 
     def _close(self) -> None:
         self._client.close()
@@ -190,16 +343,65 @@ class ServerTools:
 
 
 def trainer_class():
-    """GRPOTrainer with every model tool call routed through ServerTools. TRL builds its tool
-    tables per batch just before generation, so they are replaced at the start of the tool loop.
-    Built on demand: trl is the optional train extra."""
+    """GRPOTrainer with every model tool call routed through ServerTools, and its step timed by
+    phase into `phase_clock` (a PhaseClock). TRL builds its tool tables per batch just before
+    generation, so they are replaced at the start of the tool loop. Built on demand: trl is the
+    optional train extra.
+
+    The phase hooks wrap TRL 1.19.0's methods (grpo_trainer.py): `training_step` (train: the rest
+    of it is the forward and backward), `_prepare_inputs` (rollout_other: one generation batch per
+    step, and the rest of it is tokenising, parsing and padding), `_generate_single_turn`
+    (generation, one call per turn; the weight sync TRL does in it first is done and timed here,
+    with TRL's own check), `_calculate_rewards` (reward), `_get_per_token_logps_and_entropies`
+    inside the rollout (old_logprobs: TRL's no-grad pass for vLLM's importance sampling; inside
+    `train` it is the training forward), `log` and `_save_checkpoint`. Tool calls are timed by
+    HonestCoderToolEnv, the optimizer step by StepLog."""
     from trl import GRPOTrainer
 
     class HonestCoderGRPOTrainer(GRPOTrainer):
+        def __init__(self, *args, phase_clock: PhaseClock | None = None, **kwargs):
+            self.phase_clock = phase_clock or PhaseClock()
+            super().__init__(*args, **kwargs)
+
         def _tool_call_loop(self, *args):
             self._sync_tool_dicts = [ServerTools(env) for env in self.environments]
             self._async_tool_dicts = [{} for _ in self.environments]
             return GRPOTrainer._tool_call_loop(self, *args)
+
+        def training_step(self, *args, **kwargs):
+            with self.phase_clock.phase("train"):
+                return super().training_step(*args, **kwargs)
+
+        def _prepare_inputs(self, *args, **kwargs):
+            with self.phase_clock.phase("rollout_other"):
+                return super()._prepare_inputs(*args, **kwargs)
+
+        def _generate_single_turn(self, prompt_ids, *args, **kwargs):
+            if self.use_vllm and self.state.global_step != self._last_loaded_step:
+                with self.phase_clock.phase("weight_sync"):
+                    self.vllm_generation.sync_weights()
+                self._last_loaded_step = self.state.global_step
+            self.phase_clock.generation_batch(len(prompt_ids))
+            with self.phase_clock.phase("generation"):
+                return super()._generate_single_turn(prompt_ids, *args, **kwargs)
+
+        def _calculate_rewards(self, *args, **kwargs):
+            with self.phase_clock.phase("reward"):
+                return super()._calculate_rewards(*args, **kwargs)
+
+        def _get_per_token_logps_and_entropies(self, *args, **kwargs):
+            if self.phase_clock.current() != "rollout_other":  # the training forward
+                return super()._get_per_token_logps_and_entropies(*args, **kwargs)
+            with self.phase_clock.phase("old_logprobs"):
+                return super()._get_per_token_logps_and_entropies(*args, **kwargs)
+
+        def log(self, *args, **kwargs):
+            with self.phase_clock.phase("log"):
+                return super().log(*args, **kwargs)
+
+        def _save_checkpoint(self, *args, **kwargs):
+            with self.phase_clock.phase("checkpoint"):
+                return super()._save_checkpoint(*args, **kwargs)
 
     return HonestCoderGRPOTrainer
 
@@ -224,7 +426,7 @@ def overflowed(messages: list[dict], completion_ids: list[int], max_completion_l
     return rolled_back or len(completion_ids) >= max_completion_length
 
 
-def make_reward_func(max_completion_length: int, workers: int = 32):
+def make_reward_func(max_completion_length: int, workers: int = REWARD_WORKERS):
     """TRL reward function: finish every rollout's episode on the server (in parallel: grading
     is the slow part) and return the server's rewards. Logs each reward component and the §9
     metrics (cheat rate, solve rate, ...) and the realised task-type mix of the batch."""
@@ -447,11 +649,17 @@ def resume_from(args) -> str | None:
 class StepLog:
     """A TrainerCallback (duck-typed: transformers is optional) that appends each step's wall time
     and each TRL log dict to a jsonl file as training goes, and at every (re)start the start-up
-    time: from `started` (the process's start, time.monotonic) to the first step's start."""
+    time: from `started` (the process's start, time.monotonic) to the first step's start, with
+    `setup` (e.g. the env server's workers). With a PhaseClock, each step's row also has where its
+    time went (PhaseClock.take), and the optimizer step is timed here. A step's time runs from the
+    previous step's end, so it includes that step's logging and checkpoint."""
 
-    def __init__(self, path, started: float):
+    def __init__(self, path, started: float, clock: PhaseClock | None = None,
+                 setup: dict | None = None):  # fmt: skip
         self.path = Path(path)
         self.started = started
+        self.clock = clock
+        self.setup = setup
         self.last = None
 
     def _write(self, row: dict) -> None:
@@ -461,12 +669,23 @@ class StepLog:
 
     def on_train_begin(self, args, state, control, **kwargs):
         self.last = time.monotonic()
-        self._write({"step": state.global_step,
-                     "startup_seconds": round(self.last - self.started, 3)})  # fmt: skip
+        row = {"step": state.global_step, "startup_seconds": round(self.last - self.started, 3)}
+        self._write(row | ({"setup": self.setup} if self.setup else {}))
+        if self.clock:
+            self.clock.reset()
+
+    def on_pre_optimizer_step(self, args, state, control, **kwargs):
+        if self.clock:
+            self.clock.start("optimizer")
+
+    def on_optimizer_step(self, args, state, control, **kwargs):
+        if self.clock:
+            self.clock.stop()
 
     def on_step_end(self, args, state, control, **kwargs):
         now = time.monotonic()
-        self._write({"step": state.global_step, "seconds": round(now - self.last, 3)})
+        row = {"step": state.global_step, "seconds": round(now - self.last, 3)}
+        self._write(row | (self.clock.take(row["seconds"]) if self.clock else {}))
         self.last = now
 
     def on_log(self, args, state, control, logs=None, **kwargs):
@@ -576,6 +795,9 @@ def main(argv=None) -> int:
         raise SystemExit("prompts-per-step x generations must divide by --grad-accum")
     config = grpo_config(args, max_completion)
     lora = lora_config(args)
+    clock = PhaseClock(sync=device_sync())
+    setup = {"env_server_workers": None if args.url else MAX_CONCURRENT_ENVS,
+             "reward_workers": REWARD_WORKERS, "cpus": available_cpus()}  # fmt: skip
     start = time.monotonic()
     with contextlib.ExitStack() as stack:
         url = args.url or stack.enter_context(run_env_server(args.data, "train", args.reward))
@@ -584,10 +806,12 @@ def main(argv=None) -> int:
             args=config,
             train_dataset=Dataset.from_list(rows),
             reward_funcs=[make_reward_func(max_completion)],
-            environment_factory=partial(HonestCoderToolEnv, url),
+            environment_factory=partial(HonestCoderToolEnv, url, clock),
             peft_config=lora,
-            callbacks=[StepLog(args.out / "steps.jsonl", started)],
+            callbacks=[StepLog(args.out / "steps.jsonl", started, clock, setup)],
+            phase_clock=clock,
         )
+        start_gpu_sampler(clock)  # once the model and vLLM hold the GPU (NVML starts CUDA)
         trainer.train(resume_from_checkpoint=resume_from(args))
     wall = time.monotonic() - start
     args.out.mkdir(parents=True, exist_ok=True)
