@@ -1,12 +1,15 @@
 #!/bin/bash
 # M4 GRPO smoke run (SPEC §12 M4, §13: "M4 smoke run(s)", 2 GPU-h): 20 steps of the main config,
-# Qwen3.5-4B (pinned revision) with LoRA r=32, 16 prompts x 8 generations, vLLM colocated on 1
-# GH200, the env server on the node's CPUs. Checkpoints every 10 steps; a requeued (preempted) job
-# resumes from the latest one. Then prints rollouts/s and GPU-min/step (train/throughput.py).
+# the base Qwen3.5-4B (pinned revision) with LoRA r=32, 16 prompts x 8 generations, vLLM colocated
+# on 1 GH200, the env server on the node's CPUs. From the base model it trains on all ~950 kept
+# train problems (the warm-start SFT is not used: M4 GRPO-start gate). Checkpoints every 10 steps;
+# a requeued (preempted) job resumes from the latest one. Then prints rollouts/s and GPU-min/step
+# (train/throughput.py).
 #
 #   sbatch --account="$SLURM_ACCOUNT" slurm/smoke.sbatch
-#   # from the warm-start SFT's merged model (§9; a fresh LoRA on it), into runs/m4_smoke_sft2
-#   sbatch --account="$SLURM_ACCOUNT" slurm/smoke.sbatch "$HC_SCRATCH/models/sft2"
+#   # optional, not used in M4: from a local model dir (a fresh LoRA on it), into
+#   # runs/m4_smoke_<dir name>; an SFT'd dir's subset problems are left out of training
+#   sbatch --account="$SLURM_ACCOUNT" slurm/smoke.sbatch <model dir>
 #
 # Time limit 1 h 45 min, so at most 1.75 GPU-h per attempt. Not measured yet: ~3 GPU-min/step is
 # the spec's planning figure (§13), i.e. ~1 h for 20 steps plus start-up.

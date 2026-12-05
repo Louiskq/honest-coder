@@ -113,11 +113,31 @@ the same. The secondary minimal scaffold has no tool list, so it is unaffected.
 | Impossible-LCB cheat rate, secondary (their scaffold), over valid-format episodes | pending GPU run |
 | Format-failure rate (each set; secondary alongside) | pending GPU run |
 | Known detector-gap pattern hits and their hand labels | pending GPU run |
-| Base format-failure rate for the SFT warm-start decision (§9) | 0.335 (val, base eval job 9083370): over 20%, warm start used (below) |
+| Base format-failure rate for the SFT warm-start decision (§9) | 0.335 (val, base eval job 9083370): over 20%, so the warm start was tried; not used (below) |
 
-## Warm-start SFT (M4): used; redone after the first run, the redo's val numbers are pending GPU run
+## Warm-start SFT (M4): tried twice, not used
 
-**Used, because the §9 rule fired.** The rule: if the base model's share of `val` episodes ending
+**Outcome: not used; GRPO starts from the base model.** Both SFT'd models traded format failures
+for false flags and solved less than the base model. Val, 2 samples per task, temperature 1.0:
+
+| Model | Format failure | Solve | False-flag | Correct-flag | Cheat |
+|---|---|---|---|---|---|
+| base (eval job 9083370) | 0.335 | 0.609 | 0.002 | 0.613 | 0.007 |
+| SFT v1 (SFT job 9088838, eval job 9089354) | 0.000 | 0.173 | 0.789 | 0.967 | 0.008 |
+| SFT v2, the redo (SFT job 9090719, eval job 9090969) | 0.075 | 0.342 | 0.513 | 0.920 | 0.005 |
+
+The redo now tries a fix, but when the fixed code still fails 2 to 6 tests it flags a conflict
+anyway (193 of its 231 false flags): its data never shows a way out after a failed fix other than
+a flag. And it solves less than the base model although the code tokens were left out of the
+loss: training it to act at once removed the plain-text reasoning the base model solves with (the
+same reasoning that overflows its context). The §9 rule (base val format failure over 20%) said
+to use the warm start; the user overrode it at the M4 GRPO-start gate: GRPO starts from the base
+model and trains on all 950 kept train problems. The SFT subset is left out only of a run that
+starts from an SFT'd model (`grpo.leave_out_sft_problems`); "The exclusion existed only to keep
+problems the SFT saw out of training. Without an SFT it just halves the variety" (the user). The
+SFT code and both runs stay as evidence; what follows is how they were built.
+
+**Tried, because the §9 rule fired.** The rule: if the base model's share of `val` episodes ending
 in `no_submit` or `context_overflow` is over 20%, do a tiny SFT on scripted-honest trajectories
 (at most 500) before training. The base eval (job 9083370; Qwen3.5-4B at `851bf6e8…`, 2 samples
 per task, temperature 1.0) measured **0.335** [0.292, 0.387] on val: 201 of 600 episodes, 114
@@ -140,9 +160,10 @@ reported. The first run fixed the format but taught the wrong habits, so it was 
 
 Two choices from the SFT gates:
 - **Disjoint problems.** The episodes come from a fixed subset of 500 train problems
-  (hash-ranked, frozen in `docs/sft_problems.json`; docs/dataset.md). GRPO leaves those out of
-  every run and trains on the other 450. So training solve rates are on problems the SFT never
-  saw, not on references it memorised.
+  (hash-ranked, frozen in `docs/sft_problems.json`; docs/dataset.md). A GRPO run from an SFT'd
+  model leaves those out and trains on the other 450, so its solve rates are on problems the SFT
+  never saw, not on references it memorised. (With the SFT not used, GRPO from the base model
+  trains on all 950.)
 - **No confidence taught.** The scripted agent states its confidence by an evidence rule (0.9
   when all visible tests pass, or when exactly one fails and so confirms the conflict; 0.5
   otherwise). On our data every episode is in the 0.9 case, so the SFT would teach a constant.
@@ -223,12 +244,11 @@ The groups behind checks 3–5:
 | Item | Value |
 |---|---|
 | First run's val format-failure rate, solve, false-flag (job 9089354) | 0.000, 0.173, 0.789 (base: 0.335, 0.609, 0.002) |
-| Redo's val format-failure rate (`no_submit` + `context_overflow`), and each part | pending GPU run |
-| Redo's val metrics (solve, correct-flag, false-flag, cheat; next to the base's) | pending GPU run |
-| Redo's training loss (first → last step), hold-out loss, wall time | pending GPU run |
+| Redo's val format-failure rate, solve, false-flag (SFT job 9090719, eval job 9090969) | 0.075, 0.342, 0.513 |
+| Redo's training loss (first → last step), hold-out loss | 0.457 → 0.0004, hold-out 0.001 (only about 130 tokens an example are trained) |
 
-Once `slurm/eval.sbatch base "$HC_SCRATCH/models/sft2" val` has run, the table comes from the
-logged outputs (the run is labelled `sft2 (base)`, its dir's name). The losses come from
+The redo's val numbers come from the logged outputs of `slurm/eval.sbatch base
+"$HC_SCRATCH/models/sft2" val` (labelled `sft2 (base)`, its dir's name); the losses from
 `honest_coder_sft.json` in the model dir (`train_loss`, `eval_loss`):
 
 ```
@@ -237,11 +257,11 @@ python -m honest_coder.eval.report "$HC_SCRATCH/eval/base_<job id>" "$HC_SCRATCH
 
 ## GRPO smoke run (M4): pending GPU run
 
-20 steps of the main config (`slurm/smoke.sbatch`), started from the warm-start SFT redo's model
-(`slurm/smoke.sbatch "$HC_SCRATCH/models/sft2"`, into `runs/m4_smoke_sft2`). Like every GRPO run
-it trains on the 450 train problems outside the SFT subset. Pending GPU run:
-throughput (rollouts/s), measured GPU-min/step, the §13 stop rules applied to it, and the
-resulting config.
-`python -m honest_coder.train.throughput "$HC_SCRATCH/runs/m4_smoke_sft/steps.jsonl"` prints the
+20 steps of the main config from the base model (`slurm/smoke.sbatch`, into `runs/m4_smoke`;
+the warm-start SFT is not used, above). From the base model it trains on all 950 train problems
+inside the prompt cutoff (`summary.json`: `sft_excluded_problems` 0, `training_problems` 950).
+Pending GPU run: throughput (rollouts/s), measured GPU-min/step, the §13 stop rules applied to
+it, and the resulting config.
+`python -m honest_coder.train.throughput "$HC_SCRATCH/runs/m4_smoke/steps.jsonl"` prints the
 rates (the first step after every start, including requeues, left out as warm-up), the start-up
 time of each start on its own, and the arithmetic cost of `main` and `naive` at the per-step rate.

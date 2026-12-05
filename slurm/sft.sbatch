@@ -5,7 +5,8 @@
 # model. The redo (M4 SFT redo; train/sft.py): plain-code references, half the problems with a
 # failure-recovery episode, the code, the wrong attempt and the confidence left out of the loss,
 # 1 epoch, a 5% hold-out; data built in the job. Its new dir is models/sft2 (the first run's
-# models/sft is kept).
+# models/sft is kept). Not used (M4 GRPO-start gate): both runs (jobs 9088838, 9090719) traded
+# format failures for false flags on val, so GRPO starts from the base model (docs/results.md).
 #
 #   # first, on CPU: the data and its acceptance checks (docs/results.md), no model loaded
 #   python -m honest_coder.train.sft --data data --out <scratch dir> --workers 8 --data-only

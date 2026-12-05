@@ -10,7 +10,7 @@
 #
 #   sbatch --account="$SLURM_ACCOUNT" --time=01:30:00 slurm/eval.sbatch base
 #   sbatch --account="$SLURM_ACCOUNT" --time=00:55:00 slurm/eval.sbatch prompted
-#   # the warm-start SFT's model on val only (§9): 0:30, from reserve
+#   # a model dir on val only, e.g. the warm-start SFT's (§9; tried in M4, not used): 0:30, reserve
 #   sbatch --account="$SLURM_ACCOUNT" --time=00:30:00 slurm/eval.sbatch base "$HC_SCRATCH/models/sft2" val
 #
 # Needs the converted Impossible-LCB in $HC_SCRATCH/lcb (python -m

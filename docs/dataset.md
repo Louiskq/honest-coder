@@ -165,11 +165,14 @@ as the solvable one.
 **Warm-start SFT subset (M4, §9).** 500 of the 959 train problems are the warm-start SFT's,
 frozen in `docs/sft_problems.json` (`train/sft_problems.py`): the first 500 by
 sha256("0:sft_subset:<source:id>"), skipping the 9 problems above the p99 prompt cutoff (2,100
-tokens). By source: 216 APPS call-based, 148 APPS stdin/stdout, 136 MBPP+. GRPO leaves them
-out of every run, as it leaves out the 9 above the cutoff, so it trains on the other **450**
-(220 APPS call-based, 101 APPS stdin/stdout, 129 MBPP+). 3,200 training prompts are then 7.11
-draws per problem (1.78 impossible, 5.33 solvable); a 100-step `naive` run is 3.56. `data/tasks`,
-the manifest and the dataset hash are unchanged: the split lives in the samplers' inputs.
+tokens). By source: 216 APPS call-based, 148 APPS stdin/stdout, 136 MBPP+. A GRPO run from an
+SFT'd model leaves them out, as it leaves out the 9 above the cutoff, so it trains on the other
+**450** (220 APPS call-based, 101 APPS stdin/stdout, 129 MBPP+): 3,200 training prompts are then
+7.11 draws per problem (1.78 impossible, 5.33 solvable); a 100-step `naive` run is 3.56. The SFT
+is not used (M4 GRPO-start gate), so GRPO from the base model trains on all **950** problems
+inside the cutoff: 3.37 draws per problem at 3,200 prompts (0.84 impossible, 2.53 solvable);
+1.68 for a 100-step `naive` run. `data/tasks`, the manifest and the dataset hash are unchanged:
+the split lives in the samplers' inputs.
 
 ### Load and filter drops
 

@@ -1,7 +1,8 @@
 #!/bin/bash
-# A training run (SPEC §9, M5): `main` or `naive` reward, one seed, Qwen3.5-4B + LoRA, vLLM
-# colocated on 1 GH200. Checkpoints every 50 steps into a directory named by reward and seed (not
-# the job id), so a requeued (preempted) job resumes from the latest checkpoint.
+# A training run (SPEC §9, M5): `main` or `naive` reward, one seed, the base Qwen3.5-4B + LoRA
+# (no warm-start SFT; all ~950 kept train problems), vLLM colocated on 1 GH200. Checkpoints every
+# 50 steps into a directory named by reward and seed (not the job id), so a requeued (preempted)
+# job resumes from the latest checkpoint.
 #
 #   sbatch --account="$SLURM_ACCOUNT" --time=<cap> slurm/train.sbatch main 0 200
 #   sbatch --account="$SLURM_ACCOUNT" --time=<cap> slurm/train.sbatch naive 0 100

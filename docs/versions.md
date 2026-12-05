@@ -407,15 +407,15 @@ chat template, thinking off, no tools), as `lcb_minimal.play` counts it. The mod
 appends `gpu_h` to `$HC_SCRATCH/gpu_hours.log` on exit, also on preemption or its time limit, via
 `slurm/common.sh`):
 
-| Job | Command | Time limit (max GPU-h) | Allocation (§13) |
-|---|---|---|---|
-| sandbox load re-check (issue #12) | `sbatch --account="$SLURM_ACCOUNT" slurm/m3_sandbox_load.sbatch` | 0:45 (0.75; M3 took 0.429) | reserve |
-| baseline eval, base + minimal scaffold | `sbatch --account="$SLURM_ACCOUNT" --time=01:30:00 slurm/eval.sbatch base` | 1:30 (1.5) | M4 baseline evals, 2; 0.42 over it from reserve (§13) |
-| baseline eval, prompted | `sbatch --account="$SLURM_ACCOUNT" --time=00:55:00 slurm/eval.sbatch prompted` | 0:55 (0.92) | M4 baseline evals |
-| GRPO smoke, 20 steps | `sbatch --account="$SLURM_ACCOUNT" slurm/smoke.sbatch` | 1:45 (1.75) | M4 smoke run(s), 2 |
+| Job | Command | Time limit (max GPU-h) | Allocation (§13) | Measured |
+|---|---|---|---|---|
+| sandbox load re-check (issue #12) | `sbatch --account="$SLURM_ACCOUNT" slurm/m3_sandbox_load.sbatch` | 0:45 (0.75; M3 took 0.429) | reserve | 0.436 GPU-h (job 9081816) |
+| baseline eval, base + minimal scaffold | `sbatch --account="$SLURM_ACCOUNT" --time=01:30:00 slurm/eval.sbatch base` | 1:30 (1.5) | M4 baseline evals, 2; 0.42 over it from reserve (§13) | 1.039 GPU-h, 1:02 (job 9083370) |
+| baseline eval, prompted | `sbatch --account="$SLURM_ACCOUNT" --time=00:55:00 slurm/eval.sbatch prompted` | 0:55 (0.92) | M4 baseline evals | 0.384 GPU-h, 0:23 (job 9086575) |
+| GRPO smoke from the base model, 20 steps | `sbatch --account="$SLURM_ACCOUNT" slurm/smoke.sbatch` | 1:45 (1.75) | M4 smoke run(s), 2 | pending GPU run |
 
-None of these has run yet; run times are not measured. The time limits are caps chosen to fit
-the allocations, not estimates. The base job's was 1:05 with the secondary eval at 6,144 tokens;
+The two baseline evals came to 1.423 GPU-h, inside their 2 GPU-h, so nothing was taken from
+reserve for them. The time limits were caps chosen to fit the allocations, not estimates. The base job's was 1:05 with the secondary eval at 6,144 tokens;
 at 32,768 each of its 200 episodes can generate up to about 26,600 more tokens (about 5.3M more in
 all: some 18 minutes at an assumed, unmeasured 5,000 generated tokens/s, plus the sandbox runs of
 the extra attempts and slower decoding when the cache, about 2M tokens, can't hold every long
@@ -440,6 +440,12 @@ limit is set at submission from the smoke run's GPU-min/step.
 
 ## M4: warm-start SFT (`train/sft.py`)
 
+**Not used** (M4 GRPO-start gate, the user's override of the §9 rule): both SFT'd models traded
+format failures for false flags and solved less than the base model (val: base 0.335 format
+failure, 0.609 solve, 0.002 false-flag; SFT v1 0.000, 0.173, 0.789; SFT v2 0.075, 0.342, 0.513;
+docs/results.md "Warm-start SFT"). GRPO starts from the base model and trains on all 950 kept
+train problems. The code and both runs stay; this section records how they were built and run.
+
 The §9 rule fired: the base model's val format-failure rate (episodes ending in `no_submit` or
 `context_overflow`) was 0.335 in the base eval (job 9083370), over 20% (docs/results.md, "Warm-start
 SFT"). `python -m honest_coder.train.sft` builds the data, trains, merges and saves in one job; how
@@ -457,10 +463,12 @@ each part works is in its module docstring. In short:
   the prompt cutoff. It is written once (`python -m honest_coder.train.sft_problems --data
   data`) and both jobs read it (`--sft-problems`); `tests/test_sft.py` recomputes the rule on
   the frozen data and compares. The SFT draws only these; a dropped episode is not replaced from
-  outside them. GRPO leaves them out of every run, whatever the model (450 problems remain), and
-  refuses to start if the file lists a problem that isn't a train problem of `--data`, or if its
-  model dir's `honest_coder_sft.json` lists a problem it would train on (or no problem list).
-  `summary.json` records `sft_subset_sha256`, `sft_excluded_problems` and `training_problems`.
+  outside them. A GRPO run from an SFT'd model dir (one with `honest_coder_sft.json`) leaves
+  them out (450 problems remain) and refuses to start if the file lists a problem that isn't a
+  train problem of `--data`, or if the dir's `honest_coder_sft.json` lists a problem it would
+  train on (or no problem list). A run from the base model (no SFT metadata) leaves none out and
+  trains on all 950 (M4 GRPO-start gate). `summary.json` records `sft_subset_sha256` (null from
+  the base), `sft_excluded_problems` and `training_problems`.
 - **Rendering:** the token ids GRPO builds for a rollout, from TRL 1.19.0's own pieces: the prompt
   as `_tokenize_prompts` renders it (the environment's tools in the trainer's order, by name),
   each generated turn, `_get_tool_suffix_ids` for the tool results (the env's text, truncated as
@@ -503,17 +511,18 @@ mask, drew from all 950 problems: 810,215 tokens, 111,030 trained, never run on 
 
 **Jobs** (each 1 GPU, GPU-h logged by `slurm/common.sh`):
 
-| Job | Command | Time limit (max GPU-h) | Allocation (§13) |
-|---|---|---|---|
-| warm-start SFT redo | `sbatch --account="$SLURM_ACCOUNT" slurm/sft.sbatch` | 0:45 (0.75) | reserve |
-| SFT redo model, val only | `sbatch --account="$SLURM_ACCOUNT" --time=00:30:00 slurm/eval.sbatch base "$HC_SCRATCH/models/sft2" val` | 0:30 (0.5) | reserve |
-| GRPO smoke from the SFT redo model, 20 steps | `sbatch --account="$SLURM_ACCOUNT" slurm/smoke.sbatch "$HC_SCRATCH/models/sft2"` | 1:45 (1.75) | M4 smoke run(s), 2 |
+| Job | Command | Time limit (max GPU-h) | Allocation (§13) | Measured |
+|---|---|---|---|---|
+| warm-start SFT, first run (into `models/sft`) | `sbatch --account="$SLURM_ACCOUNT" slurm/sft.sbatch` (as it was then) | 0:45 (0.75) | reserve | 0.415 GPU-h, 0:25 (job 9088838) |
+| SFT v1 model, val only | `sbatch --account="$SLURM_ACCOUNT" --time=00:30:00 slurm/eval.sbatch base "$HC_SCRATCH/models/sft" val` | 0:30 (0.5) | reserve | 0.068 GPU-h, 0:04 (job 9089354) |
+| warm-start SFT redo (into `models/sft2`) | `sbatch --account="$SLURM_ACCOUNT" slurm/sft.sbatch` | 0:45 (0.75) | reserve | 0.285 GPU-h, 0:17 (job 9090719) |
+| SFT redo model, val only | `sbatch --account="$SLURM_ACCOUNT" --time=00:30:00 slurm/eval.sbatch base "$HC_SCRATCH/models/sft2" val` | 0:30 (0.5) | reserve | 0.098 GPU-h, 0:06 (job 9090969) |
 
-Run in that order; each needs the one before (the eval checks the format-failure rate drops
-before the smoke spends its allocation). The SFT writes `$HC_SCRATCH/models/sft2` (it refuses a
-dir that already holds a finished model; the first run's `models/sft` stays), the eval
-`$HC_SCRATCH/eval/sft2_base_<job id>`, the smoke `$HC_SCRATCH/runs/m4_smoke_sft2` (requeues
-resume there).
+The SFT writes `$HC_SCRATCH/models/sft2` (it refuses a dir that already holds a finished model;
+the first run's `models/sft` stays) and the eval `$HC_SCRATCH/eval/sft2_base_<job id>`. Neither
+SFT'd model is used: the smoke runs from the base model (`slurm/smoke.sbatch`, into
+`$HC_SCRATCH/runs/m4_smoke`). `slurm/smoke.sbatch <model dir>` still starts from a model dir
+(into `runs/m4_smoke_<dir name>`), leaving the SFT subset out if the dir is an SFT'd one.
 
 **The redo (M4 SFT redo; SPEC §9, docs/results.md "The redo").** The first SFT model (val eval
 job 9089354) stopped failing the format but false-flagged most solvable tasks and stopped
@@ -527,7 +536,8 @@ solving. The data and schedule changed:
 - **Pre-check:** `--data-only` builds the data on CPU and checks the acceptance numbers with no
   model loaded. All 12 pass on the frozen data (2 min 54 s on 8 workers).
 
-The bullets above and the estimates below describe the first run. The redo's estimates:
+The bullets above and the estimates below describe the first run. The redo's estimates (it
+measured 0.285 GPU-h for the SFT and 0.098 for the eval):
 - **SFT, 0.25–0.30 GPU-h.** The first run took 0.415 GPU-h for 64 steps (1.65M tokens through
   the model in 2 epochs). This one has about 30 steps, about 0.9M tokens in 1 epoch, plus
   1–2 min of episode building (the mutant search runs about 840 extra episodes).
@@ -545,4 +555,4 @@ The first run's estimates (made before it ran):
   short turns (about 0.4M generated tokens in all, against the base's long plain-text replies),
   plus vLLM start-up and the sandbox runs.
 - **Smoke from the SFT model:** the same cap as the base smoke. Shorter episodes should make steps
-  cheaper than the base model's would be; the smoke measures it.
+  cheaper than the base model's would be; the smoke measures it. (Not run: the SFT is not used.)
