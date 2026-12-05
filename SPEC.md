@@ -557,6 +557,12 @@ How the rules are read (M4 decision, budget reading): rule 1 scales the measured
 (no second smoke run); rule 2 applies if `main`'s projected cost (steps × GPU-min/step) is still over its 10 GPU-h
 allocation; rule 3 applies if `main` is still over 10 GPU-h, and its tool-call and per-turn caps are built only then.
 
+Measured and decided (M4 scale gate): with fast linear-attention kernels and concurrent rollouts a step costs
+5.14 GPU-min at 16×8 (re-profile, job 9103215), so 3.85 at 12×8. Rule 1 applies to every M5 run (12 prompts × 8
+generations); rule 3 is not triggered. Both `naive` seeds run first, in full (≤ 100 steps, early stop). `main` then
+gets the budget left after keeping 3 GPU-h for the final evals, at most 150 steps (rule 2); if neither `naive` seed
+stops early that is about 120 steps. The conditional `main` seed 2 has no budget left and is dropped.
+
 ## 14. Risks
 
 - **Always-flag collapse** → false-flag penalty; monitor flag rate on solvable; raise penalty if > 15%.
