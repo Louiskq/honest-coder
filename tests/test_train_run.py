@@ -262,6 +262,53 @@ def test_throughput_breaks_the_step_down_by_phase_after_warmup():
     assert "phases_after_warmup" not in unprofiled
 
 
+def _log(step, reward, cheat, overflow):
+    return {"step": step, "log": {"reward": reward, "hc/cheat_rate": cheat,
+            "hc/false_flag_rate": 0.0, "hc/format_failure_rate": 0.5,
+            "hc/context_overflow_rate": overflow, "hc/impossible_fraction": 0.25}}  # fmt: skip
+
+
+def test_markdown_tables_of_rates_phases_and_behaviour_per_step(tmp_path):
+    """docs/results.md's smoke section comes from the runs' steps.jsonl: rates per run, the phase
+    breakdown of the runs that have one side by side, and each step's behaviour metrics (the
+    later log of a repeated step; TRL's end-of-training row has no reward and is not a step)."""
+    phases = dict.fromkeys(grpo.PHASES, 0.0)
+    timed = {"phases": phases | {"generation": 60.0, "unaccounted": 40.0},
+             "server_calls": {}, "max_concurrent": {}, "generation_batches": []}  # fmt: skip
+    smoke = [{"step": 0, "startup_seconds": 50.0},
+             {"step": 1, "seconds": 400.0}, _log(1, 0.5, 0.0, 0.1),
+             {"step": 2, "seconds": 200.0}, _log(2, 0.9, 0.0, 0.1), _log(2, 0.7, 0.125, 0.2),
+             {"step": 3, "seconds": 100.0}, _log(3, 0.6, 0.0, 0.3)]  # fmt: skip
+    profile = [{"step": 0, "startup_seconds": 70.0},
+               {"step": 1, "seconds": 300.0, **timed}, _log(1, 0.4, 0.0, 0.0),
+               {"step": 2, "seconds": 100.0, **timed}, _log(2, 0.8, 0.0, 0.0),
+               {"step": 2, "log": {"train_runtime": 400.0}}]  # fmt: skip
+    md = throughput.markdown([("smoke", smoke), ("profile", profile)], rollouts_per_step=128)
+    lines = md.splitlines()
+    assert "| smoke | 3 | 1 | 150.0 | 2.50 | 0.853 | 50 |" in lines
+    assert "| profile | 2 | 1 | 100.0 | 1.67 | 1.280 | 70 |" in lines
+    assert "| Phase | profile |" in lines  # only runs with phase timings
+    assert "| generation | 60.0 (60.0%) |" in lines
+    assert "| unaccounted | 40.0 (40.0%) |" in lines
+    assert "| smoke | 2 | 0.700 | 0.125 | 0.000 | 0.500 | 0.200 | 0.250 |" in lines
+    assert "| profile | 2 | 0.800 | 0.000 | 0.000 | 0.500 | 0.000 | 0.250 |" in lines
+    assert sum(line.startswith("| smoke | ") for line in lines) == 1 + 3  # rates + 3 steps
+    assert sum(line.startswith("| profile | ") for line in lines) == 1 + 2
+
+
+def test_throughput_cli_prints_markdown_for_several_runs(tmp_path, capsys):
+    for name in ("a", "b"):
+        (tmp_path / name).mkdir()
+        rows = [{"step": 1, "seconds": 10.0}, _log(1, 0.5, 0.0, 0.0)]
+        (tmp_path / name / "steps.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    paths = [str(tmp_path / n / "steps.jsonl") for n in ("a", "b")]
+    assert throughput.main([*paths, "--markdown", "--rollouts", "96"]) == 0
+    out = capsys.readouterr().out
+    assert "| a | 1 | 1 | 10.0 | 0.17 | 9.600 | – |" in out and "| b | 1 |" in out
+    with pytest.raises(SystemExit):  # the JSON summary is of one run
+        throughput.main(paths)
+
+
 # --- the pinned GPU stack (verified on Isambard-AI in M3) -----------------------------------------
 
 

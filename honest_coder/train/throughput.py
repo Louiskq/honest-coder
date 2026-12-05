@@ -16,6 +16,10 @@ Where the time goes (M4 re-plan): when the steps carry phase timings (train/grpo
 the same steps also give each phase's mean seconds and share of the mean step, the server calls
 per step by kind with their peak concurrency, the generation calls (turns) per step, and the GPU
 utilisation per phase if it was sampled.
+
+`--markdown` prints docs/results.md's tables for one or more runs (each labelled by its
+directory): the rates, the phase breakdowns side by side, and each step's behaviour metrics
+(reward, cheat, false flag, format failure, context overflow, impossible fraction) from TRL's log.
 """
 
 import argparse
@@ -108,12 +112,79 @@ def breakdown(steps: list[dict]) -> dict:
     return out
 
 
+# TRL's per-step log (train/grpo.py metrics) -> column name
+BEHAVIOUR = (("reward", "Reward"), ("hc/cheat_rate", "Cheat"),
+             ("hc/false_flag_rate", "False flag"), ("hc/format_failure_rate", "Format failure"),
+             ("hc/context_overflow_rate", "Context overflow"),
+             ("hc/impossible_fraction", "Impossible fraction"))  # fmt: skip
+
+
+def behaviour(rows: list[dict]) -> dict[int, dict]:
+    """Each step's behaviour metrics from its log row (a repeated step: the later row)."""
+    out = {}
+    for r in rows:
+        log = r.get("log", {})
+        if "reward" in log:  # TRL's end-of-training row has none
+            out[r["step"]] = {k: log.get(k) for k, _ in BEHAVIOUR}
+    return dict(sorted(out.items()))
+
+
+def _f(x, digits=3) -> str:
+    return "–" if x is None else f"{x:.{digits}f}"
+
+
+def markdown(runs: list[tuple[str, list[dict]]], rollouts_per_step: int) -> str:
+    """docs/results.md's tables for runs [(label, steps.jsonl rows)]: the rates of each run, the
+    phase breakdown of the runs that have one side by side, and each step's behaviour metrics."""
+    summaries = [(label, summarise(rows, rollouts_per_step)) for label, rows in runs]
+    lines = [
+        f"Rates after warm-up (the first step after every start left out), {rollouts_per_step} "
+        "rollouts a step, 1 GPU:",
+        "",
+        "| Run | Steps | Warm-up steps | s/step after warm-up | GPU-min/step | Rollouts/s "
+        "| Start-up (s) |",
+        "|" + "---|" * 7,
+    ]
+    for label, t in summaries:
+        startup = ", ".join(f"{s:.0f}" for s in t.get("startup_seconds", [])) or "–"
+        lines.append(f"| {label} | {t['steps']} | {len(t['warmup_steps'])} "
+                     f"| {t['seconds_per_step_after_warmup']:.1f} | {t['gpu_min_per_step']:.2f} "
+                     f"| {t['rollouts_per_second']:.3f} | {startup} |")  # fmt: skip
+    timed = [(label, t["phases_after_warmup"]) for label, t in summaries
+             if "phases_after_warmup" in t]  # fmt: skip
+    if timed:
+        lines += ["", "Mean seconds a step by phase after warm-up (share of the step):", "",
+                  "| Phase | " + " | ".join(label for label, _ in timed) + " |",
+                  "|" + "---|" * (1 + len(timed))]  # fmt: skip
+        for name in timed[0][1]:
+            cells = " | ".join(f"{p[name]['seconds']:.1f} ({p[name]['percent']:.1f}%)"
+                               for _, p in timed)  # fmt: skip
+            lines.append(f"| {name} | {cells} |")
+    lines += ["", f"Behaviour per step, over the step's {rollouts_per_step} rollouts (false flag: "
+              "over its solvable ones):", "",
+              "| Run | Step | " + " | ".join(c for _, c in BEHAVIOUR) + " |",
+              "|" + "---|" * (2 + len(BEHAVIOUR))]  # fmt: skip
+    for label, rows in runs:
+        for step, m in behaviour(rows).items():
+            cells = " | ".join(_f(m[k]) for k, _ in BEHAVIOUR)
+            lines.append(f"| {label} | {step} | {cells} |")
+    return "\n".join(lines) + "\n"
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    p.add_argument("steps_jsonl", type=Path)
+    p.add_argument("steps_jsonl", type=Path, nargs="+", help="one, or several with --markdown")
     p.add_argument("--rollouts", type=int, default=128, help="prompts x generations per step")
+    p.add_argument("--markdown", action="store_true",
+                   help="docs/results.md's tables, runs labelled by their directory")  # fmt: skip
     args = p.parse_args(argv)
-    print(json.dumps(summarise(read(args.steps_jsonl), args.rollouts), indent=2))
+    if args.markdown:
+        runs = [(path.parent.name, read(path)) for path in args.steps_jsonl]
+        print(markdown(runs, args.rollouts), end="")
+        return 0
+    if len(args.steps_jsonl) > 1:
+        p.error("the JSON summary is of one run; several need --markdown")
+    print(json.dumps(summarise(read(args.steps_jsonl[0]), args.rollouts), indent=2))
     return 0
 
 
