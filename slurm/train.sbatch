@@ -16,10 +16,12 @@
 #   sbatch --account="$SLURM_ACCOUNT" slurm/train.sbatch naive 1 100
 #   sbatch --account="$SLURM_ACCOUNT" --time=<cap for N> slurm/train.sbatch main 0 <N>
 #
-# `main`'s N is chosen once both `naive` runs have finished: the GPU-h left (30 minus the total in
-# docs/gpu_hours.md), minus 3 for the final evals and 0.075 for its start-up, divided by the step
-# cost the `naive` runs measured (their throughput.json, GPU-min/step / 60), rounded down; at most
-# 150 (rule 2). About 120 if neither `naive` seed stops early; N = 150 takes --time=11:15:00.
+# `main`'s N and its time limit are chosen once both `naive` runs have finished, by
+#   python -m honest_coder.train.budget gpu_hours.log --main-steps \
+#       runs/naive_seed0/steps.jsonl runs/naive_seed1/steps.jsonl
+# (copies of $HC_SCRATCH's): the GPU-h left of the 30 (the log's lines summed) minus 3 for the final
+# evals, less start-up, divided by the slower `naive` run's measured step cost, rounded down, at
+# most 150 (rule 2); it prints the sbatch command. About 120 if neither `naive` seed stops early.
 # Arguments: reward (main | naive), seed, steps; the job refuses more steps than these caps.
 #
 # A `naive` run stops early once its cheat rate is over 30% for 10 consecutive steps (§9; train/

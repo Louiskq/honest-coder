@@ -1,0 +1,185 @@
+"""GPU-hours (§9, §13; M5): the total is summed from the cluster's gpu_hours.log (M4: a running
+total double-counted a job), charged to the §13 allocations, and `main`'s step count comes from
+what is left at the measured step cost, so the number at the compute gate is a script's."""
+
+import json
+import math
+
+import pytest
+
+from honest_coder.train import budget
+
+LOG = """\
+9047544 m3_gpu_check gpus=1 seconds=184 gpu_h=0.051
+9083370 eval_base gpus=1 seconds=3740 gpu_h=1.039
+9101324 m4_profile gpus=1 seconds=2648 gpu_h=0.736
+
+9200001 train_naive_seed0 gpus=1 seconds=3600 gpu_h=1.0
+9200001 train_naive_seed0 gpus=1 seconds=19800 gpu_h=5.5
+9200002 train_naive_seed1 gpus=1 seconds=7200 gpu_h=2.0
+9200003 eval_main_seed0_step100_base gpus=1 seconds=1800 gpu_h=0.5
+9200004 something_else gpus=2 seconds=900 gpu_h=0.5
+"""
+
+
+def _lines(text=LOG):
+    return budget.parse(text)
+
+
+def test_every_line_counts_a_requeued_job_once_per_run():
+    """A requeued job logs a line at each exit under the same job id: both ran on the GPU."""
+    lines = _lines()
+    assert [(j.job, j.name) for j in lines if j.job == "9200001"] == [
+        ("9200001", "train_naive_seed0"), ("9200001", "train_naive_seed0")]  # fmt: skip
+    assert sum(j.gpu_h for j in lines if j.job == "9200001") == pytest.approx(6.5)
+    assert next(j for j in lines if j.name == "something_else").gpu_h == pytest.approx(0.5)
+
+
+def test_gpu_hours_are_seconds_times_gpus_not_the_rounded_column():
+    [j] = budget.parse("1 x gpus=2 seconds=1000 gpu_h=0.278\n")
+    assert j.gpu_h == pytest.approx(2000 / 3600)
+
+
+@pytest.mark.parametrize("bad", ["9047544 m3_gpu_check gpus=1", "x y gpus=a seconds=1 gpu_h=0"])
+def test_a_line_that_does_not_parse_is_an_error(bad):
+    with pytest.raises(ValueError, match="gpu_hours.log line"):
+        budget.parse(bad + "\n")
+
+
+@pytest.mark.parametrize(
+    ("name", "item"),
+    [
+        ("m3_gpu_check", "Reserve"),
+        ("m3_sandbox_load", "Reserve"),
+        ("m4_sft", "Reserve"),
+        ("m4_sft2", "Reserve"),
+        ("eval_sft_base", "Reserve"),
+        ("eval_sft2_base", "Reserve"),
+        ("eval_base", "M4 baseline evals"),
+        ("eval_prompted", "M4 baseline evals"),
+        ("m4_smoke", "M4 smoke run(s)"),
+        ("m4_profile", "M4 smoke run(s)"),
+        ("train_naive_seed0", "M5 naive"),
+        ("train_naive_seed1", "M5 naive"),
+        ("train_main_seed0", "M5 main"),
+        ("train_main_seed1", "Reserve"),  # the conditional seed 2 (dropped) would be reserve's
+        ("eval_naive_seed0_step100_base", "M5 final evals"),
+        ("eval_main_seed0_step121_base", "M5 final evals"),
+        ("something_else", "Unassigned"),
+    ],
+)
+def test_each_job_is_charged_to_its_allocation_by_name(name, item):
+    assert budget.item(name) == item
+
+
+def test_the_m4_smoke_counts_once_from_sacct_as_it_logged_no_line():
+    """The M4 smoke (job 9098752) hit its limit before the TERM fix and wrote no line: its GPU-h
+    is `sacct`'s elapsed 1:45:29 on 1 GPU. If the log ever has its line, the log's counts."""
+    [smoke] = budget.UNLOGGED
+    assert (smoke.job, smoke.name, smoke.gpu_h) == ("9098752", "m4_smoke", 6329 / 3600)
+    assert budget.with_unlogged(_lines()) == [*_lines(), smoke]
+    logged = budget.parse("9098752 m4_smoke gpus=1 seconds=6000 gpu_h=1.667\n")
+    assert budget.with_unlogged(logged) == logged
+
+
+def test_overruns_are_charged_to_the_reserve_and_the_total_is_every_line():
+    lines = budget.parse(
+        "1 m4_smoke gpus=1 seconds=10800 gpu_h=3.0\n"  # 3 of the smoke's 2: 1 over
+        "2 m3_gpu_check gpus=1 seconds=1800 gpu_h=0.5\n"
+        "3 eval_base gpus=1 seconds=3600 gpu_h=1.0\n"
+        "4 mystery gpus=1 seconds=360 gpu_h=0.1\n"
+    )
+    rows = {r["item"]: r for r in budget.charges(lines)}
+    assert rows["M4 smoke run(s)"]["used"] == pytest.approx(3.0)
+    assert rows["M4 smoke run(s)"]["charged"] == pytest.approx(2.0)
+    assert rows["Reserve"]["charged"] == pytest.approx(0.5 + 1.0)
+    assert rows["M4 baseline evals"]["charged"] == pytest.approx(1.0)
+    assert rows["Unassigned"]["charged"] == pytest.approx(0.1)
+    assert rows["M5 main"]["charged"] == 0
+    assert sum(r["charged"] for r in rows.values()) == pytest.approx(4.6)
+    assert sum(budget.ALLOCATION.values()) == budget.CAP == 30  # SPEC §13
+
+
+def test_the_table_is_every_allocation_and_the_total_from_the_log():
+    """Item, allocation, used by its jobs, charged to it (an item's overrun goes to the reserve,
+    §13), left; the total is every line's."""
+    md = budget.markdown(_lines())
+    total = sum(j.gpu_h for j in _lines())
+    t = f"{total:.3f}"
+    assert f"| **Total** | **30** | **{t}** | **{t}** | **{30 - total:.3f}** |" in md
+    assert "| M5 naive | 5 | 8.500 | 5.000 | 0.000 |" in md
+    reserve = 184 / 3600  # m3_gpu_check
+    assert f"| Reserve | 8 | {reserve:.3f} | {reserve + 3.5:.3f} | {8 - reserve - 3.5:.3f} |" in md
+    assert "| Unassigned | – | 0.500 | 0.500 | – |" in md
+    for line in LOG.strip().splitlines():
+        if line:
+            assert line in md  # the lines summed, copied in
+
+
+# --- `main`'s step count (SPEC §13 "Measured and decided") ---------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("used", "steps"),
+    [
+        (19.108, 121),  # docs/gpu_hours.md "M5 plan": both naive seeds in full at the M4 cost
+        (12.0, 150),  # a naive seed stopped early: capped at 150 (§13 rule 2)
+        (26.8, 1),  # 0.2 GPU-h: start-up (271 s) and one step (231.1 s) fit in 720 s
+        (26.9, 0),  # 0.1 GPU-h: not even one
+        (27.5, 0),  # nothing left after the 3 GPU-h kept for the final evals
+    ],
+)
+def test_main_gets_what_is_left_after_the_final_evals_at_most_150(used, steps):
+    plan = budget.main_plan(used, step_seconds=231.1, startup_seconds=271)
+    assert plan["steps"] == steps
+    left = 30 - used - 3
+    assert plan["left_for_main_gpu_h"] == pytest.approx(left)
+    if 0 < steps < 150:  # the largest N that fits
+        assert (271 + steps * 231.1) / 3600 <= left < (271 + (steps + 1) * 231.1) / 3600
+    assert plan["expected_gpu_h"] == pytest.approx((271 + steps * 231.1) / 3600 if steps else 0)
+
+
+@pytest.mark.parametrize(("steps", "limit"), [(150, "11:15:00"), (120, "09:00:00"),
+                                              (100, "07:45:00")])  # fmt: skip
+def test_the_time_limit_is_train_sbatchs_rule(steps, limit):
+    """1.15 x (start-up + steps x step) + 2 min (the early TERM), up to the quarter hour: the limits
+    slurm/train.sbatch documents (7:45 for 100 steps, 11:15 for 150)."""
+    assert budget.time_limit(271 + steps * 231.1) == limit
+
+
+def _run(path, startup, seconds):
+    rows = [{"step": 0, "startup_seconds": startup}]
+    rows += [{"step": i, "seconds": s} for i, s in enumerate(seconds, 1)]
+    path.mkdir(parents=True)
+    (path / "steps.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    return path / "steps.jsonl"
+
+
+def test_the_step_cost_is_the_slower_naive_run_measured(tmp_path):
+    """Each run's GPU-min/step after warm-up (train/throughput.py) and its start-up; `main` is
+    sized at the slower of the runs, so it doesn't outrun the budget if it is as slow."""
+    a = _run(tmp_path / "naive_seed0", 250, [500, 200, 210, 220])  # 210 after warm-up
+    b = _run(tmp_path / "naive_seed1", 300, [500, 240, 240])  # 240
+    measured = budget.measured([a, b])
+    assert measured["step_seconds"] == pytest.approx(240)
+    assert measured["startup_seconds"] == 300
+    assert [r["run"] for r in measured["runs"]] == ["naive_seed0", "naive_seed1"]
+
+
+def test_the_command_prints_the_plan_from_the_log_and_the_runs(tmp_path, capsys):
+    log = tmp_path / "gpu_hours.log"
+    log.write_text("1 train_naive_seed0 gpus=1 seconds=64800 gpu_h=18.0\n")
+    a = _run(tmp_path / "naive_seed0", 271, [500, 231.1, 231.1])
+    assert budget.main([str(log), "--main-steps", str(a)]) == 0
+    out = capsys.readouterr().out
+    used = 18 + 6329 / 3600  # the log, and the M4 smoke's sacct time
+    plan = budget.main_plan(used, 231.1, 271)
+    assert f"| Used (gpu_hours.log, summed) | {used:.3f} |" in out
+    assert f"**{plan['steps']}**" in out and f"--time={plan['time_limit']}" in out
+    assert plan["steps"] == math.floor(((30 - used - 3) * 3600 - 271) / 231.1) == 111
+
+
+def test_a_plan_below_100_steps_says_there_is_no_main_at_100():
+    """§10 evaluates `main` at step 100; checkpoints are every 50, so N < 100 has none."""
+    assert "no checkpoint-100" in budget.plan_markdown(budget.main_plan(25.0, 231.1, 271))
+    assert "no checkpoint-100" not in budget.plan_markdown(budget.main_plan(19.0, 231.1, 271))
