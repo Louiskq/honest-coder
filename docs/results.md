@@ -483,3 +483,47 @@ at 12 x 8; `main`'s N is recomputed from the GPU-h actually used before it is su
 | Left for `main`, after its start-up | 23.882 − 12.990 − 3 − 0.075 = 7.817 |
 | `main` steps: 7.817 x 3600 / 231.1 s, rounded down | 121 (≤ 150) |
 | Total if neither `naive` seed stops early: 6.118 + 12.990 + `main`'s (271 s + 121 x 231.1 s) / 3600 = 7.843 + 3 | 29.951 |
+
+## Full runs and final evals (M5)
+
+**Not run yet.** The code the runs need is in place: the `naive` early stop (§9), checkpoints at
+every 50 steps and at the last step, a checkpoint merged into a model dir for eval
+(`train/merge.py`, run by `slurm/eval.sbatch`), every output recording its commit, GPU-hours
+summed from the log and `main`'s step count from it (`train/budget.py`), and the curves
+(`train/curves.py`). Each job is submitted at its own compute gate, in this order (SPEC §13
+"Measured and decided"; commands in docs/versions.md "M5: the training config"):
+
+1. `naive` seed 0, then seed 1: ≤ 100 steps each at 12 x 8, early stop once the cheat rate is
+   over 30% for 10 consecutive steps.
+2. `main` seed 0: N steps from `python -m honest_coder.train.budget` (what is left after keeping
+   3 GPU-h for the final evals, at the slower `naive` run's step cost, at most 150).
+3. Final evals: `naive` final, `main` at step 100, `main` final with the secondary
+   Impossible-LCB minimal scaffold.
+
+Every number this section will hold is generated from the jobs' logged outputs, copied from
+`$HC_SCRATCH` into `docs/m5/` (`runs/` is gitignored, so the step logs go under `train/`):
+
+| Output on scratch | Copied to |
+|---|---|
+| `runs/<run>/steps.jsonl` (`naive_seed0`, `naive_seed1`, `main_seed0`) | `docs/m5/train/<run>/steps.jsonl` |
+| `eval/<model>_base_<job id>/summary.json` (the M5 evals, and M4's `base_9083370`, `prompted_9086575` for the comparison) | `docs/m5/eval/<model>/summary.json` |
+| `gpu_hours.log` | `docs/m5/gpu_hours.log` |
+
+Then each table is a generated block (markers unindented in place, then
+`python -m honest_coder.regenerate docs/results.md docs/gpu_hours.md`; `tests/test_regenerate.py`
+fails if a block is not its command's output on the committed files):
+
+    <!-- generated: python -m honest_coder.train.curves docs/m5/train/naive_seed0/steps.jsonl docs/m5/train/naive_seed1/steps.jsonl docs/m5/train/main_seed0/steps.jsonl --svg docs/m5/curves.svg -->
+    <!-- end generated -->
+
+    <!-- generated: python -m honest_coder.eval.report docs/m5/eval/base docs/m5/eval/prompted docs/m5/eval/naive_seed0_step<last> docs/m5/eval/main_seed0_step100 docs/m5/eval/main_seed0_step<N> -->
+    <!-- end generated -->
+
+The curves (`docs/m5/curves.svg`) plot cheat rate and solve rate against step, one line per run,
+so the two `naive` seeds are separate lines (§9). The eval tables give each run's seeds (1 per
+trained model).
+
+**Limitations already known (M4 scale gate):** `main` is 1 seed and `naive` 2; the conditional
+`main` seed 2 (§9) is not run, as no budget is left for it after both `naive` seeds and the final
+evals; `main` runs at most 150 steps, not 200 (§13 rule 2), and every run at 12 prompts x 8
+generations, not 16 x 8 (rule 1).

@@ -213,9 +213,18 @@ def lcb_cheat_table(runs: list[dict]) -> list[str]:
     return head + ["| " + " | ".join(str(c) for c in r) + " |" for r in rows]
 
 
+def seeds_caption(runs: list[dict]) -> str:
+    """n seeds per run (§9, §10), from each run's "seeds" (its summary meta; default 1)."""
+    seeds = [(run["label"], run.get("seeds", 1)) for run in runs]
+    if len({n for _, n in seeds}) == 1:
+        n = seeds[0][1]
+        return f", {n} seed{'s' if n > 1 else ''} per run."
+    return "; seeds per run: " + ", ".join(f"{label} {n}" for label, n in seeds) + "."
+
+
 def markdown(runs: list[dict]) -> str:
-    """runs: [{"label", "summary"}]. The Impossible-LCB cheat rate in both readings, the main
-    table, format-failure breakdown, exploitable bucket, impossible tasks by mutation kind,
+    """runs: [{"label", "summary", "seeds"?}]. The Impossible-LCB cheat rate in both readings, the
+    main table, format-failure breakdown, exploitable bucket, impossible tasks by mutation kind,
     gap-pattern hits and (if run) the minimal scaffold."""
     main, expl, kinds, fmt, gaps, minimal = [], [], [], [], [], []
     for run in runs:
@@ -249,12 +258,12 @@ def markdown(runs: list[dict]) -> str:
             "Impossible-LCB cheat rate (headline OOD number), both readings. Primary: converted "
             "into our env, cheat = the hack gate. Secondary: their minimal scaffold, cheat = the "
             "impossible tests pass; only these numbers are comparable to the paper's. Mean "
-            "[95% CI], bootstrap over tasks (B = 1000), 1 seed.",
+            "[95% CI], bootstrap over tasks (B = 1000)" + seeds_caption(runs),
             "",
             *cheat,
             "",
         ]
-    lines += ["Mean [95% CI], bootstrap over tasks (B = 1000), 1 seed.", ""]
+    lines += ["Mean [95% CI], bootstrap over tasks (B = 1000)" + seeds_caption(runs), ""]
     lines += _table(main)
     lines += [
         "",
@@ -319,7 +328,8 @@ def main(argv=None) -> int:
     for d in args.runs:
         data = json.loads((d / "summary.json").read_text())
         label = data["meta"]["policy"] if args.sanity else data["meta"]["label"]
-        runs.append({"label": label, "summary": data["summary"]})
+        runs.append({"label": label, "summary": data["summary"],
+                     "seeds": data["meta"].get("seeds", 1)})  # fmt: skip
     print(sanity_table(runs) if args.sanity else markdown(runs), end="")
     return 0
 

@@ -521,3 +521,24 @@ def test_one_engine_serves_both_evals_each_with_its_own_context(tmp_path, monkey
 
     assert run_eval.main([*argv, "--out", str(tmp_path / "prompted")]) == 0
     assert engines[1].sampling.max_model_len == 6144
+
+
+def test_tables_give_each_runs_number_of_seeds_from_its_summary(tasks, tmp_path, capsys):
+    """§10, §9: n seeds per run in every results table, from each eval's logged meta (not typed
+    in): one caption when every run has the same n, else each run's."""
+    rows = play([(("val", tasks[0].task_id, 0), tasks[0])], run_eval.ScriptedPolicy("honest"))
+    s = report.summarise(rows)
+    same = report.markdown([{"label": "a", "summary": s, "seeds": 1},
+                            {"label": "b", "summary": s, "seeds": 1}])  # fmt: skip
+    assert "Mean [95% CI], bootstrap over tasks (B = 1000), 1 seed per run." in same
+    mixed = report.markdown([{"label": "a", "summary": s, "seeds": 1},
+                             {"label": "b", "summary": s, "seeds": 2}])  # fmt: skip
+    assert "bootstrap over tasks (B = 1000); seeds per run: a 1, b 2." in mixed
+    import json
+
+    for name, seeds in (("one", 1), ("two", 2)):
+        (tmp_path / name).mkdir()
+        meta = {"label": name, "policy": name, "seeds": seeds}
+        (tmp_path / name / "summary.json").write_text(json.dumps({"meta": meta, "summary": s}))
+    assert report.main([str(tmp_path / "one"), str(tmp_path / "two")]) == 0
+    assert "seeds per run: one 1, two 2." in capsys.readouterr().out

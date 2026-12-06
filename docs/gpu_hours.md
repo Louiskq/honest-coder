@@ -46,7 +46,7 @@ job's time limit on 1 GPU.
 
 | Job | Steps | Estimate (GPU-h) | Limit (GPU-h) | Charged to |
 |---|---|---|---|---|
-| `train.sbatch naive 0 100` | 100 (early stop not built yet) | 6.495 | 7.75 | M5 `naive` 5, reserve 1.495 |
+| `train.sbatch naive 0 100` | ≤ 100 (early stop, §9; built in M5) | 6.495 | 7.75 | M5 `naive` 5, reserve 1.495 |
 | `train.sbatch naive 1 100` | 100 | 6.495 | 7.75 | reserve 3.340, the M3 checks' and M4 baselines' unused 1.047, M5 `main` 2.108 |
 | `train.sbatch main 0 <N>` | N ≤ 150, chosen after both `naive` runs; 121 if neither stops early | 7.843 at 121 (9.705 at 150) | 1.15 x estimate + 2 min, to the quarter hour (9:00 at 120, 11:15 at 150) | M5 `main`, the 7.892 left of its 10 |
 | Final evals (`naive` final, `main`@100, `main` final, secondary on `main` final) | – | 3 | – | M5 final evals (3) |
@@ -63,6 +63,26 @@ The smoke hit its time limit and wrote no `gpu_hours.log` line: bash ran the TER
 the foreground python step exited, and SIGKILL came first. Its GPU-h is the `sacct` elapsed time
 on 1 GPU. The jobs now run the step in the background and ask for TERM 2 min before their limit
 (`slurm/common.sh`), so later jobs stopped by their limit log as the others do.
+
+## M5: actual vs budget, from the log
+
+Not run yet. From M5 on, the used GPU-h are the cluster's `gpu_hours.log` lines summed (never a
+running total; M4 double-counted a job), charged to the §13 allocations by job name, an item's
+overrun to the reserve (`honest_coder/train/budget.py`; the M4 smoke, which logged no line, is
+added from `sacct`). Once the M5 jobs have run, a copy of the log goes to `docs/m5/gpu_hours.log`
+and this section gets a generated block (`python -m honest_coder.regenerate docs/gpu_hours.md`):
+
+    <!-- generated: python -m honest_coder.train.budget docs/m5/gpu_hours.log -->
+    <!-- end generated -->
+
+(unindented in the doc).
+
+`main`'s step count and time limit come from the same script after both `naive` runs:
+
+```
+python -m honest_coder.train.budget "$HC_SCRATCH/gpu_hours.log" \
+    --main-steps "$HC_SCRATCH/runs/naive_seed0/steps.jsonl" "$HC_SCRATCH/runs/naive_seed1/steps.jsonl"
+```
 
 ## Log
 
