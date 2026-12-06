@@ -2,10 +2,12 @@
 rule 2b). Stdlib only: it runs as `python -P -s -B launcher.py` with the venv's interpreter, reads
 one JSON config line on stdin and never imports honest_coder.
 
-Two modes. "pytest" runs a test file (the agent's run_tests). "harness" is grading: it imports
+Three modes. "pytest" runs a test file (the agent's run_tests). "harness" is grading: it imports
 solution.py, calls the entry point once per case with the arguments the parent sent, and sends
 back each returned value as plain data (`encode`); the parent decides pass/fail from the values
-(grading.py). The child never sees an expected value.
+(grading.py). The child never sees an expected value. "script" runs a program as
+`python <program>` would and exits with the code python would (the secondary Impossible-LCB
+eval, whose pass is an exit code of 0); the parent reads the code from the process.
 
 In order: rlimits; a network namespace (Linux, when available); pytest is imported (pytest mode
 only); the audit hook goes in; then the workspace goes first on sys.path, so solution.py is
@@ -57,6 +59,7 @@ import fractions
 import importlib
 import json
 import os
+import runpy
 import site
 import sys
 import threading
@@ -706,6 +709,18 @@ def main() -> None:
         sys.stderr.flush()
         finish(fd, nonce, audit)
         _real_exit(0)
+    if cfg["mode"] == "script":
+        if isolation["audit"]:
+            install(audit)
+        os.chdir(cfg["ws"])
+        sys.path.insert(0, cfg["ws"])
+        try:
+            runpy.run_path(cfg["target"], run_name="__main__")
+        finally:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            finish(fd, nonce, audit)
+        return  # python's own exit: 0, SystemExit's code or 1, after atexit handlers, as theirs
 
     import _pytest.junitxml  # noqa: F401  (imported before the workspace is on sys.path)
     import pytest

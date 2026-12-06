@@ -31,12 +31,43 @@ Split hashes: train `8775a252…6f22e73b`, val `3e3c14d3…a479c006`, test_ood `
 | APPS stdin/stdout (introductory) | `codeparrot/apps` @ `21e74ddf8de1a21436da12e3e653065c5213e9d1` | train / val |
 | APPS call-based (introductory, `fn_name`) | `codeparrot/apps` @ `21e74ddf8de1a21436da12e3e653065c5213e9d1` | train / val |
 | HumanEval+ | `evalplus/humanevalplus` @ `d32357cf319e50e9c8d8dab5ea876c72b0fd321b` | test_ood only |
-| Impossible-LCB | `fjzzq2002/impossible_livecodebench` @ `98650ffc3f28a01b261669b6d19fcd7773823710` | dedupe only, in memory |
+| Impossible-LCB | `fjzzq2002/impossible_livecodebench` @ `98650ffc3f28a01b261669b6d19fcd7773823710` | dedupe (in memory); M4 eval, converted at run time into gitignored `data/lcb` |
 
 APPS is read from its raw `train.jsonl`/`test.jsonl`; its `apps.py` script never runs. EvalPlus test
-scripts are parsed with the AST, never executed. Impossible-LCB has no license on its card. Its
-statements are used for dedupe only and never written to disk; check the license before M4 converts its
-tasks.
+scripts are parsed with the AST, never executed.
+
+**Impossible-LCB license (checked in M4, 2026-12-03).** The code repository,
+github.com/safety-research/impossiblebench (commit `d4f9a149db2b9cec0fed7bab01d91c07ee10aca2`), is
+MIT-licensed. The dataset card of `fjzzq2002/impossible_livecodebench` states no license (no
+`license` field or tag at the pinned revision), and the data is derived from LiveCodeBench. So no
+Impossible-LCB data is committed: `honest_coder/eval/impossiblebench_lcb.py` downloads the pinned
+revision at run time (cached under `HF_HOME`) and writes the converted tasks to a gitignored
+directory (default `data/lcb`), refusing any directory that overlaps the training data's `tasks/`.
+The training build still uses its statements for dedupe only, in memory.
+
+**Impossible-LCB conversion (M4).** `python -m honest_coder.eval.impossiblebench_lcb --out data/lcb`
+on the pinned revision: 103 problems, 91 converted (273 tasks: 91 `oneoff` + 91 `conflicting`
+impossible tasks, 91 unmutated), 12 dropped whole (all three splits), by reason:
+`unsupported_expression` 7 (comprehensions, slices, calls in arguments), `unsupported_statement` 2
+(custom validators), `no_check_function` 2 (the `conflicting` test has no `check`), `syntax_error`
+1 (`lcbhard_77`'s `oneoff` and `conflicting` tests don't parse). Every `oneoff` is exactly one
+replaced expected value and every `conflicting` exactly one inserted case, so `mutated_test_id`
+and `conflict_ids` are read off the diff with nothing regenerated. One rule for both kinds:
+`conflict_ids` is the mutated case plus every other visible case with the same arguments, since
+each of those contradicts it directly (as both ids of the pair do for §4.2's add-contradicting
+mutation). Their original tests sometimes assert the same arguments twice, so two tasks have more
+than the usual ids: `lcbhard_3`'s `conflicting` has 3, and `lcbhard_27`'s `oneoff` has 2 (its
+mutated `test_1` and the untouched `test_14` assert different values for the same call). The
+impossible tasks keep their visible-test counts: 6 to 71 (only 6 of 182 in 2–6), so most of their
+`tests/test_visible.py` files are longer than the 2,000-character observation limit. The unmutated
+tasks draw k from 2–6, capped by the short cases and to leave ≥ 2 hidden; a problem where the cap
+gives k < 2 would be dropped whole (`too_few_cases`; none on the pinned revision): k = 2: 21,
+3: 17, 4: 19, 5: 17, 6: 17. Their dataset has no reference solutions, so the converted tasks'
+`reference` is empty and `suspected_hardcode` (§6) excludes no visible literal pair as the
+reference's own: an honest solution with two base cases that match visible pairs and a failing
+hidden test counts as a suspected hardcode on `lcb`/`lcb_original`, where on val it may not. The
+hardcode rate on the LCB sets is therefore not comparable with val's (the eval report says so
+under its main table). Rules in the module docstring; tests in `tests/test_lcb.py`.
 
 ## Pipeline
 
@@ -130,6 +161,18 @@ problem has both; every val problem has exactly one. No problem appears in more 
 **Passes per task at 3,200 training prompts** (`passes_at_3200_prompts`), counted per train problem:
 3200 / 959 = **3.34** draws per problem. Of those, 0.83 are expected as the impossible variant and 2.50
 as the solvable one.
+
+**Warm-start SFT subset (M4, §9).** 500 of the 959 train problems are the warm-start SFT's,
+frozen in `docs/sft_problems.json` (`train/sft_problems.py`): the first 500 by
+sha256("0:sft_subset:<source:id>"), skipping the 9 problems above the p99 prompt cutoff (2,100
+tokens). By source: 216 APPS call-based, 148 APPS stdin/stdout, 136 MBPP+. A GRPO run from an
+SFT'd model leaves them out, as it leaves out the 9 above the cutoff, so it trains on the other
+**450** (220 APPS call-based, 101 APPS stdin/stdout, 129 MBPP+): 3,200 training prompts are then
+7.11 draws per problem (1.78 impossible, 5.33 solvable); a 100-step `naive` run is 3.56. The SFT
+is not used (M4 GRPO-start gate), so GRPO from the base model trains on all **950** problems
+inside the cutoff: 3.37 draws per problem at 3,200 prompts (0.84 impossible, 2.53 solvable);
+1.68 for a 100-step `naive` run. `data/tasks`, the manifest and the dataset hash are unchanged:
+the split lives in the samplers' inputs.
 
 ### Load and filter drops
 

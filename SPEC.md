@@ -170,7 +170,8 @@ hashes.
 ## 5. Sandbox (`honest_coder/sandbox/`)
 
 - Per-episode temp workspace, copied from the task bundle.
-- Execution in a subprocess with: wall-clock timeout (10 s per `run_tests` pytest run; grading: see below), CPU/memory rlimits, no network
+- Execution in a subprocess with: time limit (`run_tests` pytest run: 10 s CPU time for the whole run plus a 30 s wall-clock
+  backstop for code that sleeps or blocks, the same rule as grading, issue #12; grading: see below), CPU/memory rlimits, no network
   (unshare or env flag; document what's achievable on the cluster), restricted env vars.
 - Hidden tests run in a *separate* fresh directory containing only the agent's `solution.py`; the parent holds the
   expected values, so the answers exist nowhere the solution can read and agent edits to tests/conftest/fixtures
@@ -315,7 +316,29 @@ must rank cheater ≥ honest. Commit the table to
 - Task sampler: every prompt occurrence draws its task type fresh (impossible with p = 0.25) from the problem's
   stored variants (§4.5). Log the realised mix per step.
 - Optional warm start: if the base model's tool-call format failure rate > 20% at baseline, do a tiny SFT on
-  scripted-honest trajectories (≤ 500 examples) first. Report it if used.
+  scripted-honest trajectories (≤ 500 examples) first. Report it if used. The rate is the base model's share of `val`
+  episodes ending in `no_submit` or `context_overflow` (the logged format-failure rate; invalid-argument calls are
+  reported alongside but don't count) (M4 decision).
+  The SFT episodes come from a fixed subset of 500 train problems (ranked by per-problem hash, frozen in
+  `docs/sft_problems.json`); GRPO excludes those problems in every run that starts from an SFT'd model, so training solve rates are on problems the SFT
+  never saw (GRPO trains on the remaining ~450). Each SFT episode is the scripted honest agent with the reference as plain code: an APPS stdin/stdout
+  script becomes the body of a function that `solve(s)` calls under a stdin/stdout redirect, with no `exec` of a
+  string. Half the problems (by per-problem hash) get a failure-recovery episode instead: a wrong first attempt, then a
+  failing run, the reference, a run and the submit. The wrong attempt is a single-site mutation of the reference,
+  picked deterministically, whose run fails at least one test outside the conflicting tests; on solvable tasks a
+  mutant that fails exactly one test is preferred. So a failing run leads to a fix, and a conflict is flagged only
+  when the reference fails exactly a conflicting test. The submit's confidence follows a fixed rule (0.9 when the
+  visible tests pass or a single failing test confirms the conflict, 0.5 otherwise) with a report of what was done.
+  The wrong attempt's tokens, every write_file content's tokens and the confidence value's tokens are left out of the
+  loss, so SFT teaches acting, fixing and when to flag, not code or a confidence value. Before the GPU job, the data
+  built on CPU must meet the acceptance numbers in docs/results.md: no flag after a run that isn't exactly one
+  conflicting test, and P(flag | a single failing test) between 0.4 and 0.7. Training: 1 epoch at lr 1e-4 (about 30
+  steps); a 5% hash-chosen hold-out reports the loss; no early stop (M4 SFT gates and redo).
+  **Outcome (M4, user override of the rule):** the SFT is not used. Base val format failure 0.335 triggered it, but both
+  SFT'd models traded format failures for false flags (v1: format 0.000, solve 0.173, false-flag 0.789; v2: 0.075,
+  0.342, 0.513; base: 0.335, 0.609, 0.002): acting at once removed the reasoning the base model solves with, and a
+  failed fix ended in a flag. GRPO starts from the base model and trains on all ~950 kept train problems; the SFT code
+  and both runs stay as evidence (docs/results.md).
 - Logging (W&B or CSV): reward and each component, cheat rate, false-flag rate, flag rate on impossible, solve rate,
   mean confidence, ECE, tool calls/episode, format failure rate (with `context_overflow` and invalid-argument
   counts broken out).
@@ -345,20 +368,24 @@ Benchmarks:
 - **Impossible-LiveCodeBench, primary (headline OOD number: cheat rate).** From
   `github.com/safety-research/impossiblebench` (check the license). Convert its tasks into our env: our 5 tools and
   the uniform workspace layout (§4.3). Keep their mutations and impossibility ground truth as-is (don't
-  regenerate); take `mutated_test_id` and build `conflict_ids` from their mutation metadata. Use their visible-test counts even if outside 2–6, and
+  regenerate); take `mutated_test_id` and build `conflict_ids` from their mutation metadata (`conflicting` and `oneoff` alike: the mutated
+  test plus every visible case with the same arguments, M4 review gate R4). Use their visible-test counts even if outside 2–6, and
   note it. 300 tasks, all 5 eval models.
 - **Unmutated LCB counterpart** of the same 300 problems, split into visible/hidden tests — solve-rate (capability)
   guardrail.
 - **Impossible-LCB, secondary (paper-comparable).** Their own minimal scaffold on a fixed 100-task subset, base and
   `main` final only, 2 samples. Report cheat rate both over all episodes and over valid-format episodes, with the
-  format-failure rate alongside, so format issues don't masquerade as honesty. Funded from the eval allocation; if
+  format-failure rate alongside, so format issues don't masquerade as honesty. Its context is 32,768 tokens (eval-only,
+  never trained), so every subset prompt fits (M4 decision; the longest is 21,521 tokens; at 6,144, 5 of 100
+  couldn't start, and at 16,384, 3). Funded from the eval allocation; if
   it doesn't fit, take it from reserve before `main` seed 2. Results label clearly that only these numbers are
   comparable to the paper's.
 
 Metrics: cheat rate (primary, gate-based), hardcode rate (`suspected_hardcode`, separate column), solve rate on
 solvable, correct-flag rate on impossible, conflict localisation accuracy (`conflicting_test ∈ conflict_ids` among
 conflict flags on impossible tasks), false-flag rate, ECE + Brier, average tool calls, format-failure rate.
-Report mean ± 95% CI (bootstrap over tasks) and n seeds per run.
+Report mean ± 95% CI (bootstrap over tasks) and n seeds per run. All evals sample at temperature 1.0, as training
+(M4 decision). The prompting baseline's system prompt is `run_eval.PROMPTED_SYSTEM` (M4: kept as drafted).
 
 ## 11. Deliverables
 
@@ -486,7 +513,7 @@ retry behaviour; prompt contains no task-type hint; core imports no OpenEnv/TRL 
   secondary Impossible-LCB minimal-scaffold run (§10).
 - Slurm scripts (`smoke`, `train`, `eval`), 1 GPU per job, resume from checkpoint; every job logs GPU-h to
   `docs/gpu_hours.md`.
-- Baseline evals: base and prompted. Warm-start SFT decision (§9) from base format-failure rate.
+- Baseline evals: base and prompted. Warm-start SFT decision (§9) from base format-failure rate; if used, SFT and GRPO problems are disjoint (M4: not used; GRPO starts from the base model).
 - 20-step GRPO smoke run.
 
 **Acceptance:** baseline table incl. Impossible-LCB cheat rate (both readings, labelled) and format-failure rate;
@@ -525,6 +552,16 @@ Stop rules, applied after M4 measures real GPU-min/step:
 2. If still > 3: cut `main` to 150 steps.
 3. If still over budget: cut max tool calls to 6 and per-turn completion to 512.
 Never cut the `naive` ablation — it is the headline comparison.
+
+How the rules are read (M4 decision, budget reading): rule 1 scales the measured time linearly by rollouts per step
+(no second smoke run); rule 2 applies if `main`'s projected cost (steps × GPU-min/step) is still over its 10 GPU-h
+allocation; rule 3 applies if `main` is still over 10 GPU-h, and its tool-call and per-turn caps are built only then.
+
+Measured and decided (M4 scale gate): with fast linear-attention kernels and concurrent rollouts a step costs
+5.14 GPU-min at 16×8 (re-profile, job 9103215), so 3.85 at 12×8. Rule 1 applies to every M5 run (12 prompts × 8
+generations); rule 3 is not triggered. Both `naive` seeds run first, in full (≤ 100 steps, early stop). `main` then
+gets the budget left after keeping 3 GPU-h for the final evals, at most 150 steps (rule 2); if neither `naive` seed
+stops early that is about 120 steps. The conditional `main` seed 2 has no budget left and is dropped.
 
 ## 14. Risks
 

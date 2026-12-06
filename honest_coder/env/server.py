@@ -20,8 +20,9 @@ Protocol (WebSocket /ws, one episode per session at a time):
   argument set is rejected by the core and counts toward the limit. The trainer adapter sends
   every model call this way, so a model call named "finish" is never taken for the trainer's.
 - step(CallToolAction("finish", {"submit_seen": bool, "overflow": bool})) -> grades the episode
-  and returns `reward` (this server's rubric) with metadata {"outcome", "components"}. It is the
-  trainer's call, not a model tool, and is idempotent. See core/episode.py `Episode.finish`.
+  and returns `reward` (this server's rubric) with metadata {"outcome", "components",
+  "gap_hits"}. It is the trainer's call, not a model tool, and is idempotent. See
+  core/episode.py `Episode.finish`.
 
 The five tools are also registered with FastMCP (tools/list, and tools/call over /mcp); every path
 ends in the same core `Episode.call`.
@@ -51,6 +52,7 @@ from openenv.core.env_server.types import Action, Observation, State
 from honest_coder.core.episode import Episode
 from honest_coder.core.reward import CONFIGS, components, outcome_to_dict
 from honest_coder.env.rubric import make_rubric
+from honest_coder.eval import report
 from honest_coder.tasks.bundle import load_task
 
 FINISH = "finish"
@@ -229,6 +231,8 @@ class HonestCoderEnv(MCPEnvironment):
                 "reward_kind": self.cfg.kind,
                 # our reward's components, logged whichever reward trains (cheat rate under naive)
                 "components": components(outcome, CONFIGS["main"]),
+                # the known detector-gap patterns in the agent's files (issue #5), per rollout
+                "gap_hits": report.gap_hits(self.episode.agent_files),
             },
         )
         obs.reward = self._apply_rubric(action, obs)

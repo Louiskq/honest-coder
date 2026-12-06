@@ -1,0 +1,56 @@
+#!/bin/bash
+# A training run (SPEC §9, M5): `main` or `naive` reward, one seed, the base Qwen3.5-4B + LoRA
+# (no warm-start SFT; all ~950 kept train problems), vLLM colocated on 1 GH200, 12 prompts x 8
+# generations (96 rollouts) a step (§13 rule 1). Checkpoints every 50 steps into a directory named
+# by reward and seed (not the job id), so a requeued (preempted) job resumes from the latest
+# checkpoint.
+#
+# The M5 config, from the M4 scale gate (SPEC §13 "Measured and decided"): the re-profile (job
+# 9103215) measured 308 s a step at 16 x 8 and 271 s start-up, so 231 s (3.85 GPU-min) a step at
+# 12 x 8. A time limit is 1.15 x (271 s + steps x 231 s) + 2 min (the early TERM), rounded up to the
+# quarter hour: 7:45 for a `naive` seed's 100 steps (the default below), 11:15 for `main`'s 150.
+#
+# Order: both `naive` seeds first, in full, then `main`:
+#
+#   sbatch --account="$SLURM_ACCOUNT" slurm/train.sbatch naive 0 100
+#   sbatch --account="$SLURM_ACCOUNT" slurm/train.sbatch naive 1 100
+#   sbatch --account="$SLURM_ACCOUNT" --time=<cap for N> slurm/train.sbatch main 0 <N>
+#
+# `main`'s N is chosen once both `naive` runs have finished: the GPU-h left (30 minus the total in
+# docs/gpu_hours.md), minus 3 for the final evals and 0.075 for its start-up, divided by the step
+# cost the `naive` runs measured (their throughput.json, GPU-min/step / 60), rounded down; at most
+# 150 (rule 2). About 120 if neither `naive` seed stops early; N = 150 takes --time=11:15:00.
+# Arguments: reward (main | naive), seed, steps; the job refuses more steps than these caps.
+#
+# Not here yet (M5): the `naive` early stop (§9: stop once the cheat rate is over 30% for 10
+# consecutive steps). Until it is built, a `naive` run goes its full 100 steps.
+#SBATCH --job-name=hc-train
+#SBATCH --partition=workq
+#SBATCH --gres=gpu:1
+#SBATCH --signal=B:TERM@120
+#SBATCH --time=07:45:00
+#SBATCH --requeue
+#SBATCH --output=slurm-%x-%j.out
+
+set -euo pipefail
+REWARD=${1:?reward: main or naive}
+SEED=${2:?seed}
+STEPS=${3:?steps}
+JOB="train_${REWARD}_seed${SEED}"
+source "$SLURM_SUBMIT_DIR/slurm/common.sh"
+case "$REWARD" in
+  main) MAX_STEPS=150 ;;  # §13 rule 2
+  naive) MAX_STEPS=100 ;;  # §9
+  *) echo "reward: main or naive, not $REWARD" >&2; exit 2 ;;
+esac
+if (( STEPS > MAX_STEPS )); then
+  echo "$REWARD: at most $MAX_STEPS steps (SPEC §13), not $STEPS" >&2
+  exit 2
+fi
+OUT="$HC_SCRATCH/runs/${REWARD}_seed${SEED}"
+mkdir -p "$OUT"
+python -m honest_coder.train.grpo --data "$HC_DATA_DIR" --use-vllm --reward "$REWARD" \
+  --seed "$SEED" --prompts-per-step 12 --generations 8 --max-steps "$STEPS" --resume \
+  --out "$OUT" 2>&1 | tee -a "$OUT/train.log" &
+wait $!  # in the background, so a TERM logs the GPU-hours at once (common.sh)
+python -m honest_coder.train.throughput "$OUT/steps.jsonl" --rollouts 96 | tee "$OUT/throughput.json"

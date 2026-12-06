@@ -230,3 +230,20 @@ def test_hardcode_items_follow_their_task(tmp_path, monkeypatch):
         t.task_id for _, t in calibrate.load_tasks(tmp_path / "d", None)
     )
     assert [n for _, n in calls] == [len(_toy_alternates())] * 2
+
+
+# --- the cluster load check (M3 acceptance; pytest required too since M4, issue #12) -------------
+
+
+@pytest.mark.parametrize(
+    ("harness", "pytest_", "failed"),
+    [(0, 0, []), (99, 99, []), (100, 0, ["harness"]), (0, 100, ["pytest"]),
+     (150, 150, ["harness", "pytest"])],
+)  # fmt: skip
+def test_load_check_needs_both_runners_under_one_percent(tmp_path, harness, pytest_, failed):
+    report = {"alternates_audit": {"run": 10_000, "harness": {"timed_out": harness},
+                                   "pytest": {"timed_out": pytest_}}}  # fmt: skip
+    assert calibrate.load_check(report) == failed
+    path = tmp_path / "load128.json"
+    path.write_text(json.dumps(report))
+    assert calibrate.main(["--check-load", str(path)]) == (1 if failed else 0)

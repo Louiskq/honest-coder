@@ -8,13 +8,61 @@ the lines are copied into the log below.
 |---|---|---|
 | M3 vLLM colocate check (from reserve, ≤ 0.2) | 0.2 | 0.051 |
 | M3 sandbox load check (from reserve, ≤ 0.75) | 0.75 | 0.429 |
-| M4 baseline evals (base + prompted) | 2 | 0 |
-| M4 smoke run(s) | 2 | 0 |
+| M4 baseline evals (base 1.039 + prompted 0.384) | 2 | 1.423 |
+| M4 smoke run(s): smoke 1.758 + profile 0.736 + re-profile 0.419 = 2.913 (0.913 over, charged to reserve) | 2 | 2 |
 | M5 `main` | 10 | 0 |
 | M5 `naive` | 5 | 0 |
 | M5 final evals | 3 | 0 |
-| Reserve (rest, after the M3 checks) | 7.05 | 0 |
-| **Total** | **30** | **0.480** |
+| Reserve (rest, after the M3 checks): load re-check 0.436, SFT v1 0.415 + its eval 0.068, SFT v2 0.285 + its eval 0.098, smoke-run overrun 0.913 | 7.05 | 2.215 |
+| **Total** | **30** | **6.118** |
+
+## M4 jobs
+
+Commands and caps in docs/versions.md ("M4: the GPU stack, the base model and the jobs" and "M4:
+warm-start SFT"). Caps are each job's time limit on 1 GPU. GPU-h as measured by each job's
+`gpu_hours.log` line; the lines themselves are on scratch, not copied below.
+
+| Job | Job id | Cap (GPU-h) | Used (GPU-h) | Charged to |
+|---|---|---|---|---|
+| `m3_sandbox_load.sbatch` re-check (issue #12) | 9081816 | 0.75 (M3's run: 0.429) | 0.436 | reserve |
+| `eval.sbatch base` (4 sets + minimal scaffold at 32,768 tokens) | 9083370 | 1.5 | 1.039 | M4 baseline evals (2) |
+| `eval.sbatch prompted` (4 sets) | 9086575 | 0.92 | 0.384 | M4 baseline evals (2) |
+| `sft.sbatch`, first run (into `models/sft`) | 9088838 | 0.75 | 0.415 | reserve |
+| `eval.sbatch base "$HC_SCRATCH/models/sft" val` (SFT v1 on val) | 9089354 | 0.5 | 0.068 | reserve |
+| `sft.sbatch`, the redo (into `models/sft2`) | 9090719 | 0.75 | 0.285 | reserve |
+| `eval.sbatch base "$HC_SCRATCH/models/sft2" val` (SFT v2 on val) | 9090969 | 0.5 | 0.098 | reserve |
+| `smoke.sbatch` (20 GRPO steps from the base model; the SFT is not used): TIMEOUT after 9 steps | 9098752 | 1.75 | 1.758 (`sacct` 1:45:29; its own log line is missing, see below) | M4 smoke run(s) (2) |
+| `profile.sbatch` (4 GRPO steps from the base model, timed by phase; M4 re-plan): COMPLETED in 44:08, 613 s/step after warm-up | 9101324 | 0.92 | 0.736 (its own log line, below) | M4 smoke run(s) (2), overrun to reserve |
+| `profile.sbatch --time=00:30:00`, the re-profile with the fast kernels and concurrent tool calls (docs/versions.md "M4: fast kernels and concurrent rollouts"): COMPLETED in 25:11, 308 s/step after warm-up | 9103215 | 0.5 | 0.419 (its own log line, below) | M4 smoke run(s) (2), overrun to reserve |
+
+Measured so far: 6.118 GPU-h of 30 (M3 0.480 + M4 5.638). Left: 23.882, of which reserve 4.835.
+
+## M5 plan (M4 scale gate)
+
+Planned, not run. SPEC §13 "Measured and decided" and docs/versions.md "M5: the training config":
+3.85 GPU-min a step at 12 x 8 (the re-profile's 5.14 at 16 x 8, scaled linearly) and 271 s
+(0.075 GPU-h) start-up per job. Estimates are start-up plus steps at that rate; limits are each
+job's time limit on 1 GPU.
+
+| Job | Steps | Estimate (GPU-h) | Limit (GPU-h) | Charged to |
+|---|---|---|---|---|
+| `train.sbatch naive 0 100` | 100 (early stop not built yet) | 6.495 | 7.75 | M5 `naive` 5, reserve 1.495 |
+| `train.sbatch naive 1 100` | 100 | 6.495 | 7.75 | reserve 3.340, the M3 checks' and M4 baselines' unused 1.047, M5 `main` 2.108 |
+| `train.sbatch main 0 <N>` | N ≤ 150, chosen after both `naive` runs; 121 if neither stops early | 7.843 at 121 (9.705 at 150) | 1.15 x estimate + 2 min, to the quarter hour (9:00 at 120, 11:15 at 150) | M5 `main`, the 7.892 left of its 10 |
+| Final evals (`naive` final, `main`@100, `main` final, secondary on `main` final) | – | 3 | – | M5 final evals (3) |
+| Conditional `main` seed 2 | dropped | 0 | – | – |
+
+Budget arithmetic: 6.118 used, 23.882 left (`main` 10 + `naive` 5 + final evals 3 + reserve
+4.835 + the M3 checks' unused 0.470 + the M4 baselines' unused 0.577). Both `naive` seeds in full: 12.990. Kept for the final
+evals: 3. Left for `main`: 23.882 − 12.990 − 3 = 7.892 GPU-h, 7.817 after its start-up, so
+N = 7.817 × 60 ÷ 3.85 = 121 steps; then the total is 6.118 + 12.990 + 7.843 + 3 = 29.951 of 30.
+If a `naive` seed stops early, `main` gets the saving, up to 150 steps. N is recomputed from the
+GPU-h actually used and the `naive` runs' own GPU-min/step before `main` is submitted.
+
+The smoke hit its time limit and wrote no `gpu_hours.log` line: bash ran the TERM trap only after
+the foreground python step exited, and SIGKILL came first. Its GPU-h is the `sacct` elapsed time
+on 1 GPU. The jobs now run the step in the background and ask for TERM 2 min before their limit
+(`slurm/common.sh`), so later jobs stopped by their limit log as the others do.
 
 ## Log
 
@@ -23,4 +71,9 @@ M0–M3's CPU work ran on a laptop and GitHub Actions. Lines from `$HC_SCRATCH/g
 ```
 9047544 m3_gpu_check gpus=1 seconds=184 gpu_h=0.051
 9047741 m3_sandbox_load gpus=1 seconds=1546 gpu_h=0.429
+9101324 m4_profile gpus=1 seconds=2648 gpu_h=0.736
+9103215 m4_profile gpus=1 seconds=1510 gpu_h=0.419
 ```
+
+The M4 jobs before the profile are in the table above (their lines are on scratch); the profile's
+is copied here as the first job that wrote its own line after the TERM fix.
