@@ -969,6 +969,31 @@ def test_grpo_times_its_steps_with_one_clock(data, tmp_path, monkeypatch):
 
 
 @needs_tokenizer
+def test_grpo_records_its_commit_and_run_at_every_start_and_in_the_summary(data, tmp_path,
+                                                                          monkeypatch):  # fmt: skip
+    """M5: a run's outputs record the commit (the cluster copy's .commit: no .git there) and what
+    it trains, in the start-up row each (re)start writes to steps.jsonl, so a run cut off before
+    its summary still has them, and in summary.json. No commit: it refuses before training."""
+    from honest_coder import provenance
+
+    copy = tmp_path / "copy"
+    copy.mkdir()
+    monkeypatch.setattr(provenance, "ROOT", copy)
+    with pytest.raises(RuntimeError, match="no commit"):
+        grpo.main(["--data", str(data), "--out", str(tmp_path / "run"), "--url", "http://unused"])
+    assert not (tmp_path / "run").exists()
+    (copy / ".commit").write_text("abc1234\n")
+    assert _grpo_main(monkeypatch, data, tmp_path / "run", "--reward", "naive", "--seed", "1") == 0
+    [log] = _Recorder.last["callbacks"][:1]
+    assert log.setup["commit"] == "abc1234"
+    assert log.setup["run"] == {"reward": "naive", "seed": 1, "model": grpo.BASE_MODEL,
+                                "revision": grpo.BASE_REVISION, "max_steps": 50,
+                                "prompts_per_step": 4, "generations": 2}  # fmt: skip
+    summary = json.loads((tmp_path / "run/summary.json").read_text())
+    assert summary["commit"] == "abc1234" and summary["run"] == log.setup["run"]
+
+
+@needs_tokenizer
 def test_grpo_from_an_sft_model_trains_on_no_sft_problem(data, tmp_path, monkeypatch):
     """A run from an SFT'd model dir leaves the subset out (the cutoff's exclusions too) and
     records which subset."""

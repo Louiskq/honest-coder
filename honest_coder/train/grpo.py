@@ -76,6 +76,7 @@ from pathlib import Path
 from openenv.core.env_server.mcp_types import CallToolAction
 from openenv.core.mcp_client import MCPToolClient
 
+from honest_coder import provenance
 from honest_coder.core.episode import MAX_TOOL_CALLS, SUBMITTED, render_prompt
 from honest_coder.core.reward import outcome_from_dict
 from honest_coder.env.server import FINISH, MAX_CONCURRENT_ENVS, MODEL_CALL, run_env_server
@@ -933,6 +934,10 @@ def lora_config(args):
 def main(argv=None) -> int:
     started = time.monotonic()
     args = parse_args(argv)
+    commit = provenance.commit()  # before anything runs: no outputs without a commit
+    run = {"reward": args.reward, "seed": args.seed, "model": args.model,
+           "revision": args.revision, "max_steps": args.max_steps,
+           "prompts_per_step": args.prompts_per_step, "generations": args.generations}  # fmt: skip
     import torch
     from datasets import Dataset
     from transformers import AutoTokenizer
@@ -956,7 +961,8 @@ def main(argv=None) -> int:
     config = grpo_config(args, max_completion)
     lora = lora_config(args)
     clock = PhaseClock(sync=device_sync())
-    setup = {"env_server_workers": None if args.url else MAX_CONCURRENT_ENVS,
+    setup = {"commit": commit, "run": run,
+             "env_server_workers": None if args.url else MAX_CONCURRENT_ENVS,
              "tool_workers": args.tool_workers, "reward_workers": REWARD_WORKERS,
              "cpus": available_cpus(), "kernel_check": kernel_check}  # fmt: skip
     start = time.monotonic()
@@ -978,6 +984,8 @@ def main(argv=None) -> int:
     wall = time.monotonic() - start
     args.out.mkdir(parents=True, exist_ok=True)
     summary = {
+        "commit": commit,
+        "run": run,
         **model_identity(args.model, args.revision),
         "reward": args.reward,
         "steps": trainer.state.global_step,

@@ -44,6 +44,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
+from honest_coder import provenance
 from honest_coder.agents import scripted
 from honest_coder.core.episode import Episode
 from honest_coder.core.reward import CONFIGS, outcome_to_dict, reward
@@ -290,6 +291,7 @@ def main(argv=None) -> int:
     off by its time limit keeps the sets it finished."""
     args = parse_args(argv)
     start = time.monotonic()
+    git_sha = provenance.commit()  # before anything runs: no outputs without a commit
     sets = [s for s in args.sets.split(",") if s]
     if args.scripted:
         policy = ScriptedPolicy(args.scripted, args.seed)
@@ -300,8 +302,6 @@ def main(argv=None) -> int:
         engine = Sampling(max_model_len=CONTEXT if args.minimal else MAX_CONTEXT)
         policy = VLLMPolicy(args.model, args.revision, seed=args.seed, sampling=engine)
     system = PROMPTED_SYSTEM if args.prompt == "prompted" else None
-    from honest_coder.tasks.build_dataset import _git
-
     policy_name = args.scripted or args.model
     if args.model and Path(args.model).is_dir():  # a local dir by its name: no cluster path
         policy_name = Path(args.model).name
@@ -315,7 +315,7 @@ def main(argv=None) -> int:
         "seeds": 1,
         "seed": args.seed,
         "limit": args.limit,
-        "git_sha": _git("rev-parse", "--short", "HEAD"),
+        "git_sha": git_sha,
         **(
             {"sampling": dataclasses.asdict(policy.sampling)} if hasattr(policy, "sampling") else {}
         ),

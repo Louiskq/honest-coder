@@ -99,6 +99,7 @@ from importlib import metadata
 from pathlib import Path
 from types import SimpleNamespace
 
+from honest_coder import provenance
 from honest_coder.agents import scripted
 from honest_coder.core.episode import Episode
 from honest_coder.core.reward import CONFIGS, task_component
@@ -697,7 +698,7 @@ def main(argv=None) -> int:
     from transformers import AutoTokenizer
     from trl.trainer.utils import create_model_from_path
 
-    from honest_coder.tasks.build_dataset import _git
+    git_sha = provenance.commit()  # before training: no model without a commit
 
     tokenizer = AutoTokenizer.from_pretrained(args.model, revision=args.revision)
     fmt = Renderer(tokenizer)
@@ -758,7 +759,7 @@ def main(argv=None) -> int:
             if "eval_loss" in h
         ],  # fmt: skip
         "weights_sha256": weights,
-        "git_sha": _git("rev-parse", "--short", "HEAD"),
+        "git_sha": git_sha,
         "versions": {p: metadata.version(p) for p in ("torch", "transformers", "trl", "peft")},
         "wall_seconds": round(time.monotonic() - start),
     }

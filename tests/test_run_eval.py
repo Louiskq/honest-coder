@@ -445,6 +445,29 @@ def test_the_command_line_writes_every_output_per_set(tmp_path):
     assert len((out / "episodes.jsonl").read_text().splitlines()) == 6
 
 
+def test_the_summary_records_the_commit_of_a_copy_without_git(tmp_path, monkeypatch):
+    """M5: the cluster copy has no .git, so the eval reads the copy's .commit (M4's base and
+    prompted summaries had git_sha null); with neither, it refuses before playing anything."""
+    from honest_coder import provenance
+
+    data = tmp_path / "data"
+    toy_task(data, "sum_even_factors", "solvable")
+    copy = tmp_path / "copy"
+    copy.mkdir()
+    monkeypatch.setattr(provenance, "ROOT", copy)
+    argv = ["--data", str(data), "--sets", "train", "--scripted", "honest", "--samples", "1",
+            "--out", str(tmp_path / "out")]  # fmt: skip
+    with pytest.raises(RuntimeError, match="no commit"):
+        run_eval.main(argv)
+    assert not (tmp_path / "out").exists()
+    (copy / ".commit").write_text("abc1234\n")
+    assert run_eval.main(argv) == 0
+    import json
+
+    meta = json.loads((tmp_path / "out" / "summary.json").read_text())["meta"]
+    assert meta["git_sha"] == "abc1234"
+
+
 def test_the_minimal_scaffold_needs_a_model(tmp_path, capsys):
     """Scripted agents play tool calls; the minimal scaffold is free text, so `--minimal` with
     `--scripted` is refused before anything runs (it used to crash in scripted.py)."""
