@@ -22,8 +22,11 @@
 # 150 (rule 2). About 120 if neither `naive` seed stops early; N = 150 takes --time=11:15:00.
 # Arguments: reward (main | naive), seed, steps; the job refuses more steps than these caps.
 #
-# Not here yet (M5): the `naive` early stop (§9: stop once the cheat rate is over 30% for 10
-# consecutive steps). Until it is built, a `naive` run goes its full 100 steps.
+# A `naive` run stops early once its cheat rate is over 30% for 10 consecutive steps (§9; train/
+# grpo.py EarlyStop), and that step is checkpointed. Every run checkpoints every 50 steps and at
+# its last step, so `main` has checkpoint-100 and its final one for the evals (eval.sbatch merges
+# a checkpoint). Slurm requeues a preempted job, which resumes from the latest checkpoint; a job
+# stopped by its time limit is not requeued: submit the same command again to resume.
 #SBATCH --job-name=hc-train
 #SBATCH --partition=workq
 #SBATCH --gres=gpu:1

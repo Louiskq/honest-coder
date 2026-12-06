@@ -170,6 +170,30 @@ def test_eval_plays_a_model_dir_on_the_sets_given(tmp_path):
     assert after(call, "--out") == f"{tmp_path}/scratch/eval/sft_base_42"
 
 
+@pytest.mark.parametrize("trailing", ["", "/"])
+def test_eval_merges_a_training_checkpoint_then_plays_the_merged_model(tmp_path, trailing):
+    """M5 final evals: a checkpoint dir is merged into a model dir on scratch named by its run
+    and step (train/merge.py), which is then played; the job and its output are named after it."""
+    merge, call = run_job(tmp_path, "eval.sbatch", "base",
+                          f"/s/runs/main_seed0/checkpoint-100{trailing}")  # fmt: skip
+    merged = f"{tmp_path}/scratch/models/main_seed0_step100"
+    assert merge == ["-m", "honest_coder.train.merge", "/s/runs/main_seed0/checkpoint-100",
+                     "--out", merged]  # fmt: skip
+    assert call[:2] == ["-m", "honest_coder.eval.run_eval"] and after(call, "--model") == merged
+    assert after(call, "--sets") == "lcb,val,test_ood,lcb_original" and "--minimal" not in call
+    assert after(call, "--out") == f"{tmp_path}/scratch/eval/main_seed0_step100_base_42"
+
+
+def test_eval_runs_the_minimal_scaffold_when_asked_for(tmp_path):
+    """§10: the secondary Impossible-LCB eval also runs on `main` final, asked for as the set
+    `lcb_minimal` (run_eval's --minimal)."""
+    sets = "lcb,val,test_ood,lcb_original,lcb_minimal"
+    _, call = run_job(tmp_path, "eval.sbatch", "base", "/s/runs/main_seed0/checkpoint-121", sets)
+    assert "--minimal" in call and after(call, "--sets") == "lcb,val,test_ood,lcb_original"
+    [only] = run_job(tmp_path / "v", "eval.sbatch", "base", "/s/models/sft", "lcb_minimal,val")
+    assert "--minimal" in only and after(only, "--sets") == "val"
+
+
 def test_sft_job_builds_the_data_and_saves_the_merged_model_on_scratch(tmp_path):
     [call] = run_job(tmp_path, "sft.sbatch")
     assert call[:2] == ["-m", "honest_coder.train.sft"]

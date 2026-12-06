@@ -50,6 +50,7 @@ from honest_coder.core.episode import Episode
 from honest_coder.core.reward import CONFIGS, outcome_to_dict, reward
 from honest_coder.eval import report
 from honest_coder.tasks.bundle import TaskBundle, load_task
+from honest_coder.train import merge
 from honest_coder.train.grpo import (
     MAX_CONTEXT,
     MAX_TOOL_CALLING_ITERATIONS,
@@ -310,6 +311,7 @@ def main(argv=None) -> int:
         "policy": args.scripted or args.model,
         "revision": args.revision,
         "sft": model_meta(args.model) if args.model else None,  # a local SFT dir's identity
+        "trained": merge.trained_meta(args.model) if args.model else None,  # a merged checkpoint
         "prompt": args.prompt,
         "samples": args.samples,
         "seeds": 1,
