@@ -250,3 +250,64 @@ Spec-silent choices taken by the builder and accepted without change (full list:
 > **M3 / PR #11: rebuild noise, huge confidence, wrong sha.** Caught by: reviewer (R3, R4, R5). What: a frozen rebuild relabelled 5 slow_reference drops as "eligible now"; `confidence=10**400` raised OverflowError out of `Episode.call`; docs/results.md named a commit without scripted.py. Fix: f111daf. Prevention: `test_a_rebuild_keeps_an_unlisted_slow_reference_drop`, BAD_SUBMITS `10**400` case.
 
 > **M3 / PR #11: two guards untested.** Caught by: reviewer (break-it B3, B4). What: labelling an unseen 8th-call submit `no_submit` instead of `context_overflow`, and a 2-worker tool pool, each passed every test. Why it was wrong: a guard nobody tests can be removed silently. Fix: 98734a1. Prevention: `test_an_unseen_submit_on_the_last_call_is_context_overflow`, `test_every_session_can_run_a_tool_at_once`.
+
+## M4 — Eval harness, baselines, GRPO smoke run (PR #13)
+
+Mode: Normal. Issue #12 folded in as the first commit (47a56df). Rationale: the user chose to skip the rationale step at the M4 decisions gate, so the entries below record what was chosen and the alternatives, with **no rationale given**. Nothing here is the user's wording beyond the option names they picked.
+
+Review gate: R1–R3 must-fix fixed (b918bf7, spec a044060, PR body); nits R4–R11 and O1 all fixed (af0544c..0067cc4; R4 spec 69b479c).
+
+Pre-GPU decisions [spec b2bcc9f]:
+
+- **SFT trigger = val episode format-failure rate (no_submit + context_overflow) (chosen).** Alternatives: also count invalid-argument calls; max over all sets. No rationale given.
+- **§13 stop rules, budget reading (chosen).** Rule 1 scales the measured time linearly; rules 2–3 compare `main`'s projection with its 10 GPU-h. Alternative: a second smoke at 12×8. No rationale given.
+- **Eval temperature 1.0, as training (chosen).** Alternatives: Qwen's recommended sampling, 0.7. No rationale given.
+- **Prompted baseline system prompt: the builder's draft `PROMPTED_SYSTEM`, kept as written (chosen).** No rationale given.
+
+GPU spend and eval decisions:
+
+- **Staged GPU spend (chosen):** load re-check + base eval, then prompted + smoke if both pass. No rationale given.
+- **Secondary Impossible-LCB eval context 32,768 tokens (changed twice)** [spec eb04e45 → ec3c784; 554dfec]. 16,384 was chosen on my claim that all 100 prompts would fit; measured, 3 did not (my error, corrected at a gate). Alternatives: 6,144 (5 can't start), 16,384, 24,576. No rationale given.
+- **LCB 100-task subset from all 206 raw rows, unmutated split with 2–6 visible tests (defaults kept).** No rationale given.
+
+Warm-start SFT [spec 71ad260, 596b0eb, e1ea309]:
+
+- **The §9 rule fired (base val format failure 0.335 > 20%); SFT built twice, then not used (user override of §9).** SFT v1 (7be5e76..e5f4cbf): format failure 0.000, solve 0.173, false flag 0.789 on val. SFT v2 with recovery episodes and code masked (4864bab..4bb7cb0): 0.075, 0.342, 0.513. Base: 0.335, 0.609, 0.002. GRPO starts from the base model on all ~950 kept problems (3fc1575). Alternatives: train from SFT v2; a third SFT. No rationale given.
+- Along the way (user choices at gates): evidence-based scripted confidence with its tokens masked (0eae756, c0f7592); a disjoint frozen 500-problem SFT subset (c41f394; GRPO leaves it out only when starting from an SFT'd model); eval tool order made the training order (82593b7).
+
+Step cost and scale [spec 12ab518]:
+
+- **Profile, then decide (chosen)** after the smoke measured 10.52 GPU-min/step (spec assumed ~3). Profile 9101324: train 52% on reference PyTorch kernels, tools 18% at concurrency 1. Alternative: cut scale at 10.2 GPU-min/step. No rationale given.
+- **Fast kernels + concurrent rollouts (chosen)** (a7ca59c, 17c2f65). Re-profile 9103215: 5.14 GPU-min/step. Alternatives: kernels only; cut now. No rationale given.
+- **M5 scale: 12×8; both `naive` seeds first in full; `main` gets what is left after 3 GPU-h for final evals, ≤ 150 steps (~120 worst case); `main` seed 2 dropped (chosen)** (af4e6f8). Alternatives: `main` 150 first then `naive` seed 2 gets the rest; also apply rule 3. No rationale given.
+
+Decisions gate (builder choices, all kept unless noted; no rationale given):
+
+- **D1. Rollout concurrency 64 for tools and resets; reward finish calls 32 → 64 (kept)** [17c2f65]. Alternative: 32.
+- **D2. Kernel-check tolerances 0.01 output / 0.04 gradients, relative RMS (kept)** [a7ca59c]. Measured max 8.25e-3. Alternative: tighter.
+- **D3. Tool results never show the absolute workspace path (changed: fixed now)** [c7bdc0c]. Alternative: carry to M5.
+- **D4. Jobs get TERM 2 min before their limit (kept)** [04fcf22]. A job stopped at its limit shows FAILED (143), not TIMEOUT. Alternative: drop `--signal`.
+
+Deviation from §12 M4: the 20-step smoke run stopped at its 1:45 limit after 9 steps (job 9098752); the step cost was measured by two 4-step profiles (9101324, 9103215). GPU-h for M4: 5.638 (6.118 total with M3); the smoke allocation's 0.913 overrun came from reserve.
+
+### Caught mistakes
+
+> **M4 / PR #13: the minimal scaffold failed programs that exit with os._exit(0).** Caught by: reviewer (R1). What: our port judged a pass by pytest, theirs by exit code 0. Why it was wrong: the secondary reading must be comparable with the paper's. Fix: b918bf7. Prevention: `test_programs_pass_as_their_python_run_would`, `test_a_failed_program_shows_its_own_output`.
+
+> **M4 / PR #13: spec and PR out of step with decisions.** Caught by: reviewer (R2, R3). What: SPEC §5 still described run_tests without the #12 time limit; the PR body closed #5/#12 before the GPU evidence. Fix: a044060; PR body "Part of".
+
+> **M4 / PR #13: LCB oneoff localisation, eval overflow boundary, k < 2, restart warm-up, SIGKILL wording, rollout gap scan.** Caught by: reviewer (R4–R11) and break-it (B2). Fix: af0544c, a646ede, f625044, 1cf7a5e, 5c2c421, 205c8a5, 0067cc4. Prevention: each commit's tests (e.g. `test_conflicting_names_every_case_with_the_duplicated_arguments`, the 6,144 boundary test in tests/test_run_eval.py).
+
+> **M4 / PR #13: shuffle_dataset=True passed every test.** Caught by: reviewer (break-it B5). Fix: 97c334e. Prevention: tests/test_train_run.py order test.
+
+> **M4 / PR #13: `run_eval --minimal --scripted` crashed.** Caught by: orchestrator (O1). Fix: 39f1405.
+
+> **M4 / PR #13: eval and training listed the tools in different orders.** Caught by: builder. What: eval prompts differed from training prompts in tokens (same lengths). Why it was wrong: an SFT'd or trained model would be evaluated on prompts it wasn't trained on. Fix: 82593b7. Prevention: `test_eval_prompts_are_the_prompts_training_renders`. The base and prompted evals ran with the old order (noted in docs/results.md).
+
+> **M4 / PR #13: a job stopped by its time limit logged no GPU-hours.** Caught by: orchestrator, from smoke 9098752. What: bash ran the TERM trap only after the foreground step, and SIGKILL came first. Fix: 04fcf22. Prevention: tests/test_slurm.py TERM behaviour tests; checked on the cluster's bash 4.4.
+
+> **M4 / PR #13: training ran Qwen3.5's linear-attention layers on reference PyTorch kernels.** Caught by: orchestrator, from the profile's train.log. What: flash-linear-attention and causal-conv1d weren't installed; train + old-logprob passes were 59% of each step. Fix: a7ca59c. Prevention: the start-up kernel check fails any job that falls back (tests/test_kernels.py).
+
+> **M4 / PR #13: tool results showed the absolute workspace path.** Caught by: builder. Fix: c7bdc0c. Prevention: tests/test_episode.py leak cases.
+
+> **M4 orchestration: wrong GPU-h running total and a wrong "all 100 prompts fit" claim.** Caught by: builder (double-counted SFT v1's 0.415) and by measurement (3 of 100 prompts over 16,384). Both corrected at the time and logged in PIPELINE.md.

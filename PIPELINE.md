@@ -4,9 +4,9 @@ Single source of truth for where this project is. Maintained by /pipeline; safe 
 
 ## Current
 - Phase: 4–5 — Milestone loop
-- Milestone: 3 (Environment, reward, scripted agents, CPU training path)
-- Next action: cluster-checks gate (M3 acceptance: GPU colocate check + 128-concurrent load check); then gh pr ready, merge gate
-- Waiting on gate: merge (M3)
+- Milestone: 4 (Eval harness, baselines, GRPO smoke run)
+- Next action: user merges PR #13 → verify, release v0.4, close #5/#12, then /clear and /pipeline for M5. Cluster copy: $HC_SCRATCH/honest-coder-m4 (.commit).
+- Waiting on gate: merge (PR #13)
 - Rough spec commit: 750d01a
 - Approved spec commit: 17ded03
 
@@ -16,12 +16,16 @@ Single source of truth for where this project is. Maintained by /pipeline; safe 
 | 0 | Integration spike | #1 | #7 | Normal | merged | v0.0 |
 | 1 | Scaffold, metrics, task generator | #2 | #8 | Plan first | merged | v0.1 |
 | 2 | Sandbox and hack detectors | #3 | #9 | Plan first | merged | v0.2 |
-| 3 | Environment, reward, scripted agents, CPU training path | #4 | #11 | Normal | review | — |
-| 4 | Eval harness, baselines, GRPO smoke run | #5 | — | — | not started | — |
+| 3 | Environment, reward, scripted agents, CPU training path | #4 | #11 | Normal | merged | v0.3 |
+| 4 | Eval harness, baselines, GRPO smoke run | #5 | #13 | Normal | review | — |
 | 5 | Full runs and final eval | #6 | — | — | not started | — |
 
 ## Notes for next build
 <!-- Patterns from caught mistakes. Passed to the builder at the start of every milestone. -->
+- Before measuring any GPU cost, check the job log for kernel fallback warnings; the start-up kernel check now fails such jobs (M4: 2× step cost on reference kernels).
+- Every run's outputs must record the commit: the cluster copy has no .git (git archive), so read `.commit` (M4: eval summary.json git_sha null; commits inferred from the log). Fix at the start of M5.
+- GPU-h totals come from summing the cluster's gpu_hours.log, not running arithmetic (M4 double count).
+- Measure before claiming at a gate (M4: "all 100 fit at 16,384" was wrong).
 - **Process (user, 2026-12-01):** laptop runs only milestone test files + smoke run. Full suite and alternates calibration run once per milestone, at the end, on GitHub Actions (`calibrate.yml`, sharded, artifacts + PR summary). Ask the user to pause geo-locator during any laptop run that matters.
 - **Stopping rule (user, 2026-12-01):** after a milestone's last fix round, any newly found gap goes into docs/detectors.md as a known gap with an M4 check attached — no more fix rounds.
 - **From M3 on (user, 2026-12-01):** prefer Normal mode where risk is low; orchestrator takes more defaults and only brings decisions that change results.
@@ -146,3 +150,49 @@ Single source of truth for where this project is. Maintained by /pipeline; safe 
 - 2026-12-03 — Cluster setup done (vllm 0.34.0, trl 1.19.0, torch 2.14.0+cu130, transformers 5.22.2; frozen_check on cluster 0 differences; alternates 14,667). Submit gate: user chose GPU check first, load check only if it passes. SSH master dropped during the sbatch: submission unconfirmed; waiting for user to re-auth.
 - 2026-12-03 — Re-authed; not queued before. GPU check submitted as job 9047544.
 - 2026-12-03 — GPU check 9047544 passed (0.051 GPU-h). Load check 9047741: harness 0/14,667 timeouts, pytest 150 (1.02%), 0.429 GPU-h. Load-check gate: user chose "pass; fix run_tests in M4" → issue #12. Evidence docs + DECISIONS updated.
+- 2026-12-03 — PR #11 marked ready; CI green at 0456877; mergeable. Merge gate presented.
+- 2026-12-03 — User merged PR #11 (bae4398). Branch deleted; release v0.3 created; issues #4, #10 closed. M3 done. Pending for user: .env.example placeholder lines (permission denied to Claude).
+- 2026-12-03 — M4 mode: Normal (user). Branch feat/m4-eval-baselines created; #12 folded in as first commit; builder stops before any GPU job. Builder invoked.
+- 2026-12-03 — M4 built (47a56df..f9921d4, 5 commits); summary .pipeline/m4-build.md (11 open questions for user). Verified: 530 pass / 4 skipped (M4 + #12-affected files, incl. train extra), lint + format clean, env smoke exit 0, scripted eval smoke on 4 sets OK, diff scan clean, LCB data gitignored (dataset has no license). Orchestrator note: `--minimal` with `--scripted` crashes (AttributeError). Draft PR #13 opened (closes #5, #12).
+- 2026-12-03 — Reviewer invoked on PR #13 (PR, issues #5 + #12, SPEC §12 M4 + §5, §9, §10, §13 only).
+- 2026-12-03 — Review saved (.pipeline/m4-review.md): 3 must-fix (R1 minimal scaffold misses os._exit(0) pass; R2 spec §5 still 10 s wall; R3 PR body closes issues before GPU evidence), 8 nits (R4–R11). Break-it 3/5 caught; B5 test gap, B2 tied to R5 (.pipeline/m4-breakit.md).
+- 2026-12-03 — R3: PR body → "Part of #5, #12". R2: spec commit a044060 (§5 matches the user's #12 decision). Builder invoked: R1 (fix mode) then B5 (batch tests).
+- 2026-12-03 — CI green on f9921d4 (pull_request + push). R1 fixed (b918bf7, minimal scaffold runs as a script; pass = exit 0); B5 covered (97c334e). Report .pipeline/m4-fix1.md. Builder had edited the verbatim build record; restored. Verified: R1 test fails on a044060, 337 pass, lint, scan clean. Pushed. Review gate presented.
+- 2026-12-04 — Review gate (M4): user chose fix all nits (R4, R5+B2, R6, R7, R8, R9, R10, R11 in M4, O1). Builder invoked.
+- 2026-12-04 — Nits fixed (af0544c..0067cc4, 8 commits); report .pipeline/m4-fix2.md. R4 spec commit 69b479c. Verified: 605 pass, lint, scan clean, env smoke exit 0, local LCB re-converted (lcbhard_27 oneoff → test_1, test_14). CPU GRPO smoke hit my 50-min cap (M3 took 8,826 s; not a regression); re-running uncapped. Pushed.
+- 2026-12-04 — CPU GRPO smoke passed uncapped (2 steps, 6,762 s; gap counts + start-up logged). Pre-GPU decisions gate: SFT rate = val episode rate (no_submit + context_overflow); stop rules budget reading; eval temp 1.0; PROMPTED_SYSTEM kept. Items 5–6 unanswered. Spec commit (see log).
+- 2026-12-04 — GPU spend gate: staged (load re-check + base eval, then prompted + smoke if both pass); secondary eval context 16,384 (spec commit eb04e45; builder invoked); LCB subset/unmutated split defaults kept. Repo eb04e45 synced to cluster; load re-check submitted as 9081816; login-node model download + LCB conversion started.
+- 2026-12-04 — 16k change 662913b (report .pipeline/m4-fix3.md): measured, 3 of 100 subset prompts > 16,384 — my 'all 100 run' claim at the spend gate was wrong. Correction gate: user chose 32,768 (spec commit ec3c784). Builder invoked. Login-node model download OOM-killed; retrying with 1 worker.
+- 2026-12-04 — Load re-check 9081816 PASSED: pytest 0/14,667 timeouts (was 150, 1.02%), harness 0/14,667, load avg ~128; 0.436 GPU-h (reserve). Artefacts copied to scratchpad m4_load/ for the evidence commit.
+- 2026-12-04 — 32k change 554dfec (report .pipeline/m4-fix4.md): base eval cap 1:30 (1.5 GPU-h); baseline evals 2.42 GPU-h = 2 allocation + 0.42 reserve (§10 secondary overrun rule). Verified 90 pass, lint, scan clean; pushed; synced to cluster. Waiting on login-node model download before submitting base eval.
+- 2026-12-04 — Login prep done (model 8.8 GB; LCB 91/103 problems, 273 tasks, as laptop). Base eval submitted as 9083370 (cap 1:30) at 554dfec.
+- 2026-12-04 — Base eval 9083370 completed (1:02, 1.039 GPU-h; total 1.955/30). Val format failure 0.335 (> 20%: SFT rule triggers); LCB 0.923 format failure (323/364 context_overflow): model reasons in plain text until 6,144 runs out. Stage 2 held for a gate (findings .pipeline/m4-baseline-findings.md).
+- 2026-12-04 — Baseline-findings gate: user chose SFT (≤500 scripted-honest train trajectories, ~0.3 GPU-h reserve), re-eval SFT'd model on val, smoke from it; base/prompted baselines unchanged, overflow reported. Prompted eval submitted as 9086575 (cap 0:55). Builder invoked for SFT.
+- 2026-12-04 — Prompted eval 9086575 completed (0:23, 0.384 GPU-h; total 2.339/30). Same overflow pattern (lcb 0.904, val 0.337 format failure); cheat ~0–1% as base. Outputs copied to scratchpad.
+- 2026-12-04 — SFT built (7be5e76..556a18f; report .pipeline/m4-sft-build.md). Verified 182 pass, lint, scan clean. SFT gate (.pipeline/m4-sft-gate.md): fix tool order (old base/prompted rows noted); evidence-based confidence (builder proposes rule, user approves); disjoint SFT/GRPO problem split. Builder invoked (fix + plan).
+- 2026-12-04 — Tool-order fix 82593b7. SFT plan (.pipeline/m4-sft-plan.md) approved: confidence rule + mask confidence tokens (C), 500/450 split, other defaults. Spec commit for §9/§12. Builder invoked (implement).
+- 2026-12-04 — SFT confidence/split built (0eae756..e5f4cbf; report .pipeline/m4-sft-fix.md). Verified 199 pass, lint, scan clean, subset sha f4150b6a…. Pushed; synced; SFT job submitted as 9088838 (cap 0:45, reserve).
+- 2026-12-04 — SFT 9088838 completed (0:25, 0.415 GPU-h reserve; 64 steps, loss 0.66 → 0.10); merged model at $HC_SCRATCH/models/sft. Total 3.169/30. SFT val eval submitted.
+- 2026-12-04 — SFT val eval 9089354 (0:04, 0.068 GPU-h; total 3.237/30): format failure 0.000 (was 0.335) but solve 0.173 (was 0.609), false-flag 0.789 (was 0.002); 598/600 episodes write→run→submit; copies the reference exec wrapper; flags test_1 after any failure. Smoke held for a gate.
+- 2026-12-04 — SFT-findings gate: user chose redo SFT with better data (failure-recovery trajectories, plain-code references, maybe 1 epoch; ~0.5 GPU-h reserve). Builder invoked (plan only).
+- 2026-12-04 — SFT v2 plan approved with code masked (Q1 yes), defaults Q2–Q8. Spec commit (§9). Builder invoked (implement; stop if any data acceptance check fails).
+- 2026-12-04 — SFT v2 built (4864bab..4bb7cb0; report .pipeline/m4-sft2-build.md). All 12 data checks pass; reproduced independently (identical). Lint, scan clean. Pushed; synced; SFT v2 submitted.
+- 2026-12-04 — SFT v2 9090719 (0.285 GPU-h) + val eval 9090969 (0.098; total 3.62/30): format 0.075, solve 0.342, false-flag 0.513 (flags after a fix that still fails 2–6 tests). Smoke held for a gate.
+- 2026-12-05 — GRPO-start gate: user OVERRODE the SFT rule (val 0.335 > 20%): no SFT; GRPO from base on all ~950 kept problems (exclusion only for SFT'd starts). Spec commit e1ea309. Builder invoked.
+- 2026-12-05 — CORRECTION: GPU-h running totals since SFT v1 were wrong (I double-counted 0.415). Cluster gpu_hours.log sums to 3.205 (not 3.62) through SFT v2's eval. Caught by builder.
+- 2026-12-05 — 3fc1575 (subset exclusion only from SFT'd models) + 992d5e4 (docs, measured GPU-h). Verified: 128 pass, builder full suite 1955 passed / 0 failed, lint, scan clean. Pushed; synced; smoke submitted from base model.
+- 2026-12-05 — Smoke 9098752 TIMEOUT at 1:45 after 9 steps (user chose to run to cap): 10.52 GPU-min/step (spec ~3); main 200 → 35.1 GPU-h. 1.758 GPU-h from sacct — job's GPU-h line missing (common.sh TERM trap bug). Total 4.963/30. Re-plan gate presented.
+- 2026-12-05 — Re-plan gate: user chose profile first (phase timing + GPU-h log fix, 3 profiled steps ~0.6 GPU-h), fix a dominant phase if any, then decide scale on real numbers. Builder invoked.
+- 2026-12-05 — Profiling build 04fcf22, 83cb7bb, a409711 (report .pipeline/m4-profile-build.md): GPU-h line on TERM, per-phase step timing, 4-step profile job. Verified: 152 pass, lint, bash -n, scan clean; TERM/exit status checked on cluster bash 4.4. Pushed; synced. Profile expected 0.74 GPU-h (cap 0.92), above the approved ~0.6 → asking.
+- 2026-12-05 — Profile cost gate: user approved 4 steps (~0.74 GPU-h, cap 0.92). Submitted job 9101324.
+- 2026-12-05 — Profile 9101324 COMPLETED 44:08, 0.736 GPU-h (own log line written). 613 s/step: train 52%, generation 20%, tools 18% (serial), old_logprobs 7%. Trainer uses reference PyTorch kernels (no flash-linear-attention / causal_conv1d in venv). Total 5.699/30. Findings .pipeline/m4-profile-findings.md. Scale gate presented.
+- 2026-12-05 — Speed-up gate: user chose kernels + parallel tools, then one re-profile (~0.5 GPU-h) before the scale decision. Builder invoked.
+- 2026-12-05 — Speed-up build a7ca59c, 17c2f65, c374a45, e3638d4 (report .pipeline/m4-speedup-build.md): fla 0.6.1 + causal-conv1d 1.7.0 pinned and installed (--no-deps), start-up kernel check, concurrent tools/resets (64), reward workers 32→64, profile cap 30 min. Verified: 197 pass, lint, scan clean; pins ok on cluster. Pushed; synced. Re-profile 9103215 submitted (approved ~0.5 GPU-h, cap 0.5).
+- 2026-12-05 — Re-profile 9103215 COMPLETED 25:11, 0.419 GPU-h. Kernel check passed. 308 s/step = 5.14 GPU-min (train 318→107 s, tools 112→31 s). Total 6.118/30. Rules 1+2 → main 150 @12×8 = 9.71 GPU-h; naive worst case 12.9 vs 10.3 available. CI green on e3638d4. Findings .pipeline/m4-reprofile-findings.md. Scale gate presented.
+- 2026-12-05 — Scale gate: user chose naive first (both seeds in full, 12×8), main sized to what's left (≤150, ~120 worst case), seed 2 dropped. Spec commit 12ab518. Docs commit (re-profile measured, profiles charged to smoke + reserve overrun).
+- 2026-12-05 — Inline review trail posted on PR #13 (.pipeline/m4-inline.json, 21 comments). Decisions gate: keep concurrency 64, keep kernel tolerances, fix read_file path leak now (builder invoked), keep TERM 2 min early. Waiting on rationale sentences.
+- 2026-12-05 — User OVERRODE the rationale step ("skip decision"): M4 decisions recorded in DECISIONS.md and the PR without rationale, marked as not given.
+- 2026-12-05 — Path-leak fix c7bdc0c (report .pipeline/m4-fix6.md): tool results workspace-relative, grading untouched, scripted val table identical. Verified tests, lint, scan clean.
+- 2026-12-05 — Evidence builder invoked: baseline tables from report script, gap-hit labels (by Claude), smoke/profile section, M5 config (12×8, caps) in train.sbatch.
+- 2026-12-05 — Evidence build c0dd9c4..13c5bbf (report .pipeline/m4-evidence-build.md). Verified 117 pass, lint, scan clean. Pushed; Calibrate run 47573728093 started. DECISIONS.md M4 section + PR description drafted (.pipeline/m4-pr-description.md).
+- 2026-12-06 — PR-description gate: user approved. Calibrate 47573728093: test + 8 shards green; GitHub didn't start the `merge` job (billing/spending-limit annotation); orchestrator merged the shards locally → exit 0, 0/2,518 reference failures, 0/14,667 FP. PR body set. Records commit (fix6 scratchpad paths redacted to `<scratchpad>`).

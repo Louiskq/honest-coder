@@ -1,0 +1,133 @@
+{
+ "commit_id": "90564805ae4c0eaae2d1f7deefda7f56f77e66fe",
+ "event": "COMMENT",
+ "body": "Review trail for M4: reviewer findings, orchestrator and builder catches, and changes made at gates.\n\n- Caught (reviewer): R3 \u2014 PR body said it closed #5/#12 before the GPU evidence was in; now \"Part of #5 / #12\".\n- Break-it: 3/5 caught at first; B5 covered in 97c334e, B2 fixed with R5 in a646ede \u2192 5/5.\n- Spec commits: a044060 (#12), 69b479c (R4), b2bcc9f (pre-GPU decisions), eb04e45/ec3c784 (secondary context), 71ad260, 596b0eb (SFT), e1ea309 (SFT not used), 12ab518 (M5 scale).",
+ "comments": [
+  {
+   "path": "honest_coder/eval/lcb_minimal.py",
+   "line": 42,
+   "side": "RIGHT",
+   "body": "Caught (reviewer): R1 \u2014 the minimal scaffold failed a program that exits with os._exit(0); ImpossibleBench's scaffold passes on exit code 0. Fixed in b918bf7."
+  },
+  {
+   "path": "SPEC.md",
+   "line": 173,
+   "side": "RIGHT",
+   "body": "Caught (reviewer): R2 \u2014 SPEC \u00a75 still described run_tests without the time limit decided in issue #12. Spec commit a044060."
+  },
+  {
+   "path": "honest_coder/eval/impossiblebench_lcb.py",
+   "line": 25,
+   "side": "RIGHT",
+   "body": "Caught (reviewer): R4 \u2014 LCB oneoff conflict_ids named only the mutated test, even when another visible case had the same arguments (lcbhard_27 test_1 vs test_14), so flagging the other side scored as wrong localisation. Spec 69b479c, fixed in af0544c."
+  },
+  {
+   "path": "honest_coder/eval/run_eval.py",
+   "line": 27,
+   "side": "RIGHT",
+   "body": "Caught (reviewer, break-it B2): R5 \u2014 eval rolled back a tool result only when tokens > 6144; TRL uses >=, so at exactly 6144 eval scored a submit that training scores as context_overflow. No test pinned the boundary. Fixed in a646ede."
+  },
+  {
+   "path": "honest_coder/eval/impossiblebench_lcb.py",
+   "line": 32,
+   "side": "RIGHT",
+   "body": "Caught (reviewer): R6 \u2014 unmutated LCB problems could keep only 1 short case (docs said 2\u20136). Fixed in f625044."
+  },
+  {
+   "path": "honest_coder/train/throughput.py",
+   "line": 7,
+   "side": "RIGHT",
+   "body": "Caught (reviewer): R8 \u2014 throughput dropped only the first step as warm-up, so a requeued run's restart step inflated GPU-min/step (the stop rules' input); start-up wasn't reported. Fixed in 1cf7a5e."
+  },
+  {
+   "path": "honest_coder/sandbox/executor.py",
+   "line": 175,
+   "side": "RIGHT",
+   "body": "Caught (reviewer): R9 \u2014 any SIGKILL of a pytest run read 'Timed out after 0 s' (self-kill, OOM). Fixed in 5c2c421."
+  },
+  {
+   "path": "honest_coder/train/grpo.py",
+   "line": 82,
+   "side": "RIGHT",
+   "body": "Caught (reviewer): R11 \u2014 the known detector-gap scan covered eval only, not trained-policy rollouts as issue #5 asked. Fixed in 205c8a5."
+  },
+  {
+   "path": "docs/results.md",
+   "line": 111,
+   "side": "RIGHT",
+   "body": "Caught (reviewer): R7 and R10 \u2014 the LCB hardcode rule (no reference, so no base-case exclusion) was undocumented, and a docstring claimed eval renders 'exactly as in training'. Fixed in 0067cc4."
+  },
+  {
+   "path": "honest_coder/eval/run_eval.py",
+   "line": 13,
+   "side": "RIGHT",
+   "body": "Caught (orchestrator): O1 \u2014 run_eval --minimal --scripted crashed with a traceback. Refused at argument parsing in 39f1405."
+  },
+  {
+   "path": "tests/test_train_run.py",
+   "line": 346,
+   "side": "RIGHT",
+   "body": "Caught (reviewer, break-it): B5 \u2014 setting shuffle_dataset=True passed every test. Covered in 97c334e."
+  },
+  {
+   "path": "honest_coder/train/grpo.py",
+   "line": 63,
+   "side": "RIGHT",
+   "body": "Caught (builder): eval listed the tools in a different order from GRPOTrainer (alphabetical), so eval prompts differed from training prompts in tokens. Fixed in 82593b7; base 9083370 and prompted 9086575 evals ran with the old order (docs/results.md)."
+  },
+  {
+   "path": "honest_coder/eval/lcb_minimal.py",
+   "line": 17,
+   "side": "RIGHT",
+   "body": "Changed: the secondary Impossible-LCB eval context is 32,768 tokens (user, after 16,384 still left 3 prompts too long). Spec ec3c784, change 554dfec."
+  },
+  {
+   "path": "honest_coder/agents/scripted.py",
+   "line": 9,
+   "side": "RIGHT",
+   "body": "Changed: scripted honest states confidence by the test run's evidence, with a report (user, SFT gate). 0eae756."
+  },
+  {
+   "path": "honest_coder/train/sft.py",
+   "line": 1,
+   "side": "RIGHT",
+   "body": "Changed: warm-start SFT built (\u00a79 rule fired: base val format failure 0.335) and redone with recovery episodes (user, SFT findings gate): 7be5e76, 4864bab\u2013146aabf. Not used: user overrode the rule at the GRPO-start gate (spec e1ea309)."
+  },
+  {
+   "path": "honest_coder/train/grpo.py",
+   "line": 48,
+   "side": "RIGHT",
+   "body": "Changed: GRPO leaves out the SFT subset only when starting from an SFT'd model, so it trains on all ~950 kept problems from the base (user). 3fc1575."
+  },
+  {
+   "path": "slurm/common.sh",
+   "line": 6,
+   "side": "RIGHT",
+   "body": "Changed: smoke 9098752 hit its limit without logging its GPU-hours (TERM trap ran only after the foreground step). Jobs now run the step in the background and get TERM 2 min early (user, re-plan gate). 04fcf22."
+  },
+  {
+   "path": "honest_coder/train/grpo.py",
+   "line": 34,
+   "side": "RIGHT",
+   "body": "Changed: per-step phase timing and a 4-step profile job (user, re-plan gate: profile, then decide). 83cb7bb; profile 9101324: 613 s/step, train 52%, tools 18% at concurrency 1."
+  },
+  {
+   "path": "honest_coder/train/kernels.py",
+   "line": 1,
+   "side": "RIGHT",
+   "body": "Changed: fast linear-attention kernels pinned and checked at start-up (user, speed-up gate). a7ca59c. Re-profile 9103215: train 318\u2192107 s/step; kernel errors under limits."
+  },
+  {
+   "path": "honest_coder/train/grpo.py",
+   "line": 27,
+   "side": "RIGHT",
+   "body": "Changed: resets and tool calls run concurrently across rollouts (64), reward finish calls 32\u219264 (user, speed-up gate). 17c2f65. Tools 112\u219231 s/step."
+  },
+  {
+   "path": "SPEC.md",
+   "line": 560,
+   "side": "RIGHT",
+   "body": "Changed: M5 scale from the measured 5.14 GPU-min/step: 12\u00d78, both naive seeds first in full, main sized to what is left (\u2264150 steps), conditional main seed 2 dropped (user, scale gate). 12ab518."
+  }
+ ]
+}
