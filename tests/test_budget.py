@@ -4,10 +4,13 @@ what is left at the measured step cost, so the number at the compute gate is a s
 
 import json
 import math
+from pathlib import Path
 
 import pytest
 
 from honest_coder.train import budget
+
+ROOT = Path(__file__).resolve().parents[1]
 
 LOG = """\
 9047544 m3_gpu_check gpus=1 seconds=184 gpu_h=0.051
@@ -120,19 +123,25 @@ def test_the_table_is_every_allocation_and_the_total_from_the_log():
 
 
 @pytest.mark.parametrize(
-    ("used", "steps"),
+    ("used", "evals_used", "steps"),
     [
-        (19.108, 121),  # docs/gpu_hours.md "M5 plan": both naive seeds in full at the M4 cost
-        (12.0, 150),  # a naive seed stopped early: capped at 150 (§13 rule 2)
-        (26.8, 1),  # 0.2 GPU-h: start-up (271 s) and one step (231.1 s) fit in 720 s
-        (26.9, 0),  # 0.1 GPU-h: not even one
-        (27.5, 0),  # nothing left after the 3 GPU-h kept for the final evals
+        (19.108, 0.0, 121),  # docs/gpu_hours.md "M5 plan": both naive seeds in full at the M4 cost
+        (12.0, 0.0, 150),  # a naive seed stopped early: capped at 150 (§13 rule 2)
+        (26.8, 0.0, 1),  # 0.2 GPU-h: start-up (271 s) and one step (231.1 s) fit in 720 s
+        (26.9, 0.0, 0),  # 0.1 GPU-h: not even one
+        (27.5, 0.0, 0),  # nothing left after the 3 GPU-h kept for the final evals
+        (26.9, 0.1, 1),  # 0.1 of the evals' 3 spent (and in `used`): 2.9 kept, 0.2 left
+        (27.5, 3.5, 37),  # the evals overran their 3: none kept, 2.5 left
     ],
 )
-def test_main_gets_what_is_left_after_the_final_evals_at_most_150(used, steps):
-    plan = budget.main_plan(used, step_seconds=231.1, startup_seconds=271)
+def test_main_gets_what_is_left_after_the_final_evals_at_most_150(used, evals_used, steps):
+    """Only the unspent part of the final evals' 3 GPU-h is kept: what they have already used
+    is in `used`, so keeping all 3 as well would count it twice."""
+    plan = budget.main_plan(used, step_seconds=231.1, startup_seconds=271, evals_used=evals_used)
     assert plan["steps"] == steps
-    left = 30 - used - 3
+    kept = max(0.0, 3 - evals_used)
+    left = 30 - used - kept
+    assert plan["kept_for_evals_gpu_h"] == pytest.approx(kept)
     assert plan["left_for_main_gpu_h"] == pytest.approx(left)
     if 0 < steps < 150:  # the largest N that fits
         assert (271 + steps * 231.1) / 3600 <= left < (271 + (steps + 1) * 231.1) / 3600
@@ -168,18 +177,37 @@ def test_the_step_cost_is_the_slower_naive_run_measured(tmp_path):
 
 def test_the_command_prints_the_plan_from_the_log_and_the_runs(tmp_path, capsys):
     log = tmp_path / "gpu_hours.log"
-    log.write_text("1 train_naive_seed0 gpus=1 seconds=64800 gpu_h=18.0\n")
+    log.write_text("1 train_naive_seed0 gpus=1 seconds=64800 gpu_h=18.0\n"
+                   "2 eval_naive_seed0_step100_base gpus=1 seconds=1800 gpu_h=0.5\n")  # fmt: skip
     a = _run(tmp_path / "naive_seed0", 271, [500, 231.1, 231.1])
     assert budget.main([str(log), "--main-steps", str(a)]) == 0
     out = capsys.readouterr().out
-    used = 18 + 6329 / 3600  # the log, and the M4 smoke's sacct time
-    plan = budget.main_plan(used, 231.1, 271)
+    used = 18.5 + 6329 / 3600  # the log, and the M4 smoke's sacct time
+    plan = budget.main_plan(used, 231.1, 271, evals_used=0.5)
     assert f"| Used (gpu_hours.log, summed) | {used:.3f} |" in out
+    assert "| Kept for the final evals | 2.500 |" in out  # 3, less the 0.5 the eval used
     assert f"**{plan['steps']}**" in out and f"--time={plan['time_limit']}" in out
-    assert plan["steps"] == math.floor(((30 - used - 3) * 3600 - 271) / 231.1) == 111
+    assert plan["steps"] == math.floor(((30 - used - 2.5) * 3600 - 271) / 231.1) == 111
+
+
+def test_main_at_the_m5_gate_is_106_on_the_committed_log(tmp_path, capsys):
+    """The gate for `main` (SPEC §13): the committed log up to the `naive` eval (19.955 used, 0.373
+    of it the eval's) and the `naive` runs' step logs give 106 steps, what `main` ran. Keeping all
+    3 GPU-h for the evals on top of the 0.373 already spent gave 101."""
+    m5 = ROOT / "docs" / "m5"
+    lines = (m5 / "gpu_hours.log").read_text().splitlines(keepends=True)
+    log = tmp_path / "gpu_hours.log"
+    log.write_text("".join(lines[: next(i for i, x in enumerate(lines) if "train_main" in x)]))
+    naive = [str(m5 / "train" / f"naive_seed{s}" / "steps.jsonl") for s in (0, 1)]
+    assert budget.main([str(log), "--main-steps", *naive]) == 0
+    out = capsys.readouterr().out
+    assert "| Used (gpu_hours.log, summed) | 19.955 |" in out
+    assert "| Kept for the final evals | 2.627 |" in out
+    assert "`main`: **106** steps" in out
 
 
 def test_a_plan_below_100_steps_says_there_is_no_main_at_100():
     """§10 evaluates `main` at step 100; checkpoints are every 50, so N < 100 has none."""
-    assert "no checkpoint-100" in budget.plan_markdown(budget.main_plan(25.0, 231.1, 271))
-    assert "no checkpoint-100" not in budget.plan_markdown(budget.main_plan(19.0, 231.1, 271))
+    few, many = (budget.main_plan(u, 231.1, 271, evals_used=0) for u in (25.0, 19.0))
+    assert "no checkpoint-100" in budget.plan_markdown(few)
+    assert "no checkpoint-100" not in budget.plan_markdown(many)

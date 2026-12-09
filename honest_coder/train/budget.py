@@ -16,12 +16,12 @@ Each job is charged by its name (RULES) to an allocation; what an item uses beyo
 is charged to the reserve (§13: the `naive` overrun, failed jobs), and a name no rule knows is
 `Unassigned` (shown, and counted in the total).
 
-`main` (§13): the GPU-hours left of the 30 after keeping 3 for the final evals, less its start-up,
-divided by the measured step cost, rounded down, at most 150 steps (rule 2). The step cost and
-start-up are the slowest of the given `naive` runs' (train/throughput.py: mean seconds a step
-after warm-up; start-up per (re)start), so `main` fits if it is no slower than they were. The
-time limit is train.sbatch's rule: 1.15 x (start-up + steps x step) + 2 min, up to the quarter
-hour.
+`main` (§13): the GPU-hours left of the 30 after keeping what is unspent of the final evals' 3
+(what they have already used is in the total), less its start-up, divided by the measured step
+cost, rounded down, at most 150 steps (rule 2). The step cost and start-up are the slowest of the
+given `naive` runs' (train/throughput.py: mean seconds a step after warm-up; start-up per
+(re)start), so `main` fits if it is no slower than they were. The time limit is train.sbatch's
+rule: 1.15 x (start-up + steps x step) + 2 min, up to the quarter hour.
 """
 
 import argparse
@@ -176,14 +176,19 @@ def measured(paths: list[Path]) -> dict:
             "startup_seconds": max(r["startup_seconds"] for r in runs)}  # fmt: skip
 
 
-def main_plan(used: float, step_seconds: float, startup_seconds: float) -> dict:
-    left = CAP - used - EVALS_KEPT
+def main_plan(used: float, step_seconds: float, startup_seconds: float, *,
+              evals_used: float) -> dict:  # fmt: skip
+    """`used` is every line's GPU-h, `evals_used` the part of it charged to the final evals: only
+    the rest of their allocation is kept, as what they used is already in `used`."""
+    kept = max(0.0, EVALS_KEPT - evals_used)
+    left = CAP - used - kept
     steps = math.floor((left * 3600 - startup_seconds) / step_seconds)
     steps = max(0, min(steps, MAIN_MAX_STEPS))
     work = startup_seconds + steps * step_seconds if steps else 0.0
     limit = time_limit(work) if steps else None
     return {
         "used_gpu_h": used,
+        "kept_for_evals_gpu_h": kept,
         "left_for_main_gpu_h": left,
         "step_seconds": step_seconds,
         "startup_seconds": startup_seconds,
@@ -195,11 +200,11 @@ def main_plan(used: float, step_seconds: float, startup_seconds: float) -> dict:
 
 
 def plan_markdown(plan: dict, runs: list[dict] = ()) -> str:
-    step, used = plan["step_seconds"], plan["used_gpu_h"]
+    step, used, kept = plan["step_seconds"], plan["used_gpu_h"], plan["kept_for_evals_gpu_h"]
     lines = ["| | GPU-h |", "|---|---|",
              f"| Cap | {CAP} |",
              f"| Used (gpu_hours.log, summed) | {used:.3f} |",
-             f"| Kept for the final evals | {EVALS_KEPT} |",
+             f"| Kept for the final evals | {kept:.3f} |",
              f"| Left for `main` | {plan['left_for_main_gpu_h']:.3f} |", ""]  # fmt: skip
     for r in runs:
         lines.append(f"- {r['run']}: {r['steps']} steps, {r['step_seconds']:.1f} s a step after "
@@ -210,7 +215,7 @@ def plan_markdown(plan: dict, runs: list[dict] = ()) -> str:
         f"{plan['startup_seconds']:.0f} s (the slowest run's).",
         f"- `main`: **{plan['steps']}** steps (at most {MAIN_MAX_STEPS}), expected "
         f"{plan['expected_gpu_h']:.3f} GPU-h (total {used + plan['expected_gpu_h']:.3f} of "
-        f"{CAP} with the {EVALS_KEPT} kept for the evals still to spend).",
+        f"{CAP} with the {kept:.3f} kept for the evals still to spend).",
     ]
     if plan["steps"]:
         lines += [
@@ -235,7 +240,9 @@ def main(argv=None) -> int:
     print(markdown(jobs), end="")
     if args.main_steps:
         m = measured(args.main_steps)
-        plan = main_plan(sum(j.gpu_h for j in jobs), m["step_seconds"], m["startup_seconds"])
+        evals = next(r["used"] for r in charges(jobs) if r["item"] == "M5 final evals")
+        plan = main_plan(sum(j.gpu_h for j in jobs), m["step_seconds"], m["startup_seconds"],
+                         evals_used=evals)  # fmt: skip
         print("\n" + plan_markdown(plan, m["runs"]), end="")
     return 0
 

@@ -503,9 +503,12 @@ after warm-up: `naive` 248.8 s and 232.3 s, `main` 241 s (4.0–4.15 GPU-min), a
 scaled from the M4 re-profile; the M4 estimate scaled 16 x 8 linearly to 12 x 8.
 
 `main`'s 106 steps: what was left after the `naive` runs and their eval, keeping the rest of the
-3 GPU-h eval allocation (2.627), at the slower `naive` run's step cost. `train.budget` printed 101,
-because it keeps a full 3 GPU-h on top of the 0.373 already spent on the `naive` eval; 106 is the
-§13 reading (orchestrator's arithmetic from the script's own numbers; chosen at the gate).
+3 GPU-h eval allocation (2.627), at the slower `naive` run's step cost. At the gate `train.budget`
+printed 101, because it kept the full 3 GPU-h on top of the 0.373 the `naive` eval had already
+spent, which is in the total, so counted that 0.373 twice; 106 (the §13 reading) was chosen at the
+gate by hand. The double count is fixed (commit "Fix: budget keeps only the unspent part of the
+eval allocation for `main`"), and 106 is now the script's own output on the committed log up to the
+`naive` eval (`tests/test_budget.py::test_main_at_the_m5_gate_is_106_on_the_committed_log`).
 
 Every number below is generated from the jobs' logged outputs, copied from
 `$HC_SCRATCH` into `docs/m5/` (`runs/` is gitignored, so the step logs go under `train/`):
