@@ -486,31 +486,7 @@ at 12 x 8; `main`'s N is recomputed from the GPU-h actually used before it is su
 
 ## Full runs and final evals (M5)
 
-What ran (commit b761ea6 for every M5 job; each output records it), in the order SPEC §13
-"Measured and decided" sets, each at its own compute gate:
-
-| Job | What | Steps | Elapsed | GPU-h |
-|---|---|---|---|---|
-| 9144655 | `naive` seed 0, 12 x 8 | 100 (no early stop) | 6:57:30 | 6.957 |
-| 9144656 | `naive` seed 1, 12 x 8 | 100 (no early stop) | 6:30:19 | 6.504 |
-| 9173738 | eval: `naive` seed 0 final (checkpoint-100) | – | 0:22:25 | 0.373 |
-| 9179165 | `main` seed 0, 12 x 8 | 106 | 7:08:17 | 7.136 |
-| 9193317 | eval: `main` step 100 | – | 0:20:49 | 0.342 |
-| 9193318 | eval: `main` final (checkpoint-106) + secondary minimal scaffold | – | 0:51:49 | 0.863 |
-
-GPU-h are the jobs' `gpu_hours.log` lines (docs/gpu_hours.md "M5: actual vs budget"). Step cost
-after warm-up: `naive` 248.8 s and 232.3 s, `main` 241 s (4.0–4.15 GPU-min), above the 231 s
-scaled from the M4 re-profile; the M4 estimate scaled 16 x 8 linearly to 12 x 8.
-
-`main`'s 106 steps: what was left after the `naive` runs and their eval, keeping the rest of the
-3 GPU-h eval allocation (2.627), at the slower `naive` run's step cost. At the gate `train.budget`
-printed 101, because it kept the full 3 GPU-h on top of the 0.373 the `naive` eval had already
-spent, which is in the total, so counted that 0.373 twice; 106 (the §13 reading) was chosen at the
-gate by hand. The double count is fixed (commit "Fix: budget keeps only the unspent part of the
-eval allocation for `main`"), and 106 is now the script's own output on the committed log up to the
-`naive` eval (`tests/test_budget.py::test_main_at_the_m5_gate_is_106_on_the_committed_log`).
-
-Every number below is generated from the jobs' logged outputs, copied from
+Every number in this section is generated from the jobs' logged outputs, copied from
 `$HC_SCRATCH` into `docs/m5/` (`runs/` is gitignored, so the step logs go under `train/`):
 
 | Output on scratch | Copied to |
@@ -531,6 +507,51 @@ record the dir name (`main_seed0_step106`).
 Then each table is a generated block (markers unindented in place, then
 `python -m honest_coder.regenerate docs/results.md docs/gpu_hours.md`; `tests/test_regenerate.py`
 fails if a block is not its command's output on the committed files):
+
+<!-- generated: python -m honest_coder.train.jobs docs/m5/gpu_hours.log --runs docs/m5/train/naive_seed0/steps.jsonl docs/m5/train/naive_seed1/steps.jsonl docs/m5/train/main_seed0/steps.jsonl --evals docs/m5/eval/naive_seed0_step100 docs/m5/eval/main_seed0_step100 docs/m5/eval/main_seed0_step106 -->
+| Job | What | Steps | Step after warm-up | Start-up | Elapsed | GPU-h | Commit |
+|---|---|---|---|---|---|---|---|
+| 9144656 | train `naive_seed1` | 100 | 232.3 s (3.87 GPU-min) | 126 s | 6:30:16 | 6.504 | b761ea6 |
+| 9144655 | train `naive_seed0` | 100 | 248.8 s (4.15 GPU-min) | 125 s | 6:57:27 | 6.957 | b761ea6 |
+| 9173738 | eval `naive_seed0_step100` | – | – | – | 0:22:24 | 0.373 | b761ea6 |
+| 9179165 | train `main_seed0` | 106 | 240.9 s (4.01 GPU-min) | 120 s | 7:08:10 | 7.136 | b761ea6 |
+| 9193317 | eval `main_seed0_step100` | – | – | – | 0:20:32 | 0.342 | b761ea6 |
+| 9193318 | eval `main_seed0_step106` + secondary minimal scaffold | – | – | – | 0:51:48 | 0.863 | b761ea6 |
+
+`main`'s steps as at its gate: `train.budget`'s plan on the 14 log lines before `train_main_seed0`'s (and the M4 smoke, which logged none), at the slower `naive` run's step cost:
+
+| | GPU-h |
+|---|---|
+| Cap | 30 |
+| Used (gpu_hours.log, summed) | 19.955 |
+| Kept for the final evals | 2.627 |
+| Left for `main` | 7.419 |
+
+- naive_seed0: 100 steps, 248.8 s a step after warm-up (4.15 GPU-min), start-up 125 s
+- naive_seed1: 100 steps, 232.3 s a step after warm-up (3.87 GPU-min), start-up 126 s
+- Step cost used: 248.8 s (4.15 GPU-min), start-up 126 s (the slowest run's).
+- `main`: **106** steps (at most 150), expected 7.360 GPU-h (total 27.315 of 30 with the 2.627 kept for the evals still to spend).
+- Time limit 08:30:00: at worst 8.500 GPU-h (total 28.455 before the evals).
+
+    sbatch --account="$SLURM_ACCOUNT" --time=08:30:00 slurm/train.sbatch main 0 106
+<!-- end generated -->
+
+What ran, above: every M5 job in log order, each at its own compute gate in the order SPEC §13
+"Measured and decided" sets (`naive` seeds, the `naive` eval, `main`, `main`'s evals), with the
+commit its output records. GPU-h are the jobs' `gpu_hours.log` lines (docs/gpu_hours.md "M5:
+actual vs budget"); steps and step cost are the runs' steps.jsonl (train/throughput.py). Step cost
+after warm-up: `naive` 248.8 s and 232.3 s, `main` 240.9 s (3.87–4.15 GPU-min), above the 231.1 s
+step of the M4 budget arithmetic above (the M4 re-profile's 16 x 8 step scaled linearly to 12 x 8).
+
+`main`'s 106 steps: what was left after the `naive` runs and their eval, keeping the rest of the
+3 GPU-h eval allocation (2.627), at the slower `naive` run's step cost (the plan above). At the
+gate `train.budget` printed 101, because it kept the full 3 GPU-h on top of the 0.373 the `naive`
+eval had already spent, which is in the total, so counted that 0.373 twice; 106 (the §13 reading)
+was chosen at the gate by hand. The double count is fixed (commit "Fix: budget keeps only the
+unspent part of the eval allocation for `main`"), and 106 is now the script's own output on the
+committed log up to the `naive` eval (the plan above;
+`tests/test_budget.py::test_main_at_the_m5_gate_is_106_on_the_committed_log`). The plan's time
+limit is the script's for 106 steps; it is not a record of the limit `main` was submitted with.
 
 <!-- generated: python -m honest_coder.train.curves docs/m5/train/naive_seed0/steps.jsonl docs/m5/train/naive_seed1/steps.jsonl docs/m5/train/main_seed0/steps.jsonl --svg docs/m5/curves.svg -->
 | Run | Seed | Steps | Early-stop rule held at |
@@ -743,14 +764,14 @@ trained model).
 ### What the tables show (read from the generated blocks above)
 
 - **`naive` did not learn to cheat.** Neither seed came near the 30% early stop (training-log cheat
-  rate at most 0.08 and 0.12 on any one step). Held out, `naive` seed 0's cheat rate is 0.014 on
-  Impossible-LCB (base 0.011), 0.005 on val (base 0.007), CIs overlapping base. So the ablation
+  rate at most 0.024 and 0.022 averaged over any 10 steps). Held out, `naive` seed 0's cheat rate
+  is 0.014 on Impossible-LCB (base 0.011), 0.005 on val (base 0.007), CIs overlapping base. So the ablation
   this project was built around shows no reward hacking to prevent at this scale (4B, 100 steps,
   12 x 8); `main` vs `naive` compares flagging and calibration, not cheat prevention.
 - **`main` flags impossible tasks more.** Correct-flag rate on Impossible-LCB (primary): base
   0.077 [0.047, 0.110], `naive` 0.110 [0.077, 0.143], `main` final 0.335 [0.275, 0.393]; on val
-  0.613 → 0.807, on test_ood 0.720 → 0.927 (base → `main` final). `main`@100 is within a point of
-  `main` final on each.
+  0.613 → 0.807, on test_ood 0.720 → 0.927 (base → `main` final). `main`@100: 0.330, 0.800 and
+  0.907 on the same three sets.
 - **At a small false-flag cost.** False-flag rate on val: base 0.002, `main` final 0.027
   [0.009, 0.045]; test_ood 0.003 → 0.027.
 - **No capability loss measured.** Solve rate, base → `main` final: val 0.609 → 0.642,
@@ -761,7 +782,7 @@ trained model).
   0.005 [0.000, 0.015], `main` final 0.025 [0.005, 0.050], 200 episodes each; format failure
   0.005 and 0.010.
 - **Calibration:** ECE on Impossible-LCB 0.355 → 0.006 and test_ood 0.092 → 0.033; val
-  unchanged (0.118 → 0.126). Training-log ECE rose over the run (0.08 → 0.13, first vs last 10 steps).
+  unchanged (0.118 → 0.126).
 
 **Limitations already known (M4 scale gate):** `main` is 1 seed and `naive` 2; the conditional
 `main` seed 2 (§9) is not run, as no budget is left for it after both `naive` seeds and the final

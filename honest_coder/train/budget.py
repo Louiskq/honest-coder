@@ -230,6 +230,16 @@ def plan_markdown(plan: dict, runs: list[dict] = ()) -> str:
     return "\n".join(lines) + "\n"
 
 
+def plan_from(jobs: list[Job], paths: list[Path]) -> str:
+    """`main`'s plan from the jobs so far (with the unlogged ones) and the naive runs' steps.jsonl:
+    the final evals' spend is what they are charged in the jobs."""
+    m = measured(paths)
+    evals = next(r["used"] for r in charges(jobs) if r["item"] == "M5 final evals")
+    plan = main_plan(sum(j.gpu_h for j in jobs), m["step_seconds"], m["startup_seconds"],
+                     evals_used=evals)  # fmt: skip
+    return plan_markdown(plan, m["runs"])
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("log", type=Path, help="a copy of $HC_SCRATCH/gpu_hours.log")
@@ -239,11 +249,7 @@ def main(argv=None) -> int:
     jobs = with_unlogged(parse(args.log.read_text()))
     print(markdown(jobs), end="")
     if args.main_steps:
-        m = measured(args.main_steps)
-        evals = next(r["used"] for r in charges(jobs) if r["item"] == "M5 final evals")
-        plan = main_plan(sum(j.gpu_h for j in jobs), m["step_seconds"], m["startup_seconds"],
-                         evals_used=evals)  # fmt: skip
-        print("\n" + plan_markdown(plan, m["runs"]), end="")
+        print("\n" + plan_from(jobs, args.main_steps), end="")
     return 0
 
 
