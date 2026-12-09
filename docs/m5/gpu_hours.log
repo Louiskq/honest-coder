@@ -1,0 +1,17 @@
+9047544 m3_gpu_check gpus=1 seconds=184 gpu_h=0.051
+9047741 m3_sandbox_load gpus=1 seconds=1546 gpu_h=0.429
+9081816 m3_sandbox_load gpus=1 seconds=1570 gpu_h=0.436
+9083370 eval_base gpus=1 seconds=3741 gpu_h=1.039
+9086575 eval_prompted gpus=1 seconds=1384 gpu_h=0.384
+9088838 m4_sft gpus=1 seconds=1494 gpu_h=0.415
+9089354 eval_sft_base gpus=1 seconds=244 gpu_h=0.068
+9090719 m4_sft2 gpus=1 seconds=1027 gpu_h=0.285
+9090969 eval_sft2_base gpus=1 seconds=353 gpu_h=0.098
+9101324 m4_profile gpus=1 seconds=2648 gpu_h=0.736
+9103215 m4_profile gpus=1 seconds=1510 gpu_h=0.419
+9144656 train_naive_seed1 gpus=1 seconds=23416 gpu_h=6.504
+9144655 train_naive_seed0 gpus=1 seconds=25047 gpu_h=6.957
+9173738 eval_naive_seed0_step100_base gpus=1 seconds=1344 gpu_h=0.373
+9179165 train_main_seed0 gpus=1 seconds=25690 gpu_h=7.136
+9193317 eval_main_seed0_step100_base gpus=1 seconds=1232 gpu_h=0.342
+9193318 eval_main_seed0_step106_base gpus=1 seconds=3108 gpu_h=0.863

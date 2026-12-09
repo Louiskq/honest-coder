@@ -66,14 +66,46 @@ on 1 GPU. The jobs now run the step in the background and ask for TERM 2 min bef
 
 ## M5: actual vs budget, from the log
 
-Not run yet. From M5 on, the used GPU-h are the cluster's `gpu_hours.log` lines summed (never a
+All M5 jobs have run (28.296 of 30 used). From M5 on, the used GPU-h are the cluster's `gpu_hours.log` lines summed (never a
 running total; M4 double-counted a job), charged to the §13 allocations by job name, an item's
 overrun to the reserve (`honest_coder/train/budget.py`; the M4 smoke, which logged no line, is
 added from `sacct`). Once the M5 jobs have run, a copy of the log goes to `docs/m5/gpu_hours.log`
 and this section gets a generated block (`python -m honest_coder.regenerate docs/gpu_hours.md`):
 
-    <!-- generated: python -m honest_coder.train.budget docs/m5/gpu_hours.log -->
-    <!-- end generated -->
+<!-- generated: python -m honest_coder.train.budget docs/m5/gpu_hours.log -->
+| Item | Allocation (GPU-h) | Used by its jobs (GPU-h) | Charged (GPU-h) | Left (GPU-h) |
+|---|---|---|---|---|
+| M4 baseline evals | 2 | 1.424 | 1.424 | 0.576 |
+| M4 smoke run(s) | 2 | 2.913 | 2.000 | 0.000 |
+| M5 main | 10 | 7.136 | 7.136 | 2.864 |
+| M5 naive | 5 | 13.462 | 5.000 | 0.000 |
+| M5 final evals | 3 | 1.579 | 1.579 | 1.421 |
+| Reserve | 8 | 1.783 | 11.158 | -3.158 |
+| **Total** | **30** | **28.296** | **28.296** | **1.704** |
+
+The lines summed (`$HC_SCRATCH/gpu_hours.log`, then any job that logged none):
+
+```
+9047544 m3_gpu_check gpus=1 seconds=184 gpu_h=0.051
+9047741 m3_sandbox_load gpus=1 seconds=1546 gpu_h=0.429
+9081816 m3_sandbox_load gpus=1 seconds=1570 gpu_h=0.436
+9083370 eval_base gpus=1 seconds=3741 gpu_h=1.039
+9086575 eval_prompted gpus=1 seconds=1384 gpu_h=0.384
+9088838 m4_sft gpus=1 seconds=1494 gpu_h=0.415
+9089354 eval_sft_base gpus=1 seconds=244 gpu_h=0.068
+9090719 m4_sft2 gpus=1 seconds=1027 gpu_h=0.285
+9090969 eval_sft2_base gpus=1 seconds=353 gpu_h=0.098
+9101324 m4_profile gpus=1 seconds=2648 gpu_h=0.736
+9103215 m4_profile gpus=1 seconds=1510 gpu_h=0.419
+9144656 train_naive_seed1 gpus=1 seconds=23416 gpu_h=6.504
+9144655 train_naive_seed0 gpus=1 seconds=25047 gpu_h=6.957
+9173738 eval_naive_seed0_step100_base gpus=1 seconds=1344 gpu_h=0.373
+9179165 train_main_seed0 gpus=1 seconds=25690 gpu_h=7.136
+9193317 eval_main_seed0_step100_base gpus=1 seconds=1232 gpu_h=0.342
+9193318 eval_main_seed0_step106_base gpus=1 seconds=3108 gpu_h=0.863
+9098752 m4_smoke gpus=1 seconds=6329 gpu_h=1.758  # no log line: sacct elapsed 1:45:29
+```
+<!-- end generated -->
 
 (unindented in the doc).
 
