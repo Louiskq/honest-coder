@@ -82,3 +82,18 @@ def test_the_command_prints_the_table_and_writes_the_plot(tmp_path, capsys):
     assert curves.main([str(a), "--svg", str(out)]) == 0
     assert capsys.readouterr().out == curves.markdown([a])
     assert out.read_text() == curves.svg([a])
+
+
+def test_with_check_the_plot_is_compared_not_written(tmp_path, capsys):
+    """regenerate --check runs this with check=True: a missing or stale plot exits 1 and is left
+    as it is; the plot as the command would write it exits 0."""
+    a = _run(tmp_path, "naive_seed0", [0.1] * 3, [0.5] * 3)
+    out = tmp_path / "curves.svg"
+    assert curves.main([str(a), "--svg", str(out)], check=True) == 1 and not out.exists()
+    out.write_text("stale")
+    assert curves.main([str(a), "--svg", str(out)], check=True) == 1
+    assert out.read_text() == "stale"
+    assert str(out) in capsys.readouterr().err
+    out.write_text(curves.svg([a]))
+    assert curves.main([str(a), "--svg", str(out)], check=True) == 0
+    assert capsys.readouterr().out == curves.markdown([a])  # the table is printed either way

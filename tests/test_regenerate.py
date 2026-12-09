@@ -10,6 +10,7 @@ import pytest
 
 from honest_coder import regenerate
 from honest_coder.eval import report, run_eval
+from honest_coder.train import curves
 from tests.toy_tasks import toy_task
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -81,6 +82,26 @@ def test_a_hand_edited_number_fails_the_check(outputs, tmp_path, capsys):
     assert regenerate.main(["--check", str(doc)]) == 1
     assert "honest_coder.eval.report" in capsys.readouterr().err  # names the block that differs
     assert regenerate.main([str(doc)]) == 0 and doc.read_text() == text
+
+
+def test_check_fails_on_a_stale_plot_and_leaves_it(outputs, tmp_path, capsys):
+    """A block's command can write a file (curves' --svg): --check compares the file with what
+    the command would write, changes nothing, and fails if it differs; without --check it is
+    rewritten. So the committed plot is checked like the tables, and pytest edits no file."""
+    steps = outputs / "train" / "naive_seed0" / "steps.jsonl"
+    plot = tmp_path / "curves.svg"
+    doc = _doc(tmp_path / "results.md", f"python -m honest_coder.train.curves {steps} --svg {plot}")
+    assert regenerate.main([str(doc)]) == 0
+    assert plot.read_text() == curves.svg([steps])
+    assert regenerate.main(["--check", str(doc)]) == 0
+    capsys.readouterr()
+    plot.write_text("stale")
+    assert regenerate.main(["--check", str(doc)]) == 1
+    assert plot.read_text() == "stale"
+    assert "curves.svg" in capsys.readouterr().err
+    plot.unlink()
+    assert regenerate.main(["--check", str(doc)]) == 1 and not plot.exists()
+    assert regenerate.main([str(doc)]) == 0 and plot.read_text() == curves.svg([steps])
 
 
 @pytest.mark.parametrize("command", ["python -m os", "rm -rf x", "python -m honest_coder.nope"])

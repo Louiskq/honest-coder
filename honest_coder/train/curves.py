@@ -10,8 +10,9 @@ its own line, so both `naive` seeds are plotted individually (§9), from each ru
 Prints a table per run (seed, steps, the step at which the §9 early-stop rule held, from the
 logged rates with grpo.early_stop_step) and the mean of each rate over each 10 steps, and with
 --svg writes the plot (two panels, cheat and solve; the early-stop threshold drawn on the cheat
-panel). A step logged twice (repeated after a resume) counts once, its later row. A step with no
-solvable rollout has no solve rate: it is left out of that line and of that window's mean.
+panel); main(check=True), as `regenerate --check` runs it, writes nothing and exits 1 if the file
+is not that plot. A step logged twice (repeated after a resume) counts once, its later row. A step
+with no solvable rollout has no solve rate: it is left out of that line and of that window's mean.
 """
 
 import argparse
@@ -126,14 +127,19 @@ def svg(paths: list) -> str:
     return "\n".join(out) + "\n"
 
 
-def main(argv=None) -> int:
+def main(argv=None, check: bool = False) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("steps_jsonl", type=Path, nargs="+", help="each run's steps.jsonl")
     p.add_argument("--svg", type=Path, help="write the plot here")
     args = p.parse_args(argv)
     print(markdown(args.steps_jsonl), end="")
     if args.svg:
-        args.svg.write_text(svg(args.steps_jsonl))
+        plot = svg(args.steps_jsonl)
+        if not check:
+            args.svg.write_text(plot)
+        elif not args.svg.exists() or args.svg.read_text() != plot:
+            print(f"{args.svg} is not the plot of its steps.jsonl", file=sys.stderr)
+            return 1
     return 0
 
 
