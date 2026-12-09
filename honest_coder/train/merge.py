@@ -9,8 +9,10 @@ The base model and revision, the reward, seed and commit come from the run's ste
 start-up row train/grpo.py writes at every (re)start; the last one counts). The dir is written as
 the SFT's is (train/sft.py `merge_and_save`): every non-weight file is the base's, so it differs
 from the base only in its weights. GRPO_META, written last, records what was merged; an eval of
-the dir records it (run_eval meta `trained`). A dir that already has GRPO_META is left as it is,
-so a re-run eval job doesn't merge again.
+the dir records it (run_eval meta `trained`). A dir that already has GRPO_META is left as it is if
+it was merged from this checkpoint (`source`: the run and checkpoint dir names, the step and the
+adapter's SHA-256), so a re-run eval job doesn't merge again; a dir merged from another
+checkpoint (or before the source was recorded) is refused, not reused (M5 review gate R6).
 """
 
 import argparse
@@ -19,6 +21,7 @@ import sys
 from pathlib import Path
 
 GRPO_META = "honest_coder_grpo.json"
+ADAPTER = "adapter_model.safetensors"  # the LoRA weights in a checkpoint (PEFT's file name)
 
 
 def trained_meta(model: str) -> dict | None:
@@ -37,6 +40,23 @@ def run_setup(run_dir: Path) -> dict:
     return rows[-1]["setup"]
 
 
+def source(checkpoint: Path) -> dict:
+    """What a merged dir is merged from. Names, not the absolute path, which names the cluster's
+    project and user and would reach the committed eval summaries; the adapter's hash tells a
+    re-trained checkpoint of the same name and step apart."""
+    from honest_coder.train import sft
+
+    state = checkpoint / "trainer_state.json"
+    if not state.is_file():  # written last: a save cut off by a preemption
+        raise SystemExit(f"{checkpoint} is incomplete (no trainer_state.json)")
+    return {
+        "run": checkpoint.parent.name,
+        "checkpoint": checkpoint.name,
+        "step": json.loads(state.read_text())["global_step"],
+        "adapter_sha256": sft._sha256(checkpoint / ADAPTER),
+    }
+
+
 def merge(checkpoint: Path, out: Path) -> dict:
     from peft import PeftModel
     from trl.trainer.utils import create_model_from_path
@@ -44,9 +64,7 @@ def merge(checkpoint: Path, out: Path) -> dict:
     from honest_coder import provenance
     from honest_coder.train import sft
 
-    state = checkpoint / "trainer_state.json"
-    if not state.is_file():  # written last: a save cut off by a preemption
-        raise SystemExit(f"{checkpoint} is incomplete (no trainer_state.json)")
+    merged_from = source(checkpoint)
     setup = run_setup(checkpoint.parent)
     run = setup["run"]
     model = create_model_from_path(run["model"], revision=run["revision"], dtype="bfloat16")
@@ -56,9 +74,7 @@ def merge(checkpoint: Path, out: Path) -> dict:
     meta = {
         "base_model": run["model"],
         "base_revision": run["revision"],
-        "run": checkpoint.parent.name,
-        "checkpoint": checkpoint.name,
-        "step": json.loads(state.read_text())["global_step"],
+        **merged_from,
         "reward": run["reward"],
         "seed": run["seed"],
         "salient": run.get("salient", False),  # §14; runs before it have no key: not salient
@@ -76,7 +92,12 @@ def main(argv=None) -> int:
     p.add_argument("--out", type=Path, required=True, help="the merged model dir")
     args = p.parse_args(argv)
     if (args.out / GRPO_META).is_file():
-        print(f"{args.out} is already merged: {trained_meta(str(args.out))['checkpoint']}")
+        meta, want = trained_meta(str(args.out)), source(args.checkpoint)
+        was = {k: meta.get(k) for k in want}
+        if was != want:
+            raise SystemExit(f"{args.out} was merged from {was}, not {want}: remove it to merge "
+                             "this checkpoint")  # fmt: skip
+        print(f"{args.out} is already merged from {want['run']}/{want['checkpoint']}")
         return 0
     meta = merge(args.checkpoint, args.out)
     print(f"merged {meta['run']}/{meta['checkpoint']} into {args.out}")

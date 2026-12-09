@@ -285,3 +285,20 @@ def test_salient_on_the_committed_log(capsys):
     assert "| Used (gpu_hours.log, summed) | 28.296 |" in out
     assert "| Kept for the salient evals still to run (2 x 0.373) | 0.747 |" in out
     assert "`naive_salient`: **13** steps" in out
+
+
+def test_a_reserve_below_zero_is_said_to_be_covered_by_the_unspent_allocations():
+    """R8 (M5 review gate): the table showed the reserve at -3.158 with no word on why. Overruns
+    are charged to the reserve; when that takes it below zero, a line under the table says by how
+    much and what covers it: the other items' unspent allocations (their Left summed)."""
+    over = budget.parse(
+        "1 train_naive_seed0 gpus=1 seconds=50400 gpu_h=14.0\n"  # 9 over naive's 5
+        "2 train_main_seed0 gpus=1 seconds=25200 gpu_h=7.0\n"  # 3 of main's 10 unspent
+    )
+    md = budget.markdown(over)
+    unspent = 2 + 2 + 3 + 3  # M4 baselines, M4 smoke, M5 main, M5 final evals
+    assert "| Reserve | 8 | 0.000 | 9.000 | -1.000 |" in md
+    assert (f"The reserve is 1.000 GPU-h over its allocation; the other items' unspent "
+            f"allocations ({unspent:.3f} GPU-h, their Left summed) cover it, leaving "
+            f"{30 - 21:.3f} GPU-h of the cap.") in md  # fmt: skip
+    assert "over its allocation" not in budget.markdown(_lines())  # the reserve is not overdrawn

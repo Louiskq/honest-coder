@@ -790,4 +790,6 @@ evals; `main` runs at most 150 steps, not 200 (§13 rule 2), and every run at 12
 generations, not 16 x 8 (rule 1). Also from the runs: `main` ran
 106 steps (budget, above), not 150. Only `naive` seed 0 has a held-out eval (SPEC §10 lists one
 `naive` final; seed 1 was not evaluated). The M4 baselines' `summary.json` carry no commit (M4
-known issue); every M5 output does.
+known issue); every M5 output does. A `naive` run resumed after its early stop had already held (a requeue
+after the stop's checkpoint) trains one more step before the rule stops it again; neither `naive`
+seed stopped early, so no run here is affected.

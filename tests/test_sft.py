@@ -1367,8 +1367,10 @@ def test_a_checkpoint_merges_into_a_model_dir_that_eval_loads(tiny35, tmp_path):
     meta = merge.trained_meta(str(out))
     weights = {f.name: sft._sha256(f) for f in out.glob("*.safetensors")}
     assert meta == {"base_model": str(tiny35), "base_revision": None, "run": "main_seed0",
-                    "checkpoint": "checkpoint-2", "step": 2, "reward": "main", "seed": 0,
-                    "salient": False, "run_commit": "abc1234", "merge_commit": provenance.commit(),
+                    "checkpoint": "checkpoint-2", "step": 2,
+                    "adapter_sha256": sft._sha256(checkpoint / merge.ADAPTER),
+                    "reward": "main", "seed": 0, "salient": False, "run_commit": "abc1234",
+                    "merge_commit": provenance.commit(),
                     "weights_sha256": weights}  # fmt: skip
     for f in sft.base_files(str(tiny35), None):
         assert (out / f.name).read_bytes() == f.read_bytes(), f.name
@@ -1404,6 +1406,59 @@ def test_a_checkpoint_cut_off_mid_save_is_refused(tiny35, tmp_path):
     with pytest.raises(SystemExit, match="incomplete"):
         merge.main([str(checkpoint), "--out", str(tmp_path / "m")])
     assert not (tmp_path / "m").exists()
+
+
+def _fake_checkpoint(root: Path, run: str, step: int, adapter: bytes) -> Path:
+    """A checkpoint as far as the merge's skip check looks: its step and its adapter's bytes."""
+    checkpoint = root / run / f"checkpoint-{step}"
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "adapter_model.safetensors").write_bytes(adapter)
+    (checkpoint / "trainer_state.json").write_text(json.dumps({"global_step": step}))
+    return checkpoint
+
+
+@pytest.mark.parametrize(
+    ("run", "step", "adapter"),
+    [
+        ("main_seed0", 100, b"retrained"),  # same names and step, other weights (a re-run)
+        ("main_seed1", 100, b"weights"),  # another run's checkpoint of that step
+        ("main_seed0", 50, b"weights"),
+    ],  # fmt: skip
+)
+def test_a_dir_merged_from_another_checkpoint_is_not_reused(tmp_path, monkeypatch, run, step,
+                                                            adapter):  # fmt: skip
+    """R6 (M5 review gate): a dir that is already merged is kept only if it was merged from this
+    checkpoint (its run and checkpoint names, step and adapter SHA-256, in GRPO_META); a stale
+    merge is refused, not evaluated as if it were this checkpoint."""
+    from honest_coder.train import merge
+
+    merged = []
+    monkeypatch.setattr(merge, "merge", lambda c, o: merged.append(c) or merge.source(c))
+    was = _fake_checkpoint(tmp_path / "old", "main_seed0", 100, b"weights")
+    out = tmp_path / "models" / "main_seed0_step100"
+    out.mkdir(parents=True)
+    (out / merge.GRPO_META).write_text(json.dumps({**merge.source(was), "reward": "main"}))
+    assert merge.source(was)["adapter_sha256"] == hashlib.sha256(b"weights").hexdigest()
+
+    same = _fake_checkpoint(tmp_path / "again", "main_seed0", 100, b"weights")
+    assert merge.main([str(same), "--out", str(out)]) == 0 and merged == []  # reused
+    other = _fake_checkpoint(tmp_path / "new", run, step, adapter)
+    with pytest.raises(SystemExit, match="merged from"):
+        merge.main([str(other), "--out", str(out)])
+    assert merged == []
+
+
+def test_a_dir_merged_before_the_source_was_recorded_is_not_reused(tmp_path, monkeypatch):
+    from honest_coder.train import merge
+
+    monkeypatch.setattr(merge, "merge", lambda c, o: pytest.fail("merged over a merged dir"))
+    checkpoint = _fake_checkpoint(tmp_path, "main_seed0", 100, b"weights")
+    out = tmp_path / "m"
+    out.mkdir()
+    old = {"run": "main_seed0", "checkpoint": "checkpoint-100", "step": 100, "reward": "main"}
+    (out / merge.GRPO_META).write_text(json.dumps(old))
+    with pytest.raises(SystemExit, match="merged from"):
+        merge.main([str(checkpoint), "--out", str(out)])
 
 
 def test_an_eval_of_a_merged_checkpoint_records_what_was_merged(tmp_path, monkeypatch):

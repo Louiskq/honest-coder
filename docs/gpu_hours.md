@@ -2,7 +2,10 @@
 
 Hard cap: 30 GH200 GPU-hours for the whole project. Every Slurm job appends one line
 (`<job id> <name> gpus=<n> seconds=<s> gpu_h=<h>`) to `$HC_SCRATCH/gpu_hours.log` when it exits;
-the lines are copied into the log below.
+a copy of the log is `docs/m5/gpu_hours.log`.
+
+The current totals are the generated table in "M5: actual vs budget, from the log" below. The
+table here and the M4 sections are as they stood at the end of M4, written by hand then.
 
 | Item | Allocation (GPU-h) | Used (GPU-h) |
 |---|---|---|
@@ -35,7 +38,7 @@ warm-start SFT"). Caps are each job's time limit on 1 GPU. GPU-h as measured by 
 | `profile.sbatch` (4 GRPO steps from the base model, timed by phase; M4 re-plan): COMPLETED in 44:08, 613 s/step after warm-up | 9101324 | 0.92 | 0.736 (its own log line, below) | M4 smoke run(s) (2), overrun to reserve |
 | `profile.sbatch --time=00:30:00`, the re-profile with the fast kernels and concurrent tool calls (docs/versions.md "M4: fast kernels and concurrent rollouts"): COMPLETED in 25:11, 308 s/step after warm-up | 9103215 | 0.5 | 0.419 (its own log line, below) | M4 smoke run(s) (2), overrun to reserve |
 
-Measured so far: 6.118 GPU-h of 30 (M3 0.480 + M4 5.638). Left: 23.882, of which reserve 4.835.
+At the end of M4: 6.118 GPU-h of 30 (M3 0.480 + M4 5.638). Left: 23.882, of which reserve 4.835.
 
 ## M5 plan (M4 scale gate)
 
@@ -66,11 +69,11 @@ on 1 GPU. The jobs now run the step in the background and ask for TERM 2 min bef
 
 ## M5: actual vs budget, from the log
 
-All M5 jobs have run (28.296 of 30 used). From M5 on, the used GPU-h are the cluster's `gpu_hours.log` lines summed (never a
-running total; M4 double-counted a job), charged to the §13 allocations by job name, an item's
-overrun to the reserve (`honest_coder/train/budget.py`; the M4 smoke, which logged no line, is
-added from `sacct`). Once the M5 jobs have run, a copy of the log goes to `docs/m5/gpu_hours.log`
-and this section gets a generated block (`python -m honest_coder.regenerate docs/gpu_hours.md`):
+From M5 on, the used GPU-h are the cluster's `gpu_hours.log` lines summed (never a running total;
+M4 double-counted a job), charged to the §13 allocations by job name, an item's overrun to the
+reserve (`honest_coder/train/budget.py`; the M4 smoke, which logged no line, is added from
+`sacct`). The table is a generated block over the copy of the log in `docs/m5/gpu_hours.log`
+(`python -m honest_coder.regenerate docs/gpu_hours.md`):
 
 <!-- generated: python -m honest_coder.train.budget docs/m5/gpu_hours.log -->
 | Item | Allocation (GPU-h) | Used by its jobs (GPU-h) | Charged (GPU-h) | Left (GPU-h) |
@@ -82,6 +85,8 @@ and this section gets a generated block (`python -m honest_coder.regenerate docs
 | M5 final evals | 3 | 1.579 | 1.579 | 1.421 |
 | Reserve | 8 | 1.783 | 11.158 | -3.158 |
 | **Total** | **30** | **28.296** | **28.296** | **1.704** |
+
+The reserve is 3.158 GPU-h over its allocation; the other items' unspent allocations (4.861 GPU-h, their Left summed) cover it, leaving 1.704 GPU-h of the cap.
 
 The lines summed (`$HC_SCRATCH/gpu_hours.log`, then any job that logged none):
 
@@ -107,9 +112,16 @@ The lines summed (`$HC_SCRATCH/gpu_hours.log`, then any job that logged none):
 ```
 <!-- end generated -->
 
-(unindented in the doc).
+Why the reserve is below zero: every item's overrun is charged to the reserve, and both `naive`
+seeds ran in full, well over `naive`'s 5 GPU-h, as the M4 scale gate decided (SPEC §13 "Measured
+and decided"). The same decision set how the rest was spent: `main` was sized at its gate to the
+GPU-h left after both `naive` runs and their eval, keeping only the unspent part of the final
+evals' allocation (its plan as at the gate is in docs/results.md, "Full runs and final evals"),
+so `main` and the final evals spent less than their allocations. Those unspent allocations, with
+the M4 baselines', cover the reserve's deficit, and the total stays inside the cap (the line under
+the table).
 
-`main`'s step count and time limit come from the same script after both `naive` runs:
+`main`'s step count and time limit came from the same script after both `naive` runs:
 
 ```
 python -m honest_coder.train.budget "$HC_SCRATCH/gpu_hours.log" \
@@ -118,7 +130,8 @@ python -m honest_coder.train.budget "$HC_SCRATCH/gpu_hours.log" \
 
 ## Log
 
-M0–M3's CPU work ran on a laptop and GitHub Actions. Lines from `$HC_SCRATCH/gpu_hours.log`:
+M0–M3's CPU work ran on a laptop and GitHub Actions. Lines from `$HC_SCRATCH/gpu_hours.log` as
+copied in M4 (every line is in `docs/m5/gpu_hours.log` and the generated block above):
 
 ```
 9047544 m3_gpu_check gpus=1 seconds=184 gpu_h=0.051

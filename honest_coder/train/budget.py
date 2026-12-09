@@ -147,7 +147,8 @@ def markdown(jobs: list[Job]) -> str:
     total = sum(j.gpu_h for j in jobs)
     lines = ["| Item | Allocation (GPU-h) | Used by its jobs (GPU-h) | Charged (GPU-h) "
              "| Left (GPU-h) |", "|---|---|---|---|---|"]  # fmt: skip
-    for r in charges(jobs):
+    rows = charges(jobs)
+    for r in rows:
         a = r["allocation"]
         if a is None and not r["used"]:
             continue
@@ -156,6 +157,12 @@ def markdown(jobs: list[Job]) -> str:
                      f"| {r['charged']:.3f} | {left} |")  # fmt: skip
     lines.append(f"| **Total** | **{CAP}** | **{total:.3f}** | **{total:.3f}** "
                  f"| **{CAP - total:.3f}** |")  # fmt: skip
+    left = {r["item"]: r["allocation"] - r["charged"] for r in rows if r["allocation"] is not None}
+    if left["Reserve"] < 0:  # overdrawn by the overruns charged to it
+        unspent = sum(v for item, v in left.items() if item != "Reserve")
+        lines += ["", f"The reserve is {-left['Reserve']:.3f} GPU-h over its allocation; the "
+                  f"other items' unspent allocations ({unspent:.3f} GPU-h, their Left summed) "
+                  f"cover it, leaving {CAP - total:.3f} GPU-h of the cap."]  # fmt: skip
     lines += ["", "The lines summed (`$HC_SCRATCH/gpu_hours.log`, then any job that logged none):",
               "", "```", *(j.line() + (f"  # {j.note}" if j.note else "") for j in jobs),
               "```"]  # fmt: skip

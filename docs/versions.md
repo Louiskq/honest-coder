@@ -721,8 +721,9 @@ sbatch --account="$SLURM_ACCOUNT" --time=00:45:00 slurm/eval.sbatch salient "$HC
 ```
 
 Every run and eval records its commit (M5): `honest_coder/provenance.py` reads git, or the
-`.commit` file at the root of the cluster copy (a git archive), and refuses to start with
-neither; GRPO writes it with the run's settings in each start-up row of `steps.jsonl` and in
+`.commit` file at the root of the cluster copy (a git archive, which fills the file in: it is
+tracked as git's `$Format:%H$` placeholder with the `export-subst` attribute, so it is never written
+by hand), and refuses to start with neither; GRPO writes it with the run's settings in each start-up row of `steps.jsonl` and in
 `summary.json`, an eval in `summary.json` (`meta.git_sha`), a merged model in its
 `honest_coder_grpo.json`.
 
