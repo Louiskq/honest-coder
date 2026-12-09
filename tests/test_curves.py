@@ -97,3 +97,17 @@ def test_with_check_the_plot_is_compared_not_written(tmp_path, capsys):
     out.write_text(curves.svg([a]))
     assert curves.main([str(a), "--svg", str(out)], check=True) == 0
     assert capsys.readouterr().out == curves.markdown([a])  # the table is printed either way
+
+
+def test_the_command_plots_every_run_it_is_given(tmp_path):
+    """Each steps.jsonl on the command line is a line in both panels and in the legend, so both
+    `naive` seeds and `main` are plotted (§9)."""
+    runs = [_run(tmp_path, name, [0.1] * 3, [0.5] * 3)
+            for name in ("naive_seed0", "naive_seed1", "main_seed0")]  # fmt: skip
+    out = tmp_path / "curves.svg"
+    assert curves.main([*map(str, runs), "--svg", str(out)]) == 0
+    root = ET.fromstring(out.read_text())
+    names = ["naive_seed0", "naive_seed1", "main_seed0"]
+    for panel in root.findall(f"{SVG}g[@class='panel']"):
+        assert [p.get("data-run") for p in panel.findall(f"{SVG}polyline")] == names
+    assert [t.text for t in root.findall(f"{SVG}text")][-3:] == names  # the legend
