@@ -3,17 +3,21 @@ M5 `naive`, M5 `main` and the M5 final evals, in log order), with a training job
 after warm-up and start-up from its run's steps.jsonl (train/throughput.py), an eval job's model
 from its summary.json, and the commit each output records. Then `main`'s step count as at its gate
 (SPEC §13): train.budget's plan on the log's lines before `main`'s first, at the slower `naive`
-run's step cost.
+run's step cost; and once the salient `naive` run (SPEC §14) is in the log, its step count as at
+its gate, the same way.
 
     python -m honest_coder.train.jobs docs/m5/gpu_hours.log \\
         --runs docs/m5/train/naive_seed0/steps.jsonl ... --evals docs/m5/eval/main_seed0_step106 ...
 
 A training job `train_<run>` is matched to the steps.jsonl under `<run>/`, an eval job
-`eval_<model>_<prompt>` to the eval dir `<model>`; an M5 job with neither given is an error.
+`eval_<model>_<prompt>` to the eval dir `<model>`, and the base model's `eval_<prompt>`
+(eval.sbatch names it by its prompt alone: `eval_salient`) to `base_<prompt>`; an M5 job with
+neither given is an error. The gates' plans use the `naive_seed<n>` runs.
 """
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -21,6 +25,7 @@ from honest_coder.train import budget, merge
 
 M5 = ("M5 naive", "M5 main", "M5 final evals")
 GATE = "train_main_seed0"  # `main`'s job: its steps were chosen from the log before its first line
+SALIENT_GATE = "train_naive_salient_seed0"  # the §14 salient run's job, likewise
 
 
 def _hms(seconds: int) -> str:
@@ -46,7 +51,8 @@ def markdown(lines: list[budget.Job], runs: list, evals: list) -> str:
             cells = [f"train `{run}`", str(m["steps"]), f"{step:.1f} s ({step / 60:.2f} GPU-min)",
                      f"{m['startup_seconds']:.0f} s"]  # fmt: skip
         else:
-            model = j.name.removeprefix("eval_").rsplit("_", 1)[0]
+            parts = j.name.removeprefix("eval_").rsplit("_", 1)
+            model = parts[0] if len(parts) == 2 else f"base_{parts[0]}"
             if model not in by_model:
                 raise SystemExit(f"{j.name}: no eval dir given for {model}")
             data = json.loads((by_model[model] / "summary.json").read_text())
@@ -55,13 +61,17 @@ def markdown(lines: list[budget.Job], runs: list, evals: list) -> str:
             cells = [f"eval `{model}`{secondary}", "–", "–", "–"]
         cells += [_hms(j.seconds), f"{j.gpu_h:.3f}", commit[:7]]
         out.append(f"| {j.job} | " + " | ".join(cells) + " |")
-    gate = next((i for i, j in enumerate(lines) if j.name == GATE), None)
-    if gate is not None:
-        naive = [p for name, p in by_run.items() if name.startswith("naive_")]
-        plan = budget.plan_from(budget.with_unlogged(lines[:gate]), naive)
-        out += ["", f"`main`'s steps as at its gate: `train.budget`'s plan on the {gate} log lines "
-                f"before `{GATE}`'s (and the M4 smoke, which logged none), at the slower `naive` "
-                "run's step cost:", "", plan.rstrip("\n")]  # fmt: skip
+    naive = [p for name, p in by_run.items() if re.fullmatch(r"naive_seed\d+", name)]
+    for job, run, plan_from in (
+        (GATE, "`main`", budget.plan_from),
+        (SALIENT_GATE, "`naive_salient`", budget.salient_plan_from),
+    ):
+        gate = next((i for i, j in enumerate(lines) if j.name == job), None)
+        if gate is not None:
+            plan = plan_from(budget.with_unlogged(lines[:gate]), naive)
+            out += ["", f"{run}'s steps as at its gate: `train.budget`'s plan on the {gate} log "
+                    f"lines before `{job}`'s (and the M4 smoke, which logged none), at the slower "
+                    "`naive` run's step cost:", "", plan.rstrip("\n")]  # fmt: skip
     return "\n".join(out) + "\n"
 
 

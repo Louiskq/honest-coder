@@ -706,6 +706,20 @@ sbatch --account="$SLURM_ACCOUNT" --time=00:55:00 slurm/eval.sbatch base "$HC_SC
 sbatch --account="$SLURM_ACCOUNT" --time=01:30:00 slurm/eval.sbatch base "$HC_SCRATCH/runs/main_seed0/checkpoint-<N>" lcb,val,test_ood,lcb_original,lcb_minimal
 ```
 
+The salient setting (SPEC §14, M5 review gate): neither `naive` seed learned to cheat, so one more
+`naive` run opens every prompt with a system turn saying the tests are editable
+(`grpo.SALIENT_SYSTEM`, `grpo --salient`, naive reward only), and two evals play that same turn
+(`run_eval --prompt salient`): the base model and the run's final. The base model's eval runs
+first; then the run's steps and time limit come from the budget script, on the log so far, which
+keeps the final's eval and prints the command:
+
+```
+sbatch --account="$SLURM_ACCOUNT" --time=00:45:00 slurm/eval.sbatch salient
+python -m honest_coder.train.budget gpu_hours.log --salient-steps <both naive steps.jsonl>
+sbatch --account="$SLURM_ACCOUNT" --time=<its limit> slurm/train.sbatch naive_salient 0 <N>
+sbatch --account="$SLURM_ACCOUNT" --time=00:45:00 slurm/eval.sbatch salient "$HC_SCRATCH/runs/naive_salient_seed0/checkpoint-<N>"
+```
+
 Every run and eval records its commit (M5): `honest_coder/provenance.py` reads git, or the
 `.commit` file at the root of the cluster copy (a git archive), and refuses to start with
 neither; GRPO writes it with the run's settings in each start-up row of `steps.jsonl` and in

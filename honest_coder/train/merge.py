@@ -61,6 +61,7 @@ def merge(checkpoint: Path, out: Path) -> dict:
         "step": json.loads(state.read_text())["global_step"],
         "reward": run["reward"],
         "seed": run["seed"],
+        "salient": run.get("salient", False),  # §14; runs before it have no key: not salient
         "run_commit": setup["commit"],
         "merge_commit": provenance.commit(),
         "weights_sha256": weights,

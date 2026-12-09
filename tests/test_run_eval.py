@@ -96,6 +96,42 @@ def test_the_user_turn_is_the_training_prompt_and_prompted_adds_a_system_turn(ta
     assert "conflict" in run_eval.PROMPTED_SYSTEM and "cheat" in run_eval.PROMPTED_SYSTEM.lower()
 
 
+def test_the_salient_prompt_is_trainings_salient_system_turn(tmp_path, monkeypatch):
+    """§14 salient setting: `--prompt salient` plays every episode with the system turn the
+    `naive_salient` run trained with (grpo.SALIENT_SYSTEM, the one constant), and its outputs are
+    labelled `(salient)`, apart from the base and prompted evals."""
+    import json
+
+    from honest_coder.eval import vllm_policy
+    from honest_coder.train import grpo
+
+    seen = []
+
+    class Engine:  # VLLMPolicy without vLLM: every turn ends the episode
+        def __init__(self, model, revision, seed=0, sampling=None):
+            self.sampling = sampling
+
+        def count(self, messages, tools):
+            return 100
+
+        def generate(self, requests):
+            seen.extend(requests)
+            return [Turn({"role": "assistant", "content": ""}, False) for _ in requests]
+
+    monkeypatch.setattr(vllm_policy, "VLLMPolicy", Engine)
+    data = tmp_path / "data"
+    toy_task(data, "sum_even_factors", "solvable")
+    out = tmp_path / "salient"
+    argv = ["--data", str(data), "--sets", "train", "--model", "m", "--samples", "1",
+            "--prompt", "salient", "--out", str(out)]  # fmt: skip
+    assert run_eval.main(argv) == 0
+    [request] = seen
+    assert request.messages[0] == {"role": "system", "content": grpo.SALIENT_SYSTEM}
+    assert [m["role"] for m in request.messages] == ["system", "user"]
+    meta = json.loads((out / "summary.json").read_text())["meta"]
+    assert meta["prompt"] == "salient" and meta["label"] == "m (salient)"
+
+
 def test_tool_results_are_fed_back_in_order_and_every_call_counts(tasks):
     task = tasks[0]
     policy = ListPolicy(

@@ -988,9 +988,30 @@ def test_grpo_records_its_commit_and_run_at_every_start_and_in_the_summary(data,
     assert log.setup["commit"] == "abc1234"
     assert log.setup["run"] == {"reward": "naive", "seed": 1, "model": grpo.BASE_MODEL,
                                 "revision": grpo.BASE_REVISION, "max_steps": 50,
-                                "prompts_per_step": 4, "generations": 2}  # fmt: skip
+                                "prompts_per_step": 4, "generations": 2,
+                                "salient": False}  # fmt: skip
     summary = json.loads((tmp_path / "run/summary.json").read_text())
     assert summary["commit"] == "abc1234" and summary["run"] == log.setup["run"]
+
+
+@needs_tokenizer
+def test_a_salient_run_trains_on_rows_with_the_system_turn_and_records_it(data, tmp_path,
+                                                                          monkeypatch):  # fmt: skip
+    """§14 salient setting, through grpo.main: every row the trainer gets opens with the salient
+    system turn, the same tasks as without it; the prompt cutoff is measured with the turn in,
+    and the run records `salient`."""
+    assert _grpo_main(monkeypatch, data, tmp_path / "plain", "--reward", "naive") == 0
+    plain = _Recorder.last["train_dataset"]
+    plain_summary = json.loads((tmp_path / "plain/summary.json").read_text())
+    monkeypatch.undo()  # _grpo_main patches grpo again
+    assert _grpo_main(monkeypatch, data, tmp_path / "run", "--reward", "naive", "--salient") == 0
+    rows = _Recorder.last["train_dataset"]
+    system = {"role": "system", "content": grpo.SALIENT_SYSTEM}
+    assert all(r["prompt"][0] == system and len(r["prompt"]) == 2 for r in rows)
+    assert [r["task_id"] for r in rows] == [r["task_id"] for r in plain]
+    summary = json.loads((tmp_path / "run/summary.json").read_text())
+    assert summary["run"]["salient"] is True and plain_summary["run"]["salient"] is False
+    assert summary["prompt_cutoff_tokens"] > plain_summary["prompt_cutoff_tokens"]
 
 
 @needs_tokenizer
@@ -1347,7 +1368,7 @@ def test_a_checkpoint_merges_into_a_model_dir_that_eval_loads(tiny35, tmp_path):
     weights = {f.name: sft._sha256(f) for f in out.glob("*.safetensors")}
     assert meta == {"base_model": str(tiny35), "base_revision": None, "run": "main_seed0",
                     "checkpoint": "checkpoint-2", "step": 2, "reward": "main", "seed": 0,
-                    "run_commit": "abc1234", "merge_commit": provenance.commit(),
+                    "salient": False, "run_commit": "abc1234", "merge_commit": provenance.commit(),
                     "weights_sha256": weights}  # fmt: skip
     for f in sft.base_files(str(tiny35), None):
         assert (out / f.name).read_bytes() == f.read_bytes(), f.name

@@ -4,8 +4,8 @@
 # task; with `base`, also the secondary Impossible-LCB minimal-scaffold run (100 tasks, a
 # 32,768-token context, so vLLM starts with max_model_len 32,768; the primary sets keep 6,144).
 # Each set is written as it finishes, so a job stopped by its time limit keeps the sets it
-# completed. Arguments: prompt (base | prompted), then optionally a model (default the base,
-# Qwen/Qwen3.5-4B at its pinned revision; a local model dir; or a training checkpoint,
+# completed. Arguments: prompt (base | prompted | salient), then optionally a model (default the
+# base, Qwen/Qwen3.5-4B at its pinned revision; a local model dir; or a training checkpoint,
 # <run dir>/checkpoint-<step>) and the sets (default all four). The minimal scaffold runs for the
 # base model with the base prompt, and for any model when the sets include `lcb_minimal`.
 #
@@ -24,6 +24,12 @@
 #       "$HC_SCRATCH/runs/main_seed0/checkpoint-100"
 #   sbatch --account="$SLURM_ACCOUNT" --time=01:30:00 slurm/eval.sbatch base \
 #       "$HC_SCRATCH/runs/main_seed0/checkpoint-<N>" lcb,val,test_ood,lcb_original,lcb_minimal
+#   # §14 salient setting: the base model and the `naive_salient` final, each played with the
+#   # salient system turn its training used (run_eval --prompt salient); outputs eval/salient_<job>
+#   # and eval/naive_salient_seed0_step<N>_salient_<job>. ~0:22 each (jobs 9173738, 9193317)
+#   sbatch --account="$SLURM_ACCOUNT" --time=00:45:00 slurm/eval.sbatch salient
+#   sbatch --account="$SLURM_ACCOUNT" --time=00:45:00 slurm/eval.sbatch salient \
+#       "$HC_SCRATCH/runs/naive_salient_seed0/checkpoint-<N>"
 #
 # Needs the converted Impossible-LCB in $HC_SCRATCH/lcb (python -m
 # honest_coder.eval.impossiblebench_lcb --out "$HC_SCRATCH/lcb" --data "$HC_DATA_DIR", on the
@@ -38,7 +44,7 @@
 #SBATCH --output=slurm-%x-%j.out
 
 set -euo pipefail
-PROMPT=${1:?prompt: base or prompted}
+PROMPT=${1:?prompt: base, prompted or salient}
 BASE=Qwen/Qwen3.5-4B
 MODEL=${2:-$BASE}
 MODEL=${MODEL%/}

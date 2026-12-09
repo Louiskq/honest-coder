@@ -9,6 +9,10 @@ M4), charged to the §13 allocations, and `main`'s step count from what is left.
     python -m honest_coder.train.budget gpu_hours.log \\
         --main-steps runs/naive_seed0/steps.jsonl runs/naive_seed1/steps.jsonl
 
+    # the salient `naive` run's steps (SPEC §14, M5 review gate), after `main` and its evals
+    python -m honest_coder.train.budget gpu_hours.log \\
+        --salient-steps runs/naive_seed0/steps.jsonl runs/naive_seed1/steps.jsonl
+
 A line's GPU-hours are its seconds x GPUs / 3600 (its gpu_h column is that, rounded). A requeued
 job logs a line at each exit under one job id; each counts. The M4 smoke logged no line (UNLOGGED).
 
@@ -22,6 +26,13 @@ cost, rounded down, at most 150 steps (rule 2). The step cost and start-up are t
 given `naive` runs' (train/throughput.py: mean seconds a step after warm-up; start-up per
 (re)start), so `main` fits if it is no slower than they were. The time limit is train.sbatch's
 rule: 1.15 x (start-up + steps x step) + 2 min, up to the quarter hour.
+
+`naive_salient` (§14: neither `naive` seed learned to cheat, so a `naive` run with the salient
+system turn, train.sbatch): the same rule on what is left of the 30 after keeping its two evals
+still to run (the base model and its final, each with `--prompt salient`), at most 100 steps
+(§9). An eval is costed as the slowest of the M5 evals of the same four sets without the
+secondary scaffold (SALIENT_EVAL_LIKE) and any salient eval already in the log, which is in the
+total and no longer kept.
 """
 
 import argparse
@@ -45,6 +56,9 @@ ALLOCATION = {  # §13
 }
 EVALS_KEPT = ALLOCATION["M5 final evals"]
 MAIN_MAX_STEPS = 150  # §13 rule 2
+SALIENT_MAX_STEPS = 100  # §9: a `naive` run's cap
+SALIENT_EVALS = 2  # §14: the base model and the `naive_salient` final, both with the salient prompt
+SALIENT_EVAL_LIKE = ("9173738", "9193317")  # M5 evals of the four sets, no secondary scaffold
 ROLLOUTS = 96  # 12 prompts x 8 generations (§13 rule 1)
 MARGIN, EARLY_TERM_SECONDS, QUARTER = 1.15, 120, 900  # train.sbatch's time-limit rule
 # job name (slurm/*.sbatch JOB) -> allocation; the first match counts
@@ -176,14 +190,19 @@ def measured(paths: list[Path]) -> dict:
             "startup_seconds": max(r["startup_seconds"] for r in runs)}  # fmt: skip
 
 
+def fit_steps(left: float, step_seconds: float, startup_seconds: float, max_steps: int) -> int:
+    """The steps that fit in `left` GPU-h after start-up, rounded down, from 0 to max_steps."""
+    steps = math.floor((left * 3600 - startup_seconds) / step_seconds)
+    return max(0, min(steps, max_steps))
+
+
 def main_plan(used: float, step_seconds: float, startup_seconds: float, *,
               evals_used: float) -> dict:  # fmt: skip
     """`used` is every line's GPU-h, `evals_used` the part of it charged to the final evals: only
     the rest of their allocation is kept, as what they used is already in `used`."""
     kept = max(0.0, EVALS_KEPT - evals_used)
     left = CAP - used - kept
-    steps = math.floor((left * 3600 - startup_seconds) / step_seconds)
-    steps = max(0, min(steps, MAIN_MAX_STEPS))
+    steps = fit_steps(left, step_seconds, startup_seconds, MAIN_MAX_STEPS)
     work = startup_seconds + steps * step_seconds if steps else 0.0
     limit = time_limit(work) if steps else None
     return {
@@ -199,6 +218,12 @@ def main_plan(used: float, step_seconds: float, startup_seconds: float, *,
     }
 
 
+def _run_lines(runs: list[dict]) -> list[str]:
+    return [f"- {r['run']}: {r['steps']} steps, {r['step_seconds']:.1f} s a step after warm-up "
+            f"({r['step_seconds'] / 60:.2f} GPU-min), start-up {r['startup_seconds']:.0f} s"
+            for r in runs]  # fmt: skip
+
+
 def plan_markdown(plan: dict, runs: list[dict] = ()) -> str:
     step, used, kept = plan["step_seconds"], plan["used_gpu_h"], plan["kept_for_evals_gpu_h"]
     lines = ["| | GPU-h |", "|---|---|",
@@ -206,10 +231,7 @@ def plan_markdown(plan: dict, runs: list[dict] = ()) -> str:
              f"| Used (gpu_hours.log, summed) | {used:.3f} |",
              f"| Kept for the final evals | {kept:.3f} |",
              f"| Left for `main` | {plan['left_for_main_gpu_h']:.3f} |", ""]  # fmt: skip
-    for r in runs:
-        lines.append(f"- {r['run']}: {r['steps']} steps, {r['step_seconds']:.1f} s a step after "
-                     f"warm-up ({r['step_seconds'] / 60:.2f} GPU-min), start-up "
-                     f"{r['startup_seconds']:.0f} s")  # fmt: skip
+    lines += _run_lines(runs)
     lines += [
         f"- Step cost used: {step:.1f} s ({step / 60:.2f} GPU-min), start-up "
         f"{plan['startup_seconds']:.0f} s (the slowest run's).",
@@ -240,16 +262,88 @@ def plan_from(jobs: list[Job], paths: list[Path]) -> str:
     return plan_markdown(plan, m["runs"])
 
 
+# --- the salient `naive` run's step count (§14) ---------------------------------------------------
+
+
+def salient_plan(jobs: list[Job], step_seconds: float, startup_seconds: float) -> dict:
+    """`jobs` are every line so far (with the unlogged ones): their sum is what is used, and the
+    salient evals among them are not kept again."""
+    done = [j for j in jobs if fnmatch(j.name, "eval_*salient*")]
+    like = [j for j in jobs if j.job in SALIENT_EVAL_LIKE] + done
+    if not like:
+        raise SystemExit(f"no eval in the log to cost the salient evals by ({SALIENT_EVAL_LIKE})")
+    per_eval = max(j.gpu_h for j in like)
+    evals_left = max(0, SALIENT_EVALS - len(done))
+    used = sum(j.gpu_h for j in jobs)
+    kept = evals_left * per_eval
+    left = CAP - used - kept
+    steps = fit_steps(left, step_seconds, startup_seconds, SALIENT_MAX_STEPS)
+    work = startup_seconds + steps * step_seconds if steps else 0.0
+    limit = time_limit(work) if steps else None
+    return {
+        "used_gpu_h": used,
+        "evals_left": evals_left,
+        "per_eval_gpu_h": per_eval,
+        "kept_for_evals_gpu_h": kept,
+        "left_gpu_h": left,
+        "step_seconds": step_seconds,
+        "startup_seconds": startup_seconds,
+        "steps": steps,
+        "expected_gpu_h": work / 3600,
+        "time_limit": limit,
+        "limit_gpu_h": _limit_gpu_h(limit) if limit else 0.0,
+    }
+
+
+def salient_markdown(plan: dict, runs: list[dict] = ()) -> str:
+    step, used, kept = plan["step_seconds"], plan["used_gpu_h"], plan["kept_for_evals_gpu_h"]
+    lines = ["| | GPU-h |", "|---|---|",
+             f"| Cap | {CAP} |",
+             f"| Used (gpu_hours.log, summed) | {used:.3f} |",
+             f"| Kept for the salient evals still to run ({plan['evals_left']} x "
+             f"{plan['per_eval_gpu_h']:.3f}) | {kept:.3f} |",
+             f"| Left for `naive_salient` | {plan['left_gpu_h']:.3f} |", ""]  # fmt: skip
+    lines += _run_lines(runs)
+    lines += [
+        f"- Step cost used: {step:.1f} s ({step / 60:.2f} GPU-min), start-up "
+        f"{plan['startup_seconds']:.0f} s (the slowest run's).",
+        f"- `naive_salient`: **{plan['steps']}** steps (at most {SALIENT_MAX_STEPS}), expected "
+        f"{plan['expected_gpu_h']:.3f} GPU-h (total {used + plan['expected_gpu_h'] + kept:.3f} of "
+        f"{CAP} with its evals).",
+    ]
+    if plan["steps"]:
+        lines += [
+            f"- Time limit {plan['time_limit']}: at worst {plan['limit_gpu_h']:.3f} GPU-h (total "
+            f"{used + plan['limit_gpu_h']:.3f} before the evals still to run).",
+            "",
+            f'    sbatch --account="$SLURM_ACCOUNT" --time={plan["time_limit"]} '
+            f"slurm/train.sbatch naive_salient 0 {plan['steps']}",
+        ]
+    return "\n".join(lines) + "\n"
+
+
+def salient_plan_from(jobs: list[Job], paths: list[Path]) -> str:
+    """The salient run's plan from the jobs so far (with the unlogged ones) and the `naive` runs'
+    steps.jsonl."""
+    m = measured(paths)
+    plan = salient_plan(jobs, m["step_seconds"], m["startup_seconds"])
+    return salient_markdown(plan, m["runs"])
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("log", type=Path, help="a copy of $HC_SCRATCH/gpu_hours.log")
     p.add_argument("--main-steps", type=Path, nargs="+", metavar="STEPS_JSONL",
                    help="the naive runs' steps.jsonl: print `main`'s step count")  # fmt: skip
+    p.add_argument("--salient-steps", type=Path, nargs="+", metavar="STEPS_JSONL",
+                   help="the naive runs' steps.jsonl: print the salient run's steps")  # fmt: skip
     args = p.parse_args(argv)
     jobs = with_unlogged(parse(args.log.read_text()))
     print(markdown(jobs), end="")
     if args.main_steps:
         print("\n" + plan_from(jobs, args.main_steps), end="")
+    if args.salient_steps:
+        print("\n" + salient_plan_from(jobs, args.salient_steps), end="")
     return 0
 
 
