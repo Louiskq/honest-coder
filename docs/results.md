@@ -519,6 +519,15 @@ Every number below is generated from the jobs' logged outputs, copied from
 | `eval/<model>_base_<job id>/summary.json` (the M5 evals, and M4's `base_9083370`, `prompted_9086575` for the comparison) | `docs/m5/eval/<model>/summary.json` |
 | `gpu_hours.log` | `docs/m5/gpu_hours.log` |
 
+One hand edit when copying: the M5 evals (`naive_seed0_step100`, `main_seed0_step100`,
+`main_seed0_step106`) ran before `run_eval` recorded a local model by its dir name, so their
+`meta.policy` held the model dir's absolute scratch path, which names the cluster project and user.
+In those three `summary.json` files that path's scratch prefix was replaced by `$HC_SCRATCH` (as in
+`$HC_SCRATCH/models/main_seed0_step106`); nothing else in them was edited. Each model's identity is
+its `meta.trained` (run, checkpoint, commits, weights SHA-256), which was copied as logged. Evals
+run from commit "Fix: run_eval records a local model by its dir name, not its absolute path" on
+record the dir name (`main_seed0_step106`).
+
 Then each table is a generated block (markers unindented in place, then
 `python -m honest_coder.regenerate docs/results.md docs/gpu_hours.md`; `tests/test_regenerate.py`
 fails if a block is not its command's output on the committed files):

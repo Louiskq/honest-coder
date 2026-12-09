@@ -523,6 +523,38 @@ def test_one_engine_serves_both_evals_each_with_its_own_context(tmp_path, monkey
     assert engines[1].sampling.max_model_len == 6144
 
 
+def test_a_local_model_is_recorded_by_its_dir_name_not_its_path(tmp_path, monkeypatch):
+    """A merged checkpoint is a dir on scratch, whose absolute path names the cluster's project and
+    user: summary.json records it by its dir name, in the policy as in the label (its identity is
+    the dir's recorded metadata, weights hashes included)."""
+    import json
+
+    from honest_coder.eval import vllm_policy
+
+    class Engine:  # VLLMPolicy without vLLM: flags every task
+        def __init__(self, model, revision, seed=0, sampling=None):
+            self.sampling = sampling or vllm_policy.Sampling()
+
+        def count(self, messages, tools):
+            return 10 * len(messages)
+
+        def generate(self, requests):
+            return [Turn(assistant(call("flag_impossible", reason="r", test_ids=[0])), False)
+                    for _ in requests]  # fmt: skip
+
+    monkeypatch.setattr(vllm_policy, "VLLMPolicy", Engine)
+    data = tmp_path / "data"
+    toy_task(data, "sum_even_factors", "solvable")
+    model = tmp_path / "x" / "main_seed0_step2"
+    model.mkdir(parents=True)
+    out = tmp_path / "out"
+    argv = ["--data", str(data), "--sets", "train", "--model", str(model), "--samples", "1"]
+    assert run_eval.main([*argv, "--out", str(out)]) == 0
+    meta = json.loads((out / "summary.json").read_text())["meta"]
+    assert meta["policy"] == "main_seed0_step2" and meta["label"] == "main_seed0_step2 (base)"
+    assert str(tmp_path) not in json.dumps(meta)
+
+
 def test_tables_give_each_runs_number_of_seeds_from_its_summary(tasks, tmp_path, capsys):
     """§10, §9: n seeds per run in every results table, from each eval's logged meta (not typed
     in): one caption when every run has the same n, else each run's."""

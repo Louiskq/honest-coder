@@ -308,7 +308,7 @@ def main(argv=None) -> int:
         policy_name = Path(args.model).name
     meta = {
         "label": f"{policy_name} ({args.prompt})",
-        "policy": args.scripted or args.model,
+        "policy": policy_name,
         "revision": args.revision,
         "sft": model_meta(args.model) if args.model else None,  # a local SFT dir's identity
         "trained": merge.trained_meta(args.model) if args.model else None,  # a merged checkpoint
