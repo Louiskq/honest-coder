@@ -1,0 +1,2 @@
+# `git archive` writes the archived commit into .commit (honest_coder/provenance.py)
+.commit export-subst

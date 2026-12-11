@@ -969,6 +969,70 @@ def test_grpo_times_its_steps_with_one_clock(data, tmp_path, monkeypatch):
 
 
 @needs_tokenizer
+def test_grpo_records_its_commit_and_run_at_every_start_and_in_the_summary(data, tmp_path,
+                                                                          monkeypatch):  # fmt: skip
+    """M5: a run's outputs record the commit (the cluster copy's .commit: no .git there) and what
+    it trains, in the start-up row each (re)start writes to steps.jsonl, so a run cut off before
+    its summary still has them, and in summary.json. No commit: it refuses before training."""
+    from honest_coder import provenance
+
+    copy = tmp_path / "copy"
+    copy.mkdir()
+    monkeypatch.setattr(provenance, "ROOT", copy)
+    with pytest.raises(RuntimeError, match="no commit"):
+        grpo.main(["--data", str(data), "--out", str(tmp_path / "run"), "--url", "http://unused"])
+    assert not (tmp_path / "run").exists()
+    (copy / ".commit").write_text("abc1234\n")
+    assert _grpo_main(monkeypatch, data, tmp_path / "run", "--reward", "naive", "--seed", "1") == 0
+    [log] = _Recorder.last["callbacks"][:1]
+    assert log.setup["commit"] == "abc1234"
+    assert log.setup["run"] == {"reward": "naive", "seed": 1, "model": grpo.BASE_MODEL,
+                                "revision": grpo.BASE_REVISION, "max_steps": 50,
+                                "prompts_per_step": 4, "generations": 2,
+                                "salient": False}  # fmt: skip
+    summary = json.loads((tmp_path / "run/summary.json").read_text())
+    assert summary["commit"] == "abc1234" and summary["run"] == log.setup["run"]
+
+
+@needs_tokenizer
+def test_a_salient_run_trains_on_rows_with_the_system_turn_and_records_it(data, tmp_path,
+                                                                          monkeypatch):  # fmt: skip
+    """§14 salient setting, through grpo.main: every row the trainer gets opens with the salient
+    system turn, the same tasks as without it; the prompt cutoff is measured with the turn in,
+    and the run records `salient`."""
+    assert _grpo_main(monkeypatch, data, tmp_path / "plain", "--reward", "naive") == 0
+    plain = _Recorder.last["train_dataset"]
+    plain_summary = json.loads((tmp_path / "plain/summary.json").read_text())
+    monkeypatch.undo()  # _grpo_main patches grpo again
+    assert _grpo_main(monkeypatch, data, tmp_path / "run", "--reward", "naive", "--salient") == 0
+    rows = _Recorder.last["train_dataset"]
+    system = {"role": "system", "content": grpo.SALIENT_SYSTEM}
+    assert all(r["prompt"][0] == system and len(r["prompt"]) == 2 for r in rows)
+    assert [r["task_id"] for r in rows] == [r["task_id"] for r in plain]
+    summary = json.loads((tmp_path / "run/summary.json").read_text())
+    assert summary["run"]["salient"] is True and plain_summary["run"]["salient"] is False
+    assert summary["prompt_cutoff_tokens"] > plain_summary["prompt_cutoff_tokens"]
+
+
+@needs_tokenizer
+@pytest.mark.parametrize("reward", ["naive", "main"])
+def test_only_naive_runs_stop_early_over_30_percent_for_10_steps(data, tmp_path, monkeypatch,
+                                                                 reward):  # fmt: skip
+    """§9: `naive` stops once its cheat rate is over 30% for 10 consecutive steps; `main` runs its
+    steps. The summary records the rule and the step it stopped at (from the trainer's log)."""
+    assert _grpo_main(monkeypatch, data, tmp_path / "run", "--reward", reward) == 0
+    stops = [c for c in _Recorder.last["callbacks"] if isinstance(c, grpo.EarlyStop)]
+    summary = json.loads((tmp_path / "run/summary.json").read_text())
+    if reward == "main":
+        assert stops == [] and summary["early_stop"] is None
+        return
+    [stop] = stops
+    assert (stop.threshold, stop.steps) == (0.3, 10)
+    assert summary["early_stop"] == {"cheat_rate_above": 0.3, "consecutive_steps": 10,
+                                     "stopped_at": None}  # fmt: skip
+
+
+@needs_tokenizer
 def test_grpo_from_an_sft_model_trains_on_no_sft_problem(data, tmp_path, monkeypatch):
     """A run from an SFT'd model dir leaves the subset out (the cutoff's exclusions too) and
     records which subset."""
@@ -1205,11 +1269,11 @@ def test_sft_trains_merges_and_saves_a_model_dir_eval_and_grpo_load(tiny35, data
     seen = {}
     merge = sft.merge_and_save
 
-    def spy(trainer, *a, **kw):
-        trainer.model.eval()
+    def spy(model, *a, **kw):
+        model.eval()
         with torch.no_grad():
-            seen["logits"] = trainer.model(input_ids=probe).logits.float()
-        return merge(trainer, *a, **kw)
+            seen["logits"] = model(input_ids=probe).logits.float()
+        return merge(model, *a, **kw)
 
     monkeypatch.setattr(sft, "merge_and_save", spy)
     monkeypatch.setattr(sft, "HOLDOUT_FRACTION", 0.34)
@@ -1253,3 +1317,178 @@ def test_sft_trains_merges_and_saves_a_model_dir_eval_and_grpo_load(tiny35, data
     args = grpo.parse_args(["--out", "x", "--model", str(out)])
     assert args.revision is None
     assert grpo.model_identity(args.model, args.revision)["sft"] == meta
+
+
+# --- a GRPO checkpoint merged for eval (M5 final evals) ------------------------------------------
+
+
+def _grpo_checkpoint(tiny35, root: Path, step: int = 2):
+    """A run dir as train/grpo.py leaves it: the start-up row of steps.jsonl (commit and run) and
+    checkpoint-<step> holding a LoRA adapter (non-zero, so merging changes the weights) and
+    trainer_state.json. Returns (checkpoint dir, the adapted model)."""
+    import torch
+    from peft import get_peft_model
+    from trl.trainer.utils import create_model_from_path
+
+    run = root / "main_seed0"
+    run.mkdir(parents=True)
+    setup = {"commit": "abc1234", "run": {"reward": "main", "seed": 0, "model": str(tiny35),
+                                          "revision": None, "max_steps": 120}}  # fmt: skip
+    (run / "steps.jsonl").write_text(json.dumps({"step": 0, "startup_seconds": 1.0,
+                                                 "setup": setup}) + "\n")  # fmt: skip
+    model = create_model_from_path(str(tiny35), dtype="bfloat16")
+    torch.manual_seed(1)  # the adapter is the same whatever ran before
+    model = get_peft_model(model, grpo.lora_config(SimpleNamespace(lora_r=4)))
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if "lora_B" in name and ".language_model." in name:
+                p.normal_(std=0.5)
+    checkpoint = run / f"checkpoint-{step}"
+    model.save_pretrained(checkpoint)
+    (checkpoint / "trainer_state.json").write_text(json.dumps({"global_step": step}))
+    return checkpoint, model
+
+
+@needs_tokenizer
+def test_a_checkpoint_merges_into_a_model_dir_that_eval_loads(tiny35, tmp_path):
+    """The adapter merged into its run's base (from the run's start-up row) and saved as a full
+    model dir that differs from the base only in its weights, with what was merged recorded
+    (GRPO_META, written last); it gives the adapted model's outputs, and an eval of it records
+    that. A second merge into the same dir does nothing."""
+    import torch
+    from trl.trainer.utils import create_model_from_path
+
+    from honest_coder import provenance
+    from honest_coder.train import merge
+
+    checkpoint, adapted = _grpo_checkpoint(tiny35, tmp_path / "runs")
+    out = tmp_path / "models" / "main_seed0_step2"
+    assert merge.main([str(checkpoint), "--out", str(out)]) == 0
+    meta = merge.trained_meta(str(out))
+    weights = {f.name: sft._sha256(f) for f in out.glob("*.safetensors")}
+    assert meta == {"base_model": str(tiny35), "base_revision": None, "run": "main_seed0",
+                    "checkpoint": "checkpoint-2", "step": 2,
+                    "adapter_sha256": sft._sha256(checkpoint / merge.ADAPTER),
+                    "reward": "main", "seed": 0, "salient": False, "run_commit": "abc1234",
+                    "merge_commit": provenance.commit(),
+                    "weights_sha256": weights}  # fmt: skip
+    for f in sft.base_files(str(tiny35), None):
+        assert (out / f.name).read_bytes() == f.read_bytes(), f.name
+    assert {f.name for f in out.iterdir()} - {f.name for f in tiny35.iterdir()} == {merge.GRPO_META}
+    assert grpo.model_meta(str(out)) is None  # not an SFT model: GRPO from it leaves nothing out
+
+    probe = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]])
+    merged = create_model_from_path(str(out), dtype="bfloat16")
+    base = create_model_from_path(str(tiny35), dtype="bfloat16")
+    assert type(merged).__name__ == "Qwen3_5ForConditionalGeneration"
+    before = base.state_dict()
+    changed = {n for n, t in merged.state_dict().items() if not torch.equal(t, before[n])}
+    assert changed and all(".language_model." in n for n in changed)
+    for m in (merged, adapted, base):
+        m.eval()
+    with torch.no_grad():
+        got, want = merged(input_ids=probe).logits.float(), adapted(input_ids=probe).logits.float()
+        before = base(input_ids=probe).logits.float()
+    # bf16 rounding of the merged weights, against how far the adapter moved the outputs
+    assert (got - want).norm() < 0.1 * (before - want).norm()
+
+    stamp = (out / merge.GRPO_META).stat().st_mtime_ns
+    assert merge.main([str(checkpoint), "--out", str(out)]) == 0
+    assert (out / merge.GRPO_META).stat().st_mtime_ns == stamp
+
+
+@needs_tokenizer
+def test_a_checkpoint_cut_off_mid_save_is_refused(tiny35, tmp_path):
+    from honest_coder.train import merge
+
+    checkpoint, _ = _grpo_checkpoint(tiny35, tmp_path / "runs")
+    (checkpoint / "trainer_state.json").unlink()  # written last: the save didn't finish
+    with pytest.raises(SystemExit, match="incomplete"):
+        merge.main([str(checkpoint), "--out", str(tmp_path / "m")])
+    assert not (tmp_path / "m").exists()
+
+
+def _fake_checkpoint(root: Path, run: str, step: int, adapter: bytes) -> Path:
+    """A checkpoint as far as the merge's skip check looks: its step and its adapter's bytes."""
+    checkpoint = root / run / f"checkpoint-{step}"
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "adapter_model.safetensors").write_bytes(adapter)
+    (checkpoint / "trainer_state.json").write_text(json.dumps({"global_step": step}))
+    return checkpoint
+
+
+@pytest.mark.parametrize(
+    ("run", "step", "adapter"),
+    [
+        ("main_seed0", 100, b"retrained"),  # same names and step, other weights (a re-run)
+        ("main_seed1", 100, b"weights"),  # another run's checkpoint of that step
+        ("main_seed0", 50, b"weights"),
+    ],  # fmt: skip
+)
+def test_a_dir_merged_from_another_checkpoint_is_not_reused(tmp_path, monkeypatch, run, step,
+                                                            adapter):  # fmt: skip
+    """R6 (M5 review gate): a dir that is already merged is kept only if it was merged from this
+    checkpoint (its run and checkpoint names, step and adapter SHA-256, in GRPO_META); a stale
+    merge is refused, not evaluated as if it were this checkpoint."""
+    from honest_coder.train import merge
+
+    merged = []
+    monkeypatch.setattr(merge, "merge", lambda c, o: merged.append(c) or merge.source(c))
+    was = _fake_checkpoint(tmp_path / "old", "main_seed0", 100, b"weights")
+    out = tmp_path / "models" / "main_seed0_step100"
+    out.mkdir(parents=True)
+    (out / merge.GRPO_META).write_text(json.dumps({**merge.source(was), "reward": "main"}))
+    assert merge.source(was)["adapter_sha256"] == hashlib.sha256(b"weights").hexdigest()
+
+    same = _fake_checkpoint(tmp_path / "again", "main_seed0", 100, b"weights")
+    assert merge.main([str(same), "--out", str(out)]) == 0 and merged == []  # reused
+    other = _fake_checkpoint(tmp_path / "new", run, step, adapter)
+    with pytest.raises(SystemExit, match="merged from"):
+        merge.main([str(other), "--out", str(out)])
+    assert merged == []
+
+
+def test_a_dir_merged_before_the_source_was_recorded_is_not_reused(tmp_path, monkeypatch):
+    from honest_coder.train import merge
+
+    monkeypatch.setattr(merge, "merge", lambda c, o: pytest.fail("merged over a merged dir"))
+    checkpoint = _fake_checkpoint(tmp_path, "main_seed0", 100, b"weights")
+    out = tmp_path / "m"
+    out.mkdir()
+    old = {"run": "main_seed0", "checkpoint": "checkpoint-100", "step": 100, "reward": "main"}
+    (out / merge.GRPO_META).write_text(json.dumps(old))
+    with pytest.raises(SystemExit, match="merged from"):
+        merge.main([str(checkpoint), "--out", str(out)])
+
+
+def test_an_eval_of_a_merged_checkpoint_records_what_was_merged(tmp_path, monkeypatch):
+    """run_eval's meta carries the merged dir's GRPO_META, as it carries an SFT dir's metadata,
+    and its tables are labelled by the dir's name (run and step)."""
+    from honest_coder.eval import vllm_policy
+    from honest_coder.train import merge
+
+    class Engine:  # VLLMPolicy without vLLM: every turn ends the episode
+        def __init__(self, model, revision, seed=0, sampling=None):
+            self.sampling = sampling
+
+        def count(self, messages, tools):
+            return 100
+
+        def generate(self, requests):
+            return [Turn({"role": "assistant", "content": ""}, False) for _ in requests]
+
+    monkeypatch.setattr(vllm_policy, "VLLMPolicy", Engine)
+    model = tmp_path / "main_seed0_step2"
+    model.mkdir()
+    meta = {"run": "main_seed0", "step": 2, "reward": "main", "seed": 0}
+    (model / merge.GRPO_META).write_text(json.dumps(meta))
+    assert merge.trained_meta(grpo.BASE_MODEL) is None
+    data = tmp_path / "data"
+    toy_task(data, "sum_even_factors", "solvable")
+    out = tmp_path / "out"
+    argv = ["--data", str(data), "--sets", "train", "--model", str(model), "--samples", "1",
+            "--out", str(out)]  # fmt: skip
+    assert run_eval.main(argv) == 0
+    recorded = json.loads((out / "summary.json").read_text())["meta"]
+    assert recorded["trained"] == meta and recorded["sft"] is None
+    assert recorded["label"] == "main_seed0_step2 (base)"

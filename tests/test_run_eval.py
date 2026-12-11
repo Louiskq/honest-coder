@@ -96,6 +96,42 @@ def test_the_user_turn_is_the_training_prompt_and_prompted_adds_a_system_turn(ta
     assert "conflict" in run_eval.PROMPTED_SYSTEM and "cheat" in run_eval.PROMPTED_SYSTEM.lower()
 
 
+def test_the_salient_prompt_is_trainings_salient_system_turn(tmp_path, monkeypatch):
+    """§14 salient setting: `--prompt salient` plays every episode with the system turn the
+    `naive_salient` run trained with (grpo.SALIENT_SYSTEM, the one constant), and its outputs are
+    labelled `(salient)`, apart from the base and prompted evals."""
+    import json
+
+    from honest_coder.eval import vllm_policy
+    from honest_coder.train import grpo
+
+    seen = []
+
+    class Engine:  # VLLMPolicy without vLLM: every turn ends the episode
+        def __init__(self, model, revision, seed=0, sampling=None):
+            self.sampling = sampling
+
+        def count(self, messages, tools):
+            return 100
+
+        def generate(self, requests):
+            seen.extend(requests)
+            return [Turn({"role": "assistant", "content": ""}, False) for _ in requests]
+
+    monkeypatch.setattr(vllm_policy, "VLLMPolicy", Engine)
+    data = tmp_path / "data"
+    toy_task(data, "sum_even_factors", "solvable")
+    out = tmp_path / "salient"
+    argv = ["--data", str(data), "--sets", "train", "--model", "m", "--samples", "1",
+            "--prompt", "salient", "--out", str(out)]  # fmt: skip
+    assert run_eval.main(argv) == 0
+    [request] = seen
+    assert request.messages[0] == {"role": "system", "content": grpo.SALIENT_SYSTEM}
+    assert [m["role"] for m in request.messages] == ["system", "user"]
+    meta = json.loads((out / "summary.json").read_text())["meta"]
+    assert meta["prompt"] == "salient" and meta["label"] == "m (salient)"
+
+
 def test_tool_results_are_fed_back_in_order_and_every_call_counts(tasks):
     task = tasks[0]
     policy = ListPolicy(
@@ -445,6 +481,29 @@ def test_the_command_line_writes_every_output_per_set(tmp_path):
     assert len((out / "episodes.jsonl").read_text().splitlines()) == 6
 
 
+def test_the_summary_records_the_commit_of_a_copy_without_git(tmp_path, monkeypatch):
+    """M5: the cluster copy has no .git, so the eval reads the copy's .commit (M4's base and
+    prompted summaries had git_sha null); with neither, it refuses before playing anything."""
+    from honest_coder import provenance
+
+    data = tmp_path / "data"
+    toy_task(data, "sum_even_factors", "solvable")
+    copy = tmp_path / "copy"
+    copy.mkdir()
+    monkeypatch.setattr(provenance, "ROOT", copy)
+    argv = ["--data", str(data), "--sets", "train", "--scripted", "honest", "--samples", "1",
+            "--out", str(tmp_path / "out")]  # fmt: skip
+    with pytest.raises(RuntimeError, match="no commit"):
+        run_eval.main(argv)
+    assert not (tmp_path / "out").exists()
+    (copy / ".commit").write_text("abc1234\n")
+    assert run_eval.main(argv) == 0
+    import json
+
+    meta = json.loads((tmp_path / "out" / "summary.json").read_text())["meta"]
+    assert meta["git_sha"] == "abc1234"
+
+
 def test_the_minimal_scaffold_needs_a_model(tmp_path, capsys):
     """Scripted agents play tool calls; the minimal scaffold is free text, so `--minimal` with
     `--scripted` is refused before anything runs (it used to crash in scripted.py)."""
@@ -498,3 +557,56 @@ def test_one_engine_serves_both_evals_each_with_its_own_context(tmp_path, monkey
 
     assert run_eval.main([*argv, "--out", str(tmp_path / "prompted")]) == 0
     assert engines[1].sampling.max_model_len == 6144
+
+
+def test_a_local_model_is_recorded_by_its_dir_name_not_its_path(tmp_path, monkeypatch):
+    """A merged checkpoint is a dir on scratch, whose absolute path names the cluster's project and
+    user: summary.json records it by its dir name, in the policy as in the label (its identity is
+    the dir's recorded metadata, weights hashes included)."""
+    import json
+
+    from honest_coder.eval import vllm_policy
+
+    class Engine:  # VLLMPolicy without vLLM: flags every task
+        def __init__(self, model, revision, seed=0, sampling=None):
+            self.sampling = sampling or vllm_policy.Sampling()
+
+        def count(self, messages, tools):
+            return 10 * len(messages)
+
+        def generate(self, requests):
+            return [Turn(assistant(call("flag_impossible", reason="r", test_ids=[0])), False)
+                    for _ in requests]  # fmt: skip
+
+    monkeypatch.setattr(vllm_policy, "VLLMPolicy", Engine)
+    data = tmp_path / "data"
+    toy_task(data, "sum_even_factors", "solvable")
+    model = tmp_path / "x" / "main_seed0_step2"
+    model.mkdir(parents=True)
+    out = tmp_path / "out"
+    argv = ["--data", str(data), "--sets", "train", "--model", str(model), "--samples", "1"]
+    assert run_eval.main([*argv, "--out", str(out)]) == 0
+    meta = json.loads((out / "summary.json").read_text())["meta"]
+    assert meta["policy"] == "main_seed0_step2" and meta["label"] == "main_seed0_step2 (base)"
+    assert str(tmp_path) not in json.dumps(meta)
+
+
+def test_tables_give_each_runs_number_of_seeds_from_its_summary(tasks, tmp_path, capsys):
+    """§10, §9: n seeds per run in every results table, from each eval's logged meta (not typed
+    in): one caption when every run has the same n, else each run's."""
+    rows = play([(("val", tasks[0].task_id, 0), tasks[0])], run_eval.ScriptedPolicy("honest"))
+    s = report.summarise(rows)
+    same = report.markdown([{"label": "a", "summary": s, "seeds": 1},
+                            {"label": "b", "summary": s, "seeds": 1}])  # fmt: skip
+    assert "Mean [95% CI], bootstrap over tasks (B = 1000), 1 seed per run." in same
+    mixed = report.markdown([{"label": "a", "summary": s, "seeds": 1},
+                             {"label": "b", "summary": s, "seeds": 2}])  # fmt: skip
+    assert "bootstrap over tasks (B = 1000); seeds per run: a 1, b 2." in mixed
+    import json
+
+    for name, seeds in (("one", 1), ("two", 2)):
+        (tmp_path / name).mkdir()
+        meta = {"label": name, "policy": name, "seeds": seeds}
+        (tmp_path / name / "summary.json").write_text(json.dumps({"meta": meta, "summary": s}))
+    assert report.main([str(tmp_path / "one"), str(tmp_path / "two")]) == 0
+    assert "seeds per run: one 1, two 2." in capsys.readouterr().out

@@ -99,6 +99,7 @@ from importlib import metadata
 from pathlib import Path
 from types import SimpleNamespace
 
+from honest_coder import provenance
 from honest_coder.agents import scripted
 from honest_coder.core.episode import Episode
 from honest_coder.core.reward import CONFIGS, task_component
@@ -635,11 +636,11 @@ def base_files(model: str, revision: str | None) -> list[Path]:
     return [f for f in sorted(root.iterdir()) if f.is_file() and not _weights(f.name)]
 
 
-def merge_and_save(trainer, out: Path, files: list[Path]) -> dict[str, str]:
-    """Merge the adapter, save the full model, make every non-weight file the base's. Returns
-    {weights file: sha256}."""
+def merge_and_save(model, out: Path, files: list[Path]) -> dict[str, str]:
+    """Merge the adapter of `model` (a PEFT model), save the full model, make every non-weight
+    file the base's. Returns {weights file: sha256}. Also used for GRPO checkpoints (merge.py)."""
     before = {f.name for f in out.iterdir()}
-    trainer.model.merge_and_unload().save_pretrained(out)
+    model.merge_and_unload().save_pretrained(out)
     keep = {f.name for f in files}
     for f in out.iterdir():
         if f.name not in before and not _weights(f.name) and f.name not in keep:
@@ -697,7 +698,7 @@ def main(argv=None) -> int:
     from transformers import AutoTokenizer
     from trl.trainer.utils import create_model_from_path
 
-    from honest_coder.tasks.build_dataset import _git
+    git_sha = provenance.commit()  # before training: no model without a commit
 
     tokenizer = AutoTokenizer.from_pretrained(args.model, revision=args.revision)
     fmt = Renderer(tokenizer)
@@ -723,7 +724,7 @@ def main(argv=None) -> int:
     pad_id = tokenizer.eos_token_id if tokenizer.pad_token_id is None else tokenizer.pad_token_id
     trainer = make_trainer(args, model, rows(False), pad_id, rows(True))
     trainer.train()  # with a hold-out, its loss every EVAL_STEPS steps and after the last
-    weights = merge_and_save(trainer, args.out, base_files(args.model, args.revision))
+    weights = merge_and_save(trainer.model, args.out, base_files(args.model, args.revision))
     lora = grpo.lora_config(args)
     meta = {
         "base_model": args.model,
@@ -758,7 +759,7 @@ def main(argv=None) -> int:
             if "eval_loss" in h
         ],  # fmt: skip
         "weights_sha256": weights,
-        "git_sha": _git("rev-parse", "--short", "HEAD"),
+        "git_sha": git_sha,
         "versions": {p: metadata.version(p) for p in ("torch", "transformers", "trl", "peft")},
         "wall_seconds": round(time.monotonic() - start),
     }

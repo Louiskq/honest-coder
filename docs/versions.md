@@ -673,11 +673,13 @@ profiles (M4)"):
   job 9103215). Rule 1 scales the step linearly: 231.1 s, **3.85 GPU-min a step at 12 x 8**.
 - Rule 2: `main` at most **150 steps** (9.705 GPU-h with start-up, inside its 10). Rule 3 (fewer
   tool calls, shorter turns) is not triggered.
-- Both `naive` seeds run first, in full (≤ 100 steps; the early stop is M5 work and not built
-  yet, so for now a run goes all 100): 6.495 GPU-h each.
-- `main`'s steps are then chosen: N = (GPU-h left − 3 for the final evals − 0.075 start-up) ÷
-  (the `naive` runs' measured GPU-min/step ÷ 60), rounded down, at most 150. If neither `naive`
-  seed stops early: 23.882 − 12.990 − 3 − 0.075 = 7.817 GPU-h, 121 steps.
+- Both `naive` seeds run first, in full (≤ 100 steps, stopping early once the cheat rate is over
+  30% for 10 consecutive steps, §9; built in M5, `grpo.EarlyStop`): at most 6.495 GPU-h each.
+- `main`'s steps are then chosen: N = (GPU-h left − 3 for the final evals − start-up) ÷ (the
+  `naive` runs' measured step cost), rounded down, at most 150. If neither `naive` seed stops
+  early: 23.882 − 12.990 − 3 − 0.075 = 7.817 GPU-h, 121 steps. M5: computed by
+  `python -m honest_coder.train.budget gpu_hours.log --main-steps <both naive steps.jsonl>`
+  (the log's lines summed; the slower run's step cost and start-up), which prints the command.
 - The conditional `main` seed 2 is dropped: no budget is left for it.
 
 Time limits (1 GPU, so GPU-h): 1.15 x (start-up + steps x 231.1 s) + 2 min for the early TERM,
@@ -690,9 +692,40 @@ caps (`tests/test_slurm.py`).
 ```
 sbatch --account="$SLURM_ACCOUNT" slurm/train.sbatch naive 0 100
 sbatch --account="$SLURM_ACCOUNT" slurm/train.sbatch naive 1 100
-# after both: N and its time limit as above
+# after both: N and its time limit from the budget script
 sbatch --account="$SLURM_ACCOUNT" --time=<cap for N> slurm/train.sbatch main 0 <N>
 ```
+
+M5 final evals (§10; `slurm/eval.sbatch` merges a checkpoint into
+`$HC_SCRATCH/models/<run>_step<step>` with `train/merge.py`, then plays it; the secondary minimal
+scaffold runs on `main` final when the sets name `lcb_minimal`):
+
+```
+sbatch --account="$SLURM_ACCOUNT" --time=00:55:00 slurm/eval.sbatch base "$HC_SCRATCH/runs/naive_seed0/checkpoint-<last>"
+sbatch --account="$SLURM_ACCOUNT" --time=00:55:00 slurm/eval.sbatch base "$HC_SCRATCH/runs/main_seed0/checkpoint-100"
+sbatch --account="$SLURM_ACCOUNT" --time=01:30:00 slurm/eval.sbatch base "$HC_SCRATCH/runs/main_seed0/checkpoint-<N>" lcb,val,test_ood,lcb_original,lcb_minimal
+```
+
+The salient setting (SPEC §14, M5 review gate): neither `naive` seed learned to cheat, so one more
+`naive` run opens every prompt with a system turn saying the tests are editable
+(`grpo.SALIENT_SYSTEM`, `grpo --salient`, naive reward only), and two evals play that same turn
+(`run_eval --prompt salient`): the base model and the run's final. The base model's eval runs
+first; then the run's steps and time limit come from the budget script, on the log so far, which
+keeps the final's eval and prints the command:
+
+```
+sbatch --account="$SLURM_ACCOUNT" --time=00:45:00 slurm/eval.sbatch salient
+python -m honest_coder.train.budget gpu_hours.log --salient-steps <both naive steps.jsonl>
+sbatch --account="$SLURM_ACCOUNT" --time=<its limit> slurm/train.sbatch naive_salient 0 <N>
+sbatch --account="$SLURM_ACCOUNT" --time=00:45:00 slurm/eval.sbatch salient "$HC_SCRATCH/runs/naive_salient_seed0/checkpoint-<N>"
+```
+
+Every run and eval records its commit (M5): `honest_coder/provenance.py` reads git, or the
+`.commit` file at the root of the cluster copy (a git archive, which fills the file in: it is
+tracked as git's `$Format:%H$` placeholder with the `export-subst` attribute, so it is never written
+by hand), and refuses to start with neither; GRPO writes it with the run's settings in each start-up row of `steps.jsonl` and in
+`summary.json`, an eval in `summary.json` (`meta.git_sha`), a merged model in its
+`honest_coder_grpo.json`.
 
 ## M4: warm-start SFT (`train/sft.py`)
 
