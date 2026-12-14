@@ -275,15 +275,21 @@ def test_the_salient_command_prints_the_plan_and_the_sbatch_command(tmp_path, ca
     assert "`main`" not in out.split("| Cap |", 1)[1]  # not `main`'s plan
 
 
-def test_salient_on_the_committed_log(capsys):
-    """The plan as at the end of M5's runs: the committed log (28.296 used) and the `naive` runs'
-    step logs."""
+def test_salient_at_its_gate_is_13_on_the_committed_log(tmp_path, capsys):
+    """The gate for `naive_salient` (SPEC §14): the committed log up to the base model's salient
+    eval (28.669 used) and the `naive` runs' step logs give 13 steps, what `naive_salient` ran, with
+    one salient eval (0.373) still to run."""
     m5 = ROOT / "docs" / "m5"
+    lines = (m5 / "gpu_hours.log").read_text().splitlines(keepends=True)
+    log = tmp_path / "gpu_hours.log"
+    log.write_text(
+        "".join(lines[: next(i for i, x in enumerate(lines) if "train_naive_salient" in x)])
+    )
     naive = [str(m5 / "train" / f"naive_seed{s}" / "steps.jsonl") for s in (0, 1)]
-    assert budget.main([str(m5 / "gpu_hours.log"), "--salient-steps", *naive]) == 0
+    assert budget.main([str(log), "--salient-steps", *naive]) == 0
     out = capsys.readouterr().out
-    assert "| Used (gpu_hours.log, summed) | 28.296 |" in out
-    assert "| Kept for the salient evals still to run (2 x 0.373) | 0.747 |" in out
+    assert "| Used (gpu_hours.log, summed) | 28.669 |" in out
+    assert "| Kept for the salient evals still to run (1 x 0.373) | 0.373 |" in out
     assert "`naive_salient`: **13** steps" in out
 
 
@@ -302,3 +308,20 @@ def test_a_reserve_below_zero_is_said_to_be_covered_by_the_unspent_allocations()
             f"allocations ({unspent:.3f} GPU-h, their Left summed) cover it, leaving "
             f"{30 - 21:.3f} GPU-h of the cap.") in md  # fmt: skip
     assert "over its allocation" not in budget.markdown(_lines())  # the reserve is not overdrawn
+
+
+def test_a_total_over_the_cap_is_not_said_to_be_covered():
+    """M5 salient run: the total came to 30.016 and the note read "cover it, leaving -0.016 GPU-h
+    of the cap". When the unspent allocations don't cover the reserve's overdraft, the note says
+    how much they cover and by how much the total is over the cap."""
+    over = budget.parse(
+        "1 train_naive_seed0 gpus=1 seconds=50400 gpu_h=14.0\n"  # 9 over naive's 5
+        "2 train_main_seed0 gpus=1 seconds=36000 gpu_h=10.0\n"  # main's 10, none unspent
+        "3 eval_base gpus=1 seconds=7200 gpu_h=2.0\n"  # M4 baselines' 2
+        "4 eval_main_seed0_step100_base gpus=1 seconds=16200 gpu_h=4.5\n"  # 1.5 over the evals' 3
+    )
+    md = budget.markdown(over)
+    assert "cover it" not in md
+    assert ("The reserve is 2.500 GPU-h over its allocation; the other items' unspent "
+            "allocations (2.000 GPU-h, their Left summed) cover 2.000 of it, so the total is "
+            "0.500 GPU-h over the cap.") in md  # fmt: skip

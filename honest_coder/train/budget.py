@@ -160,9 +160,17 @@ def markdown(jobs: list[Job]) -> str:
     left = {r["item"]: r["allocation"] - r["charged"] for r in rows if r["allocation"] is not None}
     if left["Reserve"] < 0:  # overdrawn by the overruns charged to it
         unspent = sum(v for item, v in left.items() if item != "Reserve")
-        lines += ["", f"The reserve is {-left['Reserve']:.3f} GPU-h over its allocation; the "
-                  f"other items' unspent allocations ({unspent:.3f} GPU-h, their Left summed) "
-                  f"cover it, leaving {CAP - total:.3f} GPU-h of the cap."]  # fmt: skip
+        head = (
+            f"The reserve is {-left['Reserve']:.3f} GPU-h over its allocation; the other "
+            f"items' unspent allocations ({unspent:.3f} GPU-h, their Left summed) "
+        )
+        if CAP - total >= 0:
+            tail = f"cover it, leaving {CAP - total:.3f} GPU-h of the cap."
+        else:  # the overdraft is more than the unspent allocations: the total is over the cap
+            tail = (
+                f"cover {unspent:.3f} of it, so the total is {total - CAP:.3f} GPU-h over the cap."
+            )
+        lines += ["", head + tail]
     lines += ["", "The lines summed (`$HC_SCRATCH/gpu_hours.log`, then any job that logged none):",
               "", "```", *(j.line() + (f"  # {j.note}" if j.note else "") for j in jobs),
               "```"]  # fmt: skip
