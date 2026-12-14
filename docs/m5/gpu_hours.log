@@ -15,3 +15,6 @@
 9179165 train_main_seed0 gpus=1 seconds=25690 gpu_h=7.136
 9193317 eval_main_seed0_step100_base gpus=1 seconds=1232 gpu_h=0.342
 9193318 eval_main_seed0_step106_base gpus=1 seconds=3108 gpu_h=0.863
+9390995 eval_salient gpus=1 seconds=1342 gpu_h=0.373
+9395891 train_naive_salient_seed0 gpus=1 seconds=3444 gpu_h=0.957
+9399021 eval_naive_salient_seed0_step13_salient gpus=1 seconds=1404 gpu_h=0.39

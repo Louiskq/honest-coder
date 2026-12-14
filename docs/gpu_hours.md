@@ -81,12 +81,12 @@ reserve (`honest_coder/train/budget.py`; the M4 smoke, which logged no line, is 
 | M4 baseline evals | 2 | 1.424 | 1.424 | 0.576 |
 | M4 smoke run(s) | 2 | 2.913 | 2.000 | 0.000 |
 | M5 main | 10 | 7.136 | 7.136 | 2.864 |
-| M5 naive | 5 | 13.462 | 5.000 | 0.000 |
-| M5 final evals | 3 | 1.579 | 1.579 | 1.421 |
-| Reserve | 8 | 1.783 | 11.158 | -3.158 |
-| **Total** | **30** | **28.296** | **28.296** | **1.704** |
+| M5 naive | 5 | 14.419 | 5.000 | 0.000 |
+| M5 final evals | 3 | 2.342 | 2.342 | 0.658 |
+| Reserve | 8 | 1.783 | 12.114 | -4.114 |
+| **Total** | **30** | **30.016** | **30.016** | **-0.016** |
 
-The reserve is 3.158 GPU-h over its allocation; the other items' unspent allocations (4.861 GPU-h, their Left summed) cover it, leaving 1.704 GPU-h of the cap.
+The reserve is 4.114 GPU-h over its allocation; the other items' unspent allocations (4.099 GPU-h, their Left summed) cover 4.099 of it, so the total is 0.016 GPU-h over the cap.
 
 The lines summed (`$HC_SCRATCH/gpu_hours.log`, then any job that logged none):
 
@@ -108,6 +108,9 @@ The lines summed (`$HC_SCRATCH/gpu_hours.log`, then any job that logged none):
 9179165 train_main_seed0 gpus=1 seconds=25690 gpu_h=7.136
 9193317 eval_main_seed0_step100_base gpus=1 seconds=1232 gpu_h=0.342
 9193318 eval_main_seed0_step106_base gpus=1 seconds=3108 gpu_h=0.863
+9390995 eval_salient gpus=1 seconds=1342 gpu_h=0.373
+9395891 train_naive_salient_seed0 gpus=1 seconds=3444 gpu_h=0.957
+9399021 eval_naive_salient_seed0_step13_salient gpus=1 seconds=1404 gpu_h=0.39
 9098752 m4_smoke gpus=1 seconds=6329 gpu_h=1.758  # no log line: sacct elapsed 1:45:29
 ```
 <!-- end generated -->
