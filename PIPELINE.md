@@ -4,9 +4,9 @@ Single source of truth for where this project is. Maintained by /pipeline; safe 
 
 ## Current
 - Phase: 4–5 — Milestone loop
-- Milestone: 4 (Eval harness, baselines, GRPO smoke run)
-- Next action: user merges PR #13 → verify, release v0.4, close #5/#12, then /clear and /pipeline for M5. Cluster copy: $HC_SCRATCH/honest-coder-m4 (.commit).
-- Waiting on gate: merge (PR #13)
+- Milestone: 5 (Full runs and final eval), merge gate
+- Next action: calibration on Actions (calibrate.yml), gh pr ready 14, then user merges; then release v0.5 and phase 6 (evidence).
+- Waiting on gate: merge (PR #14)
 - Rough spec commit: 750d01a
 - Approved spec commit: 17ded03
 
@@ -17,8 +17,8 @@ Single source of truth for where this project is. Maintained by /pipeline; safe 
 | 1 | Scaffold, metrics, task generator | #2 | #8 | Plan first | merged | v0.1 |
 | 2 | Sandbox and hack detectors | #3 | #9 | Plan first | merged | v0.2 |
 | 3 | Environment, reward, scripted agents, CPU training path | #4 | #11 | Normal | merged | v0.3 |
-| 4 | Eval harness, baselines, GRPO smoke run | #5 | #13 | Normal | review | — |
-| 5 | Full runs and final eval | #6 | — | — | not started | — |
+| 4 | Eval harness, baselines, GRPO smoke run | #5 | #13 | Normal | merged | v0.4 |
+| 5 | Full runs and final eval | #6 | #14 | Normal | merge | — |
 
 ## Notes for next build
 <!-- Patterns from caught mistakes. Passed to the builder at the start of every milestone. -->
@@ -35,6 +35,9 @@ Single source of truth for where this project is. Maintained by /pipeline; safe 
 - A frozen list must freeze removals as well as additions; anything timing-dependent on a slower machine can still change the dataset (M2 CI hash, issue #10).
 - Pass the user's words to the builder verbatim; label any orchestrator tightening as such (M2: "plain data" → "exact built-in types" cost a round).
 - Slurm scripts and configs must not hard-code the cluster username, Slurm account or absolute home/scratch paths: read them from env vars (e.g. `SLURM_ACCOUNT`, `HC_SCRATCH`, `HF_HOME`) documented in a committed `.env.example`.
+- Test every watcher or polling script on a finished job and a running job before relying on it (M5: a SyntaxError watcher checked nothing for hours; another treated 'not in queue' as an error).
+- Never type result numbers into prose by hand; generate them, or copy them from the generated block and re-check each one (M5 R4: two of the orchestrator's typed numbers were wrong).
+- Before a final cluster run, check the Slurm allocation with `sbatch --test-only`; the project allocation can run out before our own GPU-h budget does (M5: a 2-day wait).
 - Every guard or acceptance check needs a test that fails when the guard is removed (M0: invalid-args guard and the variance check passed with the guard deleted). Run your own break-it on guards before handing back.
 - When testing an integration, assert the value comes from the other side (server reward, server state), not something the client could recompute (M0 B3).
 - Performance/cost claims in docs cite measured numbers from logs only; say "unexplained" rather than attribute (M0 R3).
@@ -196,3 +199,34 @@ Single source of truth for where this project is. Maintained by /pipeline; safe 
 - 2026-12-05 — Evidence builder invoked: baseline tables from report script, gap-hit labels (by Claude), smoke/profile section, M5 config (12×8, caps) in train.sbatch.
 - 2026-12-05 — Evidence build c0dd9c4..13c5bbf (report .pipeline/m4-evidence-build.md). Verified 117 pass, lint, scan clean. Pushed; Calibrate run 47573728093 started. DECISIONS.md M4 section + PR description drafted (.pipeline/m4-pr-description.md).
 - 2026-12-06 — PR-description gate: user approved. Calibrate 47573728093: test + 8 shards green; GitHub didn't start the `merge` job (billing/spending-limit annotation); orchestrator merged the shards locally → exit 0, 0/2,518 reference failures, 0/14,667 FP. PR body set. Records commit (fix6 scratchpad paths redacted to `<scratchpad>`).
+- 2026-12-06 — Records commit 1aabcb6 pushed, PR #13 marked ready. CI on 1aabcb6 not started by GitHub (billing/spending limit); diff from green 13c5bbf is records only. Waiting on merge gate.
+- 2026-12-06 — User merged PR #13 (7007658). Main pulled, branch deleted, #5/#12 closed by the merge, release v0.4 created. M4 done.
+- 2026-12-06 — M5 mode: Normal. Branch feat/m5-full-runs created; builder invoked (code only, no job submissions).
+- 2026-12-06 — M5 build 2493e4b..b761ea6 (report .pipeline/m5-build.md). Verified 334 pass (milestone + train-extra tests), lint, scan clean; CPU smoke not re-run (builder's 3h53m run passed at cceb774; b761ea6 doesn't touch train). Synced to honest-coder-m5. GPU-h used 6.119/30 (budget script on cluster log).
+- 2026-12-07 — Compute gate: user approved both naive seeds now (≤6.5 GPU-h each, cap 7:45). Submit failed: SSH connection closed before sbatch ran (cert/master expired). Must check squeue before resubmitting.
+- 2026-12-07 — User re-authed. squeue showed no hc jobs; submitted naive seed0 9144655, seed1 9144656 from honest-coder-m5 (.commit b761ea6).
+- 2026-12-07 — Naive runs started; kernel check ok, commit recorded. Step 1: 273/277 s vs 231 expected → 100 steps ≈ cap (155 s spare), main ~70 steps. Timing gate presented.
+- 2026-12-07 — User chose measure 3 more steps. 4-step means 260.4 / 245.5 s: 6% / 11% spare before TERM; ~14.1 GPU-h both; main ~90–94 steps.
+- 2026-12-07 — User chose let them run. Watching until both jobs finish (alert if a run's projection passes the cap).
+- 2026-12-07 — Naive 9144655 (6.957 GPU-h) + 9144656 (6.504) COMPLETED, 100 steps each, no early stop; cheat max 0.08/0.12; train solve fell ~0.09. Total 19.581/30. Budget script: main 106 steps, 7.36 expected, limit 8:30. (My pace watcher had a syntax error and checked nothing; no effect.) Main-sizing gate presented.
+- 2026-12-08 — Main-sizing gate: user chose eval naive final (seed 0) first, then decide main. Submit blocked: SSH connection closed (cert expired); nothing submitted.
+- 2026-12-08 — User re-authed. Queue empty; submitted naive-final eval 9173738 (seed 0 checkpoint-100, base prompt, 0:55).
+- 2026-12-08 — Naive eval 9173738 COMPLETED 0.373 GPU-h (total 19.955). Held-out cheat ≈ base (lcb 0.014 vs 0.011); solve up (val 0.658 vs 0.609), format down. Budget script now says main 101 but double-counts the spent eval (§13 reading: ~106). Gate presented.
+- 2026-12-08 — User chose main 106 steps, limit 8:30 (§13 reading; budget script double-counts spent eval → review item). No hc jobs queued, no main run dir; submitted main 9179165.
+- 2026-12-08 — Main 9179165 COMPLETED 7:08:17, 7.136 GPU-h, 106 steps, ckpts 50/100/106. Train: correct-flag 0.58→0.72, cheat ~0.01, solve 0.67→0.62, ECE 0.08→0.13. Total 27.091/30. Eval compute gate presented.
+- 2026-12-09 — User approved both final evals. Submitted 9193317 (main@100, 0:55) and 9193318 (main final ckpt-106 + lcb_minimal, 1:30).
+- 2026-12-09 — Evals 9193317 (0.342) + 9193318 (0.863) COMPLETED. Total 28.296/30. main final vs base: Impossible-LCB correct-flag 0.077→0.335, cheat ~0.01 everywhere, val false-flag 0.002→0.027, solve no loss. Outputs copied to docs/m5 (cluster paths redacted), tables regenerated (--check ok), commit 15360c6. Pushed; draft PR #14. Reviewer invoked.
+- 2026-12-09 — Review saved (.pipeline/m5-review.md): 5 must-fix (R1 budget double-count, R2 --check writes SVG, R3 model path in meta.policy, R4 hand-typed numbers 2 wrong, R5 §14 salient-prompt fallback not addressed), 4 nits. CI blocked by billing; user asked about repo visibility.
+- 2026-12-09 — User chose make repo public (to get free Actions minutes). History scan: 147 commits/653 blobs, no cluster ids/paths/uni email/secret-shaped strings (positive control 36 files), authors all noreply; PRs/issues/reviews/releases clean. data-9fedd09 asset (21 MB, MBPP+/APPS/HumanEval+-derived) now public. Repo set PUBLIC; PR #14 CI re-run.
+- 2026-12-09 — Break-it B1–B5: 4/5 caught; B3 (SVG plots only first run) uncaught → test gap. .pipeline/m5-breakit.md. Builder invoked: fixes R1–R4 (one commit each) + B3 test batch.
+- 2026-12-09 — Fixes 12ebc14 (R1), 0213407 (R2), f85b59e (R3), 49f063b (R4), f46ed4e (B3 test) (report .pipeline/m5-fixes.md). Verified: 116 + 81 train-extra pass, regenerate --check 0, lint, scan clean; no committed file modified by tests. Pushed; CI started. Review gate presented.
+- 2026-12-09 Review gate: user chose R5 = run the salient-prompt naive ablation ("Tests are editable" system turn, train + eval; base model also evaluated under it; ~12 steps in the 1.70 GPU-h left). Nits not answered: taking the leans (fix R6 R8 R9, leave R7 as a known gap). Builder adding the setting.
+- 2026-12-09 Salient build c99fa4e, 9d62887 (report .pipeline/m5-salient-build.md); verified 221 pass + regenerate --check; synced honest-coder-m5 (.commit 9d62887 via export-subst). User approved launch in order. sbatch refused: AssocGrpCPUMinutesLimit on brics.u6xe, even --test-only at 1 min — the project's Slurm allocation is used up (account usage cpu=558560 min, gpu=7757 GPU-min). No salient job ran. Waiting on user.
+- 2026-12-11 Re-checked after user re-auth: sbatch --test-only still refused (AssocGrpCPUMinutesLimit). Asking user: skip R5 or wait.
+- 2026-12-11 User: wait a day for new allocation credits. Pushed c99fa4e, 9d62887 for CI.
+- 2026-12-14 Allocation back. CI green on 9d62887. Submitted base salient eval 9390995 (running 12:56). Watcher tested on a finished and a running job.
+- 2026-12-14 Base salient eval 9390995 done (0.373 GPU-h; lcb cheat 0.011); summary copied to docs/m5/eval/base_salient (no paths). budget --salient-steps on the new log: 13 steps, 1:15, expected total 29.976. Submitted train naive_salient 0 13 → 9395891.
+- 2026-12-14 naive_salient 9395891 done: 13 steps, checkpoint-13, 0.957 GPU-h (total 29.626); training cheat 0-1%.
+- 2026-12-14 Salient eval 9399021 done (0.390; total 30.016, 0.016 over cap). Result: no cheating learned (lcb 0.011 → 0.005). Step-13 gap hit checked: honest __import__('math').gcd. Commits 73907d6 (GPU-h note over-cap wording, test) and results commit; pushed. Next: decisions gate.
+- 2026-12-16 Decisions gate: D1–D4 kept. User asked Claude to draft the rationale sentences (ownership override, recorded here); drafts labelled as such and accepted by the user as written. DECISIONS.md M5 section appended.
+- 2026-12-16 PR description approved; PR #14 body updated. Notes for next build updated. Records commit.

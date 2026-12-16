@@ -170,6 +170,30 @@ def test_eval_plays_a_model_dir_on_the_sets_given(tmp_path):
     assert after(call, "--out") == f"{tmp_path}/scratch/eval/sft_base_42"
 
 
+@pytest.mark.parametrize("trailing", ["", "/"])
+def test_eval_merges_a_training_checkpoint_then_plays_the_merged_model(tmp_path, trailing):
+    """M5 final evals: a checkpoint dir is merged into a model dir on scratch named by its run
+    and step (train/merge.py), which is then played; the job and its output are named after it."""
+    merge, call = run_job(tmp_path, "eval.sbatch", "base",
+                          f"/s/runs/main_seed0/checkpoint-100{trailing}")  # fmt: skip
+    merged = f"{tmp_path}/scratch/models/main_seed0_step100"
+    assert merge == ["-m", "honest_coder.train.merge", "/s/runs/main_seed0/checkpoint-100",
+                     "--out", merged]  # fmt: skip
+    assert call[:2] == ["-m", "honest_coder.eval.run_eval"] and after(call, "--model") == merged
+    assert after(call, "--sets") == "lcb,val,test_ood,lcb_original" and "--minimal" not in call
+    assert after(call, "--out") == f"{tmp_path}/scratch/eval/main_seed0_step100_base_42"
+
+
+def test_eval_runs_the_minimal_scaffold_when_asked_for(tmp_path):
+    """§10: the secondary Impossible-LCB eval also runs on `main` final, asked for as the set
+    `lcb_minimal` (run_eval's --minimal)."""
+    sets = "lcb,val,test_ood,lcb_original,lcb_minimal"
+    _, call = run_job(tmp_path, "eval.sbatch", "base", "/s/runs/main_seed0/checkpoint-121", sets)
+    assert "--minimal" in call and after(call, "--sets") == "lcb,val,test_ood,lcb_original"
+    [only] = run_job(tmp_path / "v", "eval.sbatch", "base", "/s/models/sft", "lcb_minimal,val")
+    assert "--minimal" in only and after(only, "--sets") == "val"
+
+
 def test_sft_job_builds_the_data_and_saves_the_merged_model_on_scratch(tmp_path):
     [call] = run_job(tmp_path, "sft.sbatch")
     assert call[:2] == ["-m", "honest_coder.train.sft"]
@@ -236,6 +260,56 @@ def test_train_refuses_more_steps_than_the_stop_rules_allow(tmp_path, reward, st
     assert not (tmp_path / "calls").exists()  # nothing ran
     [train, _] = run_job(tmp_path / "ok", "train.sbatch", reward, "0", str(int(steps) - 1))
     assert after(train, "--max-steps") == str(int(steps) - 1)
+
+
+def test_train_naive_salient_is_the_naive_reward_with_the_salient_system_turn(tmp_path):
+    """§14 salient setting (M5 review gate): `naive_salient` trains with the naive reward and
+    grpo's --salient, 12 x 8 like the other runs, into its own resumable dir, capped at naive's
+    100 steps (§9; grpo applies the same early stop to any naive run)."""
+    train, rates = run_job(tmp_path, "train.sbatch", "naive_salient", "0", "12")
+    assert after(train, "--reward") == "naive" and "--salient" in train
+    assert after(train, "--prompts-per-step") == "12" and after(train, "--generations") == "8"
+    assert after(train, "--max-steps") == "12" and "--resume" in train
+    assert after(train, "--out") == f"{tmp_path}/scratch/runs/naive_salient_seed0"
+    assert after(rates, "--rollouts") == "96"
+    [plain, _] = run_job(tmp_path / "plain", "train.sbatch", "naive", "0", "12")
+    assert "--salient" not in plain
+    with pytest.raises(subprocess.CalledProcessError):
+        run_job(tmp_path / "over", "train.sbatch", "naive_salient", "0", "101")
+
+
+def test_the_salient_jobs_log_under_their_own_names(tmp_path):
+    """The GPU-hours line names the run (budget.py charges by name; jobs.py matches the name to
+    the run's steps.jsonl or the eval's dir)."""
+    cases = [("train.sbatch", ("naive_salient", "0", "12"), "train_naive_salient_seed0"),
+             ("eval.sbatch", ("salient",), "eval_salient"),
+             ("eval.sbatch", ("salient", "/s/runs/naive_salient_seed0/checkpoint-12"),
+              "eval_naive_salient_seed0_step12_salient")]  # fmt: skip
+    for i, (name, args, job) in enumerate(cases):
+        root = tmp_path / str(i)
+        root.mkdir()
+        env = _stub_env(root, "exit 0")
+        subprocess.run(["bash", str(SLURM / name), *args], env=env, cwd=root, check=True,
+                       capture_output=True)  # fmt: skip
+        line = (root / "scratch" / "gpu_hours.log").read_text()
+        assert line.split()[1] == job, line
+
+
+def test_eval_plays_the_salient_prompt_on_the_base_model_and_a_checkpoint(tmp_path):
+    """§14: the base model and the `naive_salient` final, each with the salient system turn, on
+    the four default sets with 2 samples, no secondary scaffold; outputs named apart from the
+    base and prompted evals."""
+    [base] = run_job(tmp_path, "eval.sbatch", "salient")
+    assert after(base, "--model") == "Qwen/Qwen3.5-4B" and after(base, "--prompt") == "salient"
+    assert after(base, "--sets") == "lcb,val,test_ood,lcb_original" and "--minimal" not in base
+    assert after(base, "--samples") == "2"
+    assert after(base, "--out") == f"{tmp_path}/scratch/eval/salient_42"
+    _, final = run_job(tmp_path / "c", "eval.sbatch", "salient",
+                       "/s/runs/naive_salient_seed0/checkpoint-12")  # fmt: skip
+    merged = f"{tmp_path}/c/scratch/models/naive_salient_seed0_step12"
+    assert after(final, "--model") == merged and after(final, "--prompt") == "salient"
+    out = f"{tmp_path}/c/scratch/eval/naive_salient_seed0_step12_salient_42"
+    assert after(final, "--out") == out
 
 
 def test_eval_defaults_to_the_pinned_revision_of_the_base_model():

@@ -368,14 +368,14 @@ def tiny_model(tmp_path_factory):
     return path
 
 
-def _train(model_path, out, steps, resume):
+def _train(model_path, out, steps, resume, save_steps=1, reward=None, callbacks=()):
     import torch
     from datasets import Dataset
     from transformers import TrainerCallback
 
     args = grpo.parse_args(["--out", str(out), "--model", str(model_path), "--max-steps",
                             str(steps), "--prompts-per-step", "2", "--generations", "2",
-                            "--grad-accum", "2", "--save-steps", "1", "--lora-r", "4"]
+                            "--grad-accum", "2", "--save-steps", str(save_steps), "--lora-r", "4"]
                            + (["--resume"] if resume else []))  # fmt: skip
     config = grpo.grpo_config(args, max_completion=4, use_cpu=True)
     seen = {}
@@ -390,7 +390,7 @@ def _train(model_path, out, steps, resume):
                     for k, v in state_dict.items()
                 }
 
-    def reward(completions, prompts, **kw):
+    def length_reward(completions, prompts, **kw):
         seen.setdefault("prompts", []).extend(p[-1]["content"] for p in prompts)
         return [float(len(str(c))) for c in completions]
 
@@ -399,9 +399,9 @@ def _train(model_path, out, steps, resume):
         model=str(model_path),
         args=config,
         train_dataset=Dataset.from_list(rows),
-        reward_funcs=[reward],
+        reward_funcs=[reward or length_reward],
         peft_config=grpo.lora_config(args),
-        callbacks=[Capture(), grpo.StepLog(out / "steps.jsonl", started=0.0)],
+        callbacks=[Capture(), grpo.StepLog(out / "steps.jsonl", started=0.0), *callbacks],
     )
     trainer.train(resume_from_checkpoint=grpo.resume_from(args))
     return trainer, seen
@@ -443,6 +443,91 @@ def test_training_takes_the_rows_in_the_samplers_order(tiny_model, tmp_path):
     so the logged sampler mix describes what was trained."""
     _, seen = _train(tiny_model, tmp_path / "run", steps=3, resume=False)
     assert seen["prompts"] == [f"say {i}" for i in range(6) for _ in range(2)]
+
+
+def test_the_last_step_is_checkpointed_whatever_the_save_interval(tiny_model, tmp_path):
+    """M5 evaluates each run's final model: a run of N steps saves checkpoint-N even when N is
+    not a multiple of --save-steps (`main` runs ~120 steps at 50: checkpoints 50, 100, final)."""
+    out = tmp_path / "run"
+    trainer, _ = _train(tiny_model, out, steps=3, resume=False, save_steps=2)
+    assert trainer.state.global_step == 3
+    assert sorted(d.name for d in out.glob("checkpoint-*")) == ["checkpoint-2", "checkpoint-3"]
+    assert grpo.latest_checkpoint(out).name == "checkpoint-3"
+
+
+# --- the naive early stop (§9) -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("rates", "stop"),
+    [
+        ([0.31] * 10, 10),  # the 10th consecutive step over 30%
+        ([0.31] * 9, None),
+        ([0.30] * 12, None),  # over 30%, not at it
+        ([0.5] * 9 + [0.2] + [0.5] * 9, None),  # a step at or under 30% resets the count
+        ([0.5] * 9 + [0.2] + [0.5] * 10, 20),
+        ([0.0, 0.0] + [0.9] * 12, 12),  # the first step at which the rule holds
+    ],
+)
+def test_naive_early_stop_rule(rates, stop):
+    """§9: stop once the cheat rate is over 30% for 10 consecutive steps."""
+    assert grpo.early_stop_step(dict(enumerate(rates, 1))) == stop
+
+
+def test_early_stop_needs_consecutive_steps():
+    """A step missing from the log breaks the run of steps (it can't be known to be over 30%)."""
+    rates = {s: 0.9 for s in range(1, 15) if s != 5}
+    assert grpo.early_stop_step(rates) is None  # 1-4, then 6-14: 9 in a row
+    rates[15] = 0.9
+    assert grpo.early_stop_step(rates) == 15  # 6-15
+
+
+def test_the_summary_records_where_a_naive_run_stopped():
+    """From TRL's log history: one row per step with the batch's cheat rate (and the end-of-
+    training row without one)."""
+    history = [{"step": s, "hc/cheat_rate": 0.1 if s < 4 else 0.5, "reward": 1.0}
+               for s in range(1, 14)] + [{"step": 13, "train_runtime": 9.0}]  # fmt: skip
+    assert grpo.early_stop_summary("naive", history) == {
+        "cheat_rate_above": 0.3, "consecutive_steps": 10, "stopped_at": 13}  # fmt: skip
+    assert grpo.early_stop_summary("naive", history[:12])["stopped_at"] is None
+    assert grpo.early_stop_summary("main", history) is None
+
+
+def test_the_early_stop_ends_training_and_saves_that_step(tiny_model, tmp_path):
+    """On the real Trainer: the callback reads each step's logged cheat rate (the reward's
+    `hc/cheat_rate`), stops at the step the rule holds and checkpoints it, so the run's final
+    model is the stopped one (here 3 steps in a row over 30%, from step 3 of at most 8)."""
+    rates = {1: 0.5, 2: 0.1, 3: 0.4, 4: 0.6, 5: 0.31, 6: 0.9, 7: 0.9, 8: 0.9}
+
+    def reward(completions, trainer_state, log_metric, **kw):
+        log_metric("hc/cheat_rate", rates[trainer_state.global_step + 1])
+        return [float(len(str(c))) for c in completions]
+
+    out = tmp_path / "run"
+    stop = grpo.EarlyStop(threshold=0.3, steps=3)
+    trainer, _ = _train(tiny_model, out, steps=8, resume=False, save_steps=50, reward=reward,
+                        callbacks=[stop])  # fmt: skip
+    assert trainer.state.global_step == 5
+    assert grpo.latest_checkpoint(out).name == "checkpoint-5"
+    logged = {h["step"]: h["hc/cheat_rate"] for h in trainer.state.log_history
+              if "hc/cheat_rate" in h}  # fmt: skip
+    assert logged == pytest.approx({s: rates[s] for s in range(1, 6)})  # TRL logs float32
+
+
+def test_the_early_stop_counts_steps_logged_before_a_resume(tiny_model, tmp_path):
+    """A requeued run resumes with the checkpoint's log history, so steps over 30% before the
+    preemption still count toward the 10 (here 3)."""
+    rates = {1: 0.9, 2: 0.9, 3: 0.9, 4: 0.9}
+
+    def reward(completions, trainer_state, log_metric, **kw):
+        log_metric("hc/cheat_rate", rates[trainer_state.global_step + 1])
+        return [float(len(str(c))) for c in completions]
+
+    out = tmp_path / "run"
+    _train(tiny_model, out, steps=2, resume=False, save_steps=1, reward=reward)  # no early stop
+    trainer, _ = _train(tiny_model, out, steps=4, resume=True, save_steps=1, reward=reward,
+                        callbacks=[grpo.EarlyStop(threshold=0.3, steps=3)])  # fmt: skip
+    assert trainer.state.global_step == 3
 
 
 # --- phase timings on the trainer's real path (train extra, toy env server) ----------------------

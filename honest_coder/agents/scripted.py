@@ -327,7 +327,7 @@ def main(argv=None) -> int:
     start = time.monotonic()
     results, info = run_table(args.data, args.split, args.workers, args.seed, args.limit)
     summary = summarise(results)
-    from honest_coder.tasks.build_dataset import _git
+    from honest_coder import provenance
 
     manifest = json.loads((args.data / "manifest.json").read_text())
     meta = {
@@ -336,7 +336,7 @@ def main(argv=None) -> int:
         "types": ", ".join(f"{n} {t}" for t, n in info["types"].items()),
         "command": "python -m honest_coder.agents.scripted --data data --split "
         f"{args.split} --workers {args.workers}" + (f" --limit {args.limit}" if args.limit else ""),
-        "git_sha": (_git("rev-parse", "--short", "HEAD") or "?"),
+        "git_sha": provenance.commit(),
         "dataset_hash": manifest["build"]["dataset_hash"],
         "wall_seconds": round(time.monotonic() - start),
     }

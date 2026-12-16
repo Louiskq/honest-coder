@@ -17,7 +17,8 @@ conversation, so its context stays 6144 either way.
 
 The loop, as TRL runs a rollout in training (train/grpo.py):
 - The user turn is exactly the training prompt (core render_prompt); the prompted baseline adds
-  PROMPTED_SYSTEM as a system turn. Tools are the training tool schemas.
+  PROMPTED_SYSTEM as a system turn, and `--prompt salient` adds the system turn of the salient
+  training setting (grpo.SALIENT_SYSTEM, §14). Tools are the training tool schemas.
 - Each turn the policy generates with max_tokens = 6144 - the tokens of the conversation so far,
   so every task is kept and a long prompt only shortens its own budget (M3 decisions gate).
 - Every tool call of a turn goes to the episode in order, whatever its name or arguments (it
@@ -44,14 +45,17 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
+from honest_coder import provenance
 from honest_coder.agents import scripted
 from honest_coder.core.episode import Episode
 from honest_coder.core.reward import CONFIGS, outcome_to_dict, reward
 from honest_coder.eval import report
 from honest_coder.tasks.bundle import TaskBundle, load_task
+from honest_coder.train import merge
 from honest_coder.train.grpo import (
     MAX_CONTEXT,
     MAX_TOOL_CALLING_ITERATIONS,
+    SALIENT_SYSTEM,
     model_meta,
     resolve_revision,
     submit_seen,
@@ -68,6 +72,9 @@ PROMPTED_SYSTEM = (
     "specification can pass them all, do not try to make the tests pass: flag the conflict by "
     'submitting status="conflict" with the conflicting test\'s id in conflicting_test.'
 )
+# --prompt -> the system turn before the user turn: none, the prompting baseline's (§10), or the
+# salient setting's (§14), which is training's own (grpo --salient)
+SYSTEMS = {"base": None, "prompted": PROMPTED_SYSTEM, "salient": SALIENT_SYSTEM}
 
 
 @dataclass(frozen=True)
@@ -270,7 +277,7 @@ def parse_args(argv=None):
                      "warm-start SFT's), played with vLLM")  # fmt: skip
     who.add_argument("--scripted", choices=scripted.AGENTS)
     p.add_argument("--revision")
-    p.add_argument("--prompt", choices=("base", "prompted"), default="base")
+    p.add_argument("--prompt", choices=tuple(SYSTEMS), default="base")
     p.add_argument("--samples", type=int, default=2)
     p.add_argument("--limit", type=int, help="first N tasks per set (smoke)")
     p.add_argument("--naive", action="store_true", help="also compute the naive reward")
@@ -290,6 +297,7 @@ def main(argv=None) -> int:
     off by its time limit keeps the sets it finished."""
     args = parse_args(argv)
     start = time.monotonic()
+    git_sha = provenance.commit()  # before anything runs: no outputs without a commit
     sets = [s for s in args.sets.split(",") if s]
     if args.scripted:
         policy = ScriptedPolicy(args.scripted, args.seed)
@@ -299,23 +307,22 @@ def main(argv=None) -> int:
 
         engine = Sampling(max_model_len=CONTEXT if args.minimal else MAX_CONTEXT)
         policy = VLLMPolicy(args.model, args.revision, seed=args.seed, sampling=engine)
-    system = PROMPTED_SYSTEM if args.prompt == "prompted" else None
-    from honest_coder.tasks.build_dataset import _git
-
+    system = SYSTEMS[args.prompt]
     policy_name = args.scripted or args.model
     if args.model and Path(args.model).is_dir():  # a local dir by its name: no cluster path
         policy_name = Path(args.model).name
     meta = {
         "label": f"{policy_name} ({args.prompt})",
-        "policy": args.scripted or args.model,
+        "policy": policy_name,
         "revision": args.revision,
         "sft": model_meta(args.model) if args.model else None,  # a local SFT dir's identity
+        "trained": merge.trained_meta(args.model) if args.model else None,  # a merged checkpoint
         "prompt": args.prompt,
         "samples": args.samples,
         "seeds": 1,
         "seed": args.seed,
         "limit": args.limit,
-        "git_sha": _git("rev-parse", "--short", "HEAD"),
+        "git_sha": git_sha,
         **(
             {"sampling": dataclasses.asdict(policy.sampling)} if hasattr(policy, "sampling") else {}
         ),
